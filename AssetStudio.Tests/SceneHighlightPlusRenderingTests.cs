@@ -27,7 +27,7 @@ public sealed class SceneHighlightPlusRenderingTests
             "vulkan" => new VulkanPreviewDevice(),
             _ => throw new ArgumentOutOfRangeException(nameof(backend))
         };
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         using var context = device.EnterContextScope();
         renderer.SetFallbackMaterial(-1, new FallbackPbrMaterialData(
             new Vec4(0.1f, 0.1f, 0.1f, 1f), Vec4.Zero, new Vec4(1f, 1f, 0f, 0f),
@@ -44,7 +44,7 @@ public sealed class SceneHighlightPlusRenderingTests
         {
             Position = new Vec3(0f, 0f, 4f), NearPlane = 0.1f, FarPlane = 30f, PitchRadians = 0f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             Mat4.CreateLookAt(camera.Position, Vec3.Zero, Vec3.UnitY),
             camera.ComputeProjectionMatrix((float)width / height), camera.Position);
         Scene3DShaderDraw[] draws =

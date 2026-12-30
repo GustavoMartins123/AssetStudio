@@ -126,7 +126,7 @@ internal static class GpuMemoryCategoryBreakdownExtensions
             ManagedBufferBytes: Math.Max(0L, breakdown.ManagedBufferBytes));
 }
 
-internal sealed partial class D3D11ShaderPreviewRenderer
+internal sealed partial class ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {

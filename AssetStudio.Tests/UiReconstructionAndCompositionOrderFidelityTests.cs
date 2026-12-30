@@ -750,13 +750,13 @@ public sealed class UiReconstructionAndCompositionOrderFidelityTests
 
         var viewRh = NMatrix.CreateLookAt(NVec3.Zero, NVec3.UnitZ, NVec3.UnitY);
         var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, 160f / 140f, 0.1f, 100f);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, NVec3.Zero);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, NVec3.Zero);
         var orthoSdf = Scene3DGpuUiBatchBuilder.BuildOverlayOrthoMatrix(160, 140);
         using var sdfGpuBatches = Scene3DGpuUiBatchBuilder.BuildFromCanvasDocuments([sdfDoc], 160, 140, orthoSdf, view, MathF.PI / 3f, 160f / 140f);
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             renderer.SetGpuUiBatches(sdfGpuBatches);
             var frame = renderer.Render(
                 [], view, proj, eye, 160, 140, 0f, CancellationToken.None,
@@ -872,7 +872,7 @@ public sealed class UiReconstructionAndCompositionOrderFidelityTests
         var eyeRh = new NVec3(0f, 0f, -1f);
         var viewRh = NMatrix.CreateLookAt(eyeRh, new NVec3(0f, 0f, 5f), NVec3.UnitY);
         var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, (float)width / height, 0.1f, 50f);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
         var viewProj = view * proj;
 
         // Screen-space camera white quad positioned clear of 3D geometry and deep corner vignette so green ColorFilter + vignette are both measurable.
@@ -1067,7 +1067,7 @@ public sealed class UiReconstructionAndCompositionOrderFidelityTests
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             renderer.AddMesh(1, quadVerts, quadIndices);
             renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(new NVec4(0.05f, 0.1f, 0.95f, 1f), NVec4.Zero, new NVec4(1f, 1f, 0f, 0f), IsUnlit: true, IsDoubleSided: true));
             renderer.SetFallbackMaterial(2, new FallbackPbrMaterialData(new NVec4(0.95f, 0.02f, 0.02f, 1f), NVec4.Zero, new NVec4(1f, 1f, 0f, 0f), IsUnlit: true, IsDoubleSided: true));

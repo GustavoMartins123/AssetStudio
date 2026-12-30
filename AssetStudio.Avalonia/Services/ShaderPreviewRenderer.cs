@@ -14,7 +14,7 @@ using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
 
-internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
+internal sealed partial class ShaderPreviewRenderer : IShaderPreviewRenderer
 {
     private const int FrameSize = ShaderPreviewService.RenderSize;
     private const int BokehPointStride = 28;

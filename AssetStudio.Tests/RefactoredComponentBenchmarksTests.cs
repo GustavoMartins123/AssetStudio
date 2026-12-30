@@ -2095,7 +2095,7 @@ public sealed class RefactoredComponentBenchmarksTests
     private sealed class NativeGpuScene3DSession : IScene3DBenchmarkSession
     {
         private readonly IShaderPreviewDevice _device;
-        private readonly D3D11ShaderPreviewRenderer.SceneRenderer _renderer;
+        private readonly ShaderPreviewRenderer.SceneRenderer _renderer;
         private readonly List<Scene3DShaderDraw> _draws;
         private readonly NumericsMatrix4x4 _projection;
         private readonly NumericsVector3 _target;
@@ -2106,11 +2106,11 @@ public sealed class RefactoredComponentBenchmarksTests
 
         public NativeGpuScene3DSession(IShaderPreviewDevice device, Scene3DPreviewSnapshot snapshot)
         {
-            D3D11ShaderPreviewRenderer.SceneRenderer? renderer = null;
+            ShaderPreviewRenderer.SceneRenderer? renderer = null;
             try
             {
                 _device = device;
-                renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+                renderer = new ShaderPreviewRenderer.SceneRenderer(device);
                 _renderer = renderer;
 
                 for (int i = 0; i < snapshot.UniqueMeshes.Count; i++)

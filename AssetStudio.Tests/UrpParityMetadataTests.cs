@@ -1350,28 +1350,28 @@ public sealed class UrpParityMetadataTests
     [Fact]
     public void UrpBloomParameters_ScatterLerpAndLuminanceNormalizedTint_MatchUnityUrp()
     {
-        Assert.Equal(0.05f, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(0f), 5);
-        Assert.Equal(0.95f, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(1f), 5);
-        Assert.Equal(0.68f, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(0.7f), 5);
-        Assert.Equal(0.68f, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(float.NaN), 5);
-        Assert.Equal(0.05f, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(-0.5f), 5);
-        Assert.Equal(0.95f, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(2.0f), 5);
+        Assert.Equal(0.05f, ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(0f), 5);
+        Assert.Equal(0.95f, ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(1f), 5);
+        Assert.Equal(0.68f, ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(0.7f), 5);
+        Assert.Equal(0.68f, ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(float.NaN), 5);
+        Assert.Equal(0.05f, ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(-0.5f), 5);
+        Assert.Equal(0.95f, ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(2.0f), 5);
 
-        var whiteNorm = D3D11ShaderPreviewRenderer.SceneRenderer.NormalizeUrpBloomTintLinear(NVector3.One);
+        var whiteNorm = ShaderPreviewRenderer.SceneRenderer.NormalizeUrpBloomTintLinear(NVector3.One);
         Assert.Equal(1f, whiteNorm.X, 4);
         Assert.Equal(1f, whiteNorm.Y, 4);
         Assert.Equal(1f, whiteNorm.Z, 4);
 
-        var warmNorm = D3D11ShaderPreviewRenderer.SceneRenderer.NormalizeUrpBloomTintLinear(new NVector3(0.966f, 1.0f, 0.714f));
+        var warmNorm = ShaderPreviewRenderer.SceneRenderer.NormalizeUrpBloomTintLinear(new NVector3(0.966f, 1.0f, 0.714f));
         float warmLuma = warmNorm.X * 0.2126729f + warmNorm.Y * 0.7151522f + warmNorm.Z * 0.0721750f;
         Assert.Equal(1f, warmLuma, 4);
 
-        var blueNorm = D3D11ShaderPreviewRenderer.SceneRenderer.NormalizeUrpBloomTintLinear(new NVector3(0f, 0f, 0.5f));
+        var blueNorm = ShaderPreviewRenderer.SceneRenderer.NormalizeUrpBloomTintLinear(new NVector3(0f, 0f, 0.5f));
         float blueLuma = blueNorm.X * 0.2126729f + blueNorm.Y * 0.7151522f + blueNorm.Z * 0.0721750f;
         Assert.Equal(1f, blueLuma, 4);
         Assert.True(blueNorm.Z > 10f);
 
-        var zeroFallback = D3D11ShaderPreviewRenderer.SceneRenderer.NormalizeUrpBloomTintLinear(NVector3.Zero);
+        var zeroFallback = ShaderPreviewRenderer.SceneRenderer.NormalizeUrpBloomTintLinear(NVector3.Zero);
         Assert.Equal(NVector3.One, zeroFallback);
     }
 

@@ -33,7 +33,7 @@ public sealed class RenderStageMetricsTests
             "OpenGL" => new OpenGlPreviewDevice(forceSoftware: null),
             _ => throw new ArgumentOutOfRangeException(nameof(backend))
         };
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var eye = new NumericsVector3(0, 0, 3);
         var view = NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY);
         var projection = NumericsMatrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 4, 1, .1f, 100);
@@ -70,7 +70,7 @@ public sealed class RenderStageMetricsTests
             return;
         }
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         var eye = new NumericsVector3(0f, 0f, 3f);
         var view = NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY);
         var projection = NumericsMatrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 4f, 1f, 0.1f, 100f);
@@ -104,7 +104,7 @@ public sealed class RenderStageMetricsTests
             return;
         }
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice(forceSoftware: false));
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice(forceSoftware: false));
         var eye = new NumericsVector3(0f, 0f, 3f);
         var view = NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY);
         var projection = NumericsMatrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 4f, 1f, 0.1f, 100f);

@@ -910,11 +910,11 @@ public sealed class ParticleSystemAndLifetimeFidelityTests
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, stdProj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, stdProj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
-        var revProj = D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(stdProj, camera.NearPlane, camera.FarPlane);
+        var revProj = ShaderPreviewRenderer.ConvertProjectionToReversedZ(stdProj, camera.NearPlane, camera.FarPlane);
 
         var env = new Scene3DEnvironmentInfo
         {
@@ -940,7 +940,7 @@ public sealed class ParticleSystemAndLifetimeFidelityTests
         {
             string label = $"{backend.Kind}(sw={backend.ForceSoftware})";
             using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend.Kind, backend.ForceSoftware);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
             AddQuadMesh(renderer, 1, -3f, 0f, -3f, 3f);
             AddQuadMesh(renderer, 2, 0f, 3f, -3f, 3f);
@@ -1283,7 +1283,7 @@ public sealed class ParticleSystemAndLifetimeFidelityTests
             (float)frame.HdrRgbaPixels[i + 3]);
     }
 
-    private static void AddQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, float x0, float x1, float y0, float y1)
+    private static void AddQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, float x0, float x1, float y0, float y1)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [

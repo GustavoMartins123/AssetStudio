@@ -25,7 +25,7 @@ internal sealed record HdrpLitPreview(MaterialPbrPreviewPayload Payload, Materia
 
 internal sealed class HdrpLitPreviewRenderer : IShaderPreviewRenderer
 {
-    private readonly D3D11ShaderPreviewRenderer.SceneRenderer _renderer;
+    private readonly ShaderPreviewRenderer.SceneRenderer _renderer;
     private readonly Scene3DEffectiveLighting _lighting;
     private readonly Scene3DShaderDraw[] _draws =
     [
@@ -43,7 +43,7 @@ internal sealed class HdrpLitPreviewRenderer : IShaderPreviewRenderer
 
     internal HdrpLitPreviewRenderer(HdrpLitPreview preview, IShaderPreviewDevice device)
     {
-        _renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device)
+        _renderer = new ShaderPreviewRenderer.SceneRenderer(device)
         {
             StrictDiffusionProfiles = true
         };
@@ -100,7 +100,7 @@ internal sealed class HdrpLitPreviewRenderer : IShaderPreviewRenderer
         const int size = ShaderPreviewService.RenderSize;
         var (view, eye) = ShaderPreviewRenderer.CameraView(camera, skybox: false);
         var projection = Mat4.CreatePerspectiveFieldOfView(ShaderPreviewCamera.FieldOfView, 1, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far);
-        var (sceneView, sceneProjection, sceneEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, projection, eye);
+        var (sceneView, sceneProjection, sceneEye) = ShaderPreviewRenderer.ConvertSceneCamera(view, projection, eye);
         var result = _renderer.Render(_draws, sceneView, sceneProjection, sceneEye, size, size, time, token, Options, _lighting);
         if (!result.RenderedItemIndices.Contains(0) || result.RgbaPixels.Length != size * size * 4)
             throw new InvalidOperationException("The HDRP material sphere was not drawn.");

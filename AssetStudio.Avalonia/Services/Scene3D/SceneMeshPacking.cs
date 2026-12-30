@@ -21,7 +21,7 @@ using Vector3 = System.Numerics.Vector3;
 internal static class SceneMeshPacking
 {
     public static void UploadPreparedMesh(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         int meshKey,
         PreparedScene3DShaderMesh preparedMesh)
     {

@@ -406,7 +406,7 @@ public sealed class CameraTransformsAndDepthTests
         var view = Matrix4x4.CreateLookAt(new Vec3(1f, 4f, 12f), new Vec3(0f, 1f, 0f), Vec3.UnitY);
         var projection = Matrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 3f, 16f / 9f, 0.1f, 200f);
 
-        var matrices = D3D11ShaderPreviewRenderer.BuildObjectMatrices(world, view, projection);
+        var matrices = ShaderPreviewRenderer.BuildObjectMatrices(world, view, projection);
         var expectedMv = world * view;
         var expectedMvp = expectedMv * projection;
         Assert.True(Matrix4x4.Invert(world, out var expectedInvWorld));
@@ -429,7 +429,7 @@ public sealed class CameraTransformsAndDepthTests
     [InlineData("glstate_matrix_transpose_modelview0")]
     public void PerDrawMatrixClassificationAndResolution_ResolvesTransposeModelViewExactly(string uniformName)
     {
-        var sceneRendererType = typeof(D3D11ShaderPreviewRenderer.SceneRenderer);
+        var sceneRendererType = typeof(ShaderPreviewRenderer.SceneRenderer);
         var tryClassify = sceneRendererType.GetMethod("TryClassifyPerDrawMatrix", BindingFlags.NonPublic | BindingFlags.Static);
         var resolveMatrix = sceneRendererType.GetMethod("ResolvePerDrawMatrix", BindingFlags.NonPublic | BindingFlags.Static);
         var cacheType = sceneRendererType.GetNestedType("DrawMatrixCache", BindingFlags.NonPublic);
@@ -465,23 +465,23 @@ public sealed class CameraTransformsAndDepthTests
         var cam = CreateCamera(nearClip: 0.25f, farClip: 100f, fov: 60f);
         var viewGl = cam.View;
         var projGl = cam.Projection(16f / 9f);
-        var (_, forwardPersp, _) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewGl, projGl, cam.PositionRH);
-        var reversedPersp = D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(forwardPersp, 0.25f, 100f);
+        var (_, forwardPersp, _) = ShaderPreviewRenderer.ConvertSceneCamera(viewGl, projGl, cam.PositionRH);
+        var reversedPersp = ShaderPreviewRenderer.ConvertProjectionToReversedZ(forwardPersp, 0.25f, 100f);
 
-        Assert.False(D3D11ShaderPreviewRenderer.IsReversedZProjection(in forwardPersp));
-        Assert.True(D3D11ShaderPreviewRenderer.IsReversedZProjection(in reversedPersp));
+        Assert.False(ShaderPreviewRenderer.IsReversedZProjection(in forwardPersp));
+        Assert.True(ShaderPreviewRenderer.IsReversedZProjection(in reversedPersp));
 
         AssertMatrixNear(forwardPersp, BuiltInLightingPreview.DepthProjection(forwardPersp, reversedDepth: false), 1e-6f);
         var flippedOnce = BuiltInLightingPreview.DepthProjection(forwardPersp, reversedDepth: true);
-        Assert.True(D3D11ShaderPreviewRenderer.IsReversedZProjection(in flippedOnce));
+        Assert.True(ShaderPreviewRenderer.IsReversedZProjection(in flippedOnce));
 
         var preservedReversed = BuiltInLightingPreview.DepthProjection(reversedPersp, reversedDepth: true);
-        Assert.True(D3D11ShaderPreviewRenderer.IsReversedZProjection(in preservedReversed));
+        Assert.True(ShaderPreviewRenderer.IsReversedZProjection(in preservedReversed));
         AssertMatrixNear(reversedPersp, preservedReversed, 1e-6f);
 
         var forwardOrtho = BuildOrthographicZeroToOneForward(20f, 10f, 0.5f, 50f);
-        var reversedOrtho = D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(forwardOrtho);
-        Assert.True(D3D11ShaderPreviewRenderer.IsReversedZProjection(in reversedOrtho));
+        var reversedOrtho = ShaderPreviewRenderer.ConvertProjectionToReversedZ(forwardOrtho);
+        Assert.True(ShaderPreviewRenderer.IsReversedZProjection(in reversedOrtho));
         AssertMatrixNear(reversedOrtho, BuiltInLightingPreview.DepthProjection(reversedOrtho, reversedDepth: true), 1e-6f);
     }
 
@@ -657,12 +657,12 @@ public sealed class CameraTransformsAndDepthTests
         var tripleMirrored = Matrix4x4.CreateScale(-1f, -1f, -1f);
         var singular = Matrix4x4.CreateScale(0f, 1f, 1f);
 
-        Assert.False(D3D11ShaderPreviewRenderer.IsMirroredTransform(Matrix4x4.Identity));
-        Assert.False(D3D11ShaderPreviewRenderer.IsMirroredTransform(in positiveNonUniform));
-        Assert.True(D3D11ShaderPreviewRenderer.IsMirroredTransform(in mirroredSingle));
-        Assert.False(D3D11ShaderPreviewRenderer.IsMirroredTransform(in doubleMirrored));
-        Assert.True(D3D11ShaderPreviewRenderer.IsMirroredTransform(in tripleMirrored));
-        Assert.False(D3D11ShaderPreviewRenderer.IsMirroredTransform(in singular));
+        Assert.False(ShaderPreviewRenderer.IsMirroredTransform(Matrix4x4.Identity));
+        Assert.False(ShaderPreviewRenderer.IsMirroredTransform(in positiveNonUniform));
+        Assert.True(ShaderPreviewRenderer.IsMirroredTransform(in mirroredSingle));
+        Assert.False(ShaderPreviewRenderer.IsMirroredTransform(in doubleMirrored));
+        Assert.True(ShaderPreviewRenderer.IsMirroredTransform(in tripleMirrored));
+        Assert.False(ShaderPreviewRenderer.IsMirroredTransform(in singular));
 
         var planner = new SceneDrawPlanner();
         var meshes = new[] { new SceneUniqueGpuMesh() };
@@ -747,8 +747,8 @@ public sealed class CameraTransformsAndDepthTests
         var view = Matrix4x4.CreateLookAt(eye, planeOrigin, Vec3.UnitY);
         var cam = CreateCamera(eye, Vec3.Normalize(planeOrigin - eye), Vec3.UnitY, 0.1f, 100f, 50f);
         var projGl = cam.Projection(16f / 9f);
-        var (_, projFwd01, _) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, projGl, eye);
-        var projRev01 = D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(projFwd01, 0.1f, 100f);
+        var (_, projFwd01, _) = ShaderPreviewRenderer.ConvertSceneCamera(view, projGl, eye);
+        var projRev01 = ShaderPreviewRenderer.ConvertProjectionToReversedZ(projFwd01, 0.1f, 100f);
 
         const float bias = 0.05f;
         var cases = new (Matrix4x4 Proj, bool ZeroToOne, float ExpectedNearNdc, bool ReversedZ)[]
@@ -925,11 +925,11 @@ public sealed class CameraTransformsAndDepthTests
         Assert.Equal(glAsym.Width, d3dAsym.Width);
         Assert.Equal(glAsym.Height, d3dAsym.Height);
         Assert.Equal(400 - (glAsym.Y + glAsym.Height), d3dAsym.Y);
-        Assert.Equal(d3dAsym, D3D11ShaderPreviewRenderer.ResolveCameraViewport(
+        Assert.Equal(d3dAsym, ShaderPreviewRenderer.ResolveCameraViewport(
             new Scene3DEffectiveLighting(Vec3.UnitY, Vec3.One, Vec3.UnitY, Vec3.One, Vec3.Zero, true, "Test") { Camera = asymmetricCam },
             800,
             400));
-        Assert.Equal((0, 0, 800, 400, false), D3D11ShaderPreviewRenderer.ResolveCameraViewport(null, 800, 400));
+        Assert.Equal((0, 0, 800, 400, false), ShaderPreviewRenderer.ResolveCameraViewport(null, 800, 400));
 
         var clampedCam = CreateCamera(viewportRect: new Vec4(-0.2f, 0.5f, 0.7f, 0.8f));
         var (cx, cy, cw, ch, cSub) = clampedCam.GetClampedNormalizedViewportRect();
@@ -1146,15 +1146,15 @@ public sealed class CameraTransformsAndDepthTests
         var eyeRh = new Vec3(2f, 1f, 0f);
         var viewRh = Matrix4x4.CreateLookAt(eyeRh, new Vec3(2f, 1f, -5f), Vec3.UnitY);
         var perspGl = CreateCamera(eyeRh, -Vec3.UnitZ, Vec3.UnitY, near, far, 60f).Projection(16f / 9f);
-        var (viewFwd, projFwd, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, perspGl, eyeRh);
-        var (viewRev, projRev, eyeRev) = D3D11ShaderPreviewRenderer.ConvertSceneCameraReversedZ(viewRh, perspGl, eyeRh, near, far);
+        var (viewFwd, projFwd, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, perspGl, eyeRh);
+        var (viewRev, projRev, eyeRev) = ShaderPreviewRenderer.ConvertSceneCameraReversedZ(viewRh, perspGl, eyeRh, near, far);
 
         Assert.Equal(MirrorX(eyeRh), eyeUnity);
         Assert.Equal(eyeUnity, eyeRev);
         AssertMatrixNear(viewFwd, viewRev, 1e-6f);
-        Assert.False(D3D11ShaderPreviewRenderer.IsReversedZProjection(in perspGl));
-        Assert.False(D3D11ShaderPreviewRenderer.IsReversedZProjection(in projFwd));
-        Assert.True(D3D11ShaderPreviewRenderer.IsReversedZProjection(in projRev));
+        Assert.False(ShaderPreviewRenderer.IsReversedZProjection(in perspGl));
+        Assert.False(ShaderPreviewRenderer.IsReversedZProjection(in projFwd));
+        Assert.True(ShaderPreviewRenderer.IsReversedZProjection(in projRev));
 
         var nearPointUnity = new Vec3(eyeUnity.X, eyeUnity.Y, eyeUnity.Z - near);
         var farPointUnity = new Vec3(eyeUnity.X, eyeUnity.Y, eyeUnity.Z - far);
@@ -1168,51 +1168,51 @@ public sealed class CameraTransformsAndDepthTests
         Assert.Equal(1f, DepthZ(viewRev * projRev, nearPointUnity), 5);
         Assert.Equal(0f, DepthZ(viewRev * projRev, farPointUnity), 5);
 
-        var (exFwdNear, exFwdFar) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in projFwd);
-        var (exRevNear, exRevFar) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in projRev);
+        var (exFwdNear, exFwdFar) = ShaderPreviewRenderer.ResolveProjectionNearFar(in projFwd);
+        var (exRevNear, exRevFar) = ShaderPreviewRenderer.ResolveProjectionNearFar(in projRev);
         Assert.Equal(near, exFwdNear, 3);
         Assert.True(float.IsFinite(exFwdFar) && exFwdFar > exFwdNear);
         Assert.Equal(near, exRevNear, 4);
         Assert.Equal(far, exRevFar, 0);
 
         var stdPerspGl = CreateCamera(eyeRh, -Vec3.UnitZ, Vec3.UnitY, 0.5f, 500f, 60f).Projection(16f / 9f);
-        var (_, stdProjFwd, _) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, stdPerspGl, eyeRh);
-        var (stdFwdNear, stdFwdFar) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in stdProjFwd);
+        var (_, stdProjFwd, _) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, stdPerspGl, eyeRh);
+        var (stdFwdNear, stdFwdFar) = ShaderPreviewRenderer.ResolveProjectionNearFar(in stdProjFwd);
         Assert.Equal(0.5f, stdFwdNear, 4);
         Assert.Equal(500f, stdFwdFar, 0);
 
         var shiftedCam = CreateCamera(eyeRh, -Vec3.UnitZ, Vec3.UnitY, 0.2f, 80f, lens: new Scene3DPhysicalLens(35f, new Vec2(36f, 24f), new Vec2(0.25f, -0.2f), 1));
-        var (_, shiftedFwd, _) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, shiftedCam.Projection(1.6f), eyeRh);
-        var shiftedRev = D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(shiftedFwd, 0.2f, 80f);
-        Assert.False(D3D11ShaderPreviewRenderer.IsReversedZProjection(in shiftedFwd));
-        Assert.True(D3D11ShaderPreviewRenderer.IsReversedZProjection(in shiftedRev));
+        var (_, shiftedFwd, _) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, shiftedCam.Projection(1.6f), eyeRh);
+        var shiftedRev = ShaderPreviewRenderer.ConvertProjectionToReversedZ(shiftedFwd, 0.2f, 80f);
+        Assert.False(ShaderPreviewRenderer.IsReversedZProjection(in shiftedFwd));
+        Assert.True(ShaderPreviewRenderer.IsReversedZProjection(in shiftedRev));
 
         var planeOrigin = new Vec3(0f, 0f, 0f);
         var planeNormal = Vec3.UnitY;
         var obliqueFwd = ScenePlanarCamera.BuildMirroredReflectionCamera(in viewFwd, in projFwd, eyeUnity, planeOrigin, planeNormal, usesZeroToOneDepth: true).ReflectedProjection;
         var obliqueRev = ScenePlanarCamera.BuildMirroredReflectionCamera(in viewRev, in projRev, eyeRev, planeOrigin, planeNormal, usesZeroToOneDepth: true).ReflectedProjection;
-        Assert.False(D3D11ShaderPreviewRenderer.IsReversedZProjection(in obliqueFwd));
-        Assert.True(D3D11ShaderPreviewRenderer.IsReversedZProjection(in obliqueRev));
+        Assert.False(ShaderPreviewRenderer.IsReversedZProjection(in obliqueFwd));
+        Assert.True(ShaderPreviewRenderer.IsReversedZProjection(in obliqueRev));
 
         var orthoFwd = BuildOrthographicZeroToOneForward(16f, 9f, 0.5f, 120f);
-        var orthoRev = D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(orthoFwd);
-        Assert.False(D3D11ShaderPreviewRenderer.IsReversedZProjection(in orthoFwd));
-        Assert.True(D3D11ShaderPreviewRenderer.IsReversedZProjection(in orthoRev));
-        var (oNear, oFar) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in orthoRev);
+        var orthoRev = ShaderPreviewRenderer.ConvertProjectionToReversedZ(orthoFwd);
+        Assert.False(ShaderPreviewRenderer.IsReversedZProjection(in orthoFwd));
+        Assert.True(ShaderPreviewRenderer.IsReversedZProjection(in orthoRev));
+        var (oNear, oFar) = ShaderPreviewRenderer.ResolveProjectionNearFar(in orthoRev);
         Assert.Equal(0.5f, oNear, 3);
         Assert.Equal(120f, oFar, 2);
 
-        var revParams = D3D11ShaderPreviewRenderer.ReversedDepthParameters(0.25f, 100f);
+        var revParams = ShaderPreviewRenderer.ReversedDepthParameters(0.25f, 100f);
         AssertVec4Near(new Vec4(399f, 1f, 3.99f, 0.01f), revParams, 1e-4f);
 
-        Assert.Equal(ShaderPreviewDepth.Greater, D3D11ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { ZTest = ShaderPreviewDepth.Less }).ZTest);
-        Assert.Equal(ShaderPreviewDepth.GEqual, D3D11ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { ZTest = ShaderPreviewDepth.LEqual }).ZTest);
-        Assert.Equal(ShaderPreviewDepth.Less, D3D11ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { ZTest = ShaderPreviewDepth.Greater }).ZTest);
-        Assert.Equal(ShaderPreviewDepth.LEqual, D3D11ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { ZTest = ShaderPreviewDepth.GEqual }).ZTest);
-        Assert.Equal(ShaderPreviewDepth.Equal, D3D11ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { ZTest = ShaderPreviewDepth.Equal }).ZTest);
-        Assert.Equal(ShaderPreviewDepth.Always, D3D11ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { ZTest = ShaderPreviewDepth.Always }).ZTest);
+        Assert.Equal(ShaderPreviewDepth.Greater, ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { ZTest = ShaderPreviewDepth.Less }).ZTest);
+        Assert.Equal(ShaderPreviewDepth.GEqual, ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { ZTest = ShaderPreviewDepth.LEqual }).ZTest);
+        Assert.Equal(ShaderPreviewDepth.Less, ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { ZTest = ShaderPreviewDepth.Greater }).ZTest);
+        Assert.Equal(ShaderPreviewDepth.LEqual, ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { ZTest = ShaderPreviewDepth.GEqual }).ZTest);
+        Assert.Equal(ShaderPreviewDepth.Equal, ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { ZTest = ShaderPreviewDepth.Equal }).ZTest);
+        Assert.Equal(ShaderPreviewDepth.Always, ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { ZTest = ShaderPreviewDepth.Always }).ZTest);
 
-        var biased = D3D11ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState
+        var biased = ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState
         {
             ZTest = ShaderPreviewDepth.LEqual,
             OffsetFactor = 2.5f,
@@ -1222,7 +1222,7 @@ public sealed class CameraTransformsAndDepthTests
         Assert.Equal(-2.5f, biased.OffsetFactor);
         Assert.Equal(-3, biased.OffsetUnits);
 
-        var zeroBias = D3D11ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { OffsetFactor = 0f, OffsetUnits = 0 });
+        var zeroBias = ShaderPreviewRenderer.AdaptStateForReversedZ(new ShaderPreviewState { OffsetFactor = 0f, OffsetUnits = 0 });
         Assert.Equal(0f, zeroBias.OffsetFactor);
         Assert.False(float.IsNegative(zeroBias.OffsetFactor));
     }
@@ -1234,7 +1234,7 @@ public sealed class CameraTransformsAndDepthTests
         float[] opaque = [0.50f, 0.50f, 0.50f, 0.50f];
         float[] transparent = [0.25f, 0.50f + 5e-6f, 0.75f, 1.0f];
 
-        D3D11ShaderPreviewRenderer.CullOccludedTransparentDepth(transparent, opaque);
+        ShaderPreviewRenderer.CullOccludedTransparentDepth(transparent, opaque);
 
         Assert.Equal(0.25f, transparent[0]);
         Assert.Equal(0.50f + 5e-6f, transparent[1]);
@@ -1316,16 +1316,16 @@ public sealed class CameraTransformsAndDepthTests
             lens: new Scene3DPhysicalLens(35f, new Vec2(36f, 24f), new Vec2(0.18f, -0.22f), 1));
 
         var perspGl = basePerspCam.Projection(aspect);
-        var (_, perspFwd, _) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, perspGl, eye);
-        var perspRev = D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(perspFwd, near, far);
+        var (_, perspFwd, _) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, perspGl, eye);
+        var perspRev = ShaderPreviewRenderer.ConvertProjectionToReversedZ(perspFwd, near, far);
 
         var orthoGl = Scene3DCameraInfo.OrthographicProjection(aspect, 6f, near, far);
-        var (_, orthoFwd, _) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, orthoGl, eye);
-        var orthoRev = D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(orthoFwd);
+        var (_, orthoFwd, _) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, orthoGl, eye);
+        var orthoRev = ShaderPreviewRenderer.ConvertProjectionToReversedZ(orthoFwd);
 
         var shiftedGl = shiftedCam.Projection(aspect);
-        var (_, shiftedFwd, _) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, shiftedGl, eye);
-        var shiftedRev = D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(shiftedFwd, near, far);
+        var (_, shiftedFwd, _) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, shiftedGl, eye);
+        var shiftedRev = ShaderPreviewRenderer.ConvertProjectionToReversedZ(shiftedFwd, near, far);
 
         var viewUnity = Matrix4x4.CreateScale(-1f, 1f, 1f) * viewRh;
 
@@ -1372,11 +1372,11 @@ public sealed class CameraTransformsAndDepthTests
                     ? (expectedEyeDepth - near) / (far - near)
                     : expectedEyeDepth / far;
 
-                float eyeDepth = D3D11ShaderPreviewRenderer.ReconstructLinearEyeDepth(
+                float eyeDepth = ShaderPreviewRenderer.ReconstructLinearEyeDepth(
                     rawDepth, near, far, mode.IsOrtho, mode.IsReversedZ, isOpenGlMinusOneToOne: false);
-                float linear01 = D3D11ShaderPreviewRenderer.ReconstructLinear01Depth(
+                float linear01 = ShaderPreviewRenderer.ReconstructLinear01Depth(
                     rawDepth, near, far, mode.IsOrtho, mode.IsReversedZ, isOpenGlMinusOneToOne: false);
-                var reconstructedWorld = D3D11ShaderPreviewRenderer.ReconstructWorldPositionFromDepth(
+                var reconstructedWorld = ShaderPreviewRenderer.ReconstructWorldPositionFromDepth(
                     uvTopLeft, rawDepth, in invVp, mode.IsOpenGl);
 
                 bool isFar32BitForwardPerspective = !mode.IsOrtho && !mode.IsReversedZ && expectedEyeDepth > 50f;
@@ -1401,9 +1401,9 @@ public sealed class CameraTransformsAndDepthTests
 
                 if (mode.IsOpenGl)
                 {
-                    float glEye = D3D11ShaderPreviewRenderer.ReconstructLinearEyeDepth(
+                    float glEye = ShaderPreviewRenderer.ReconstructLinearEyeDepth(
                         ndcZ, near, far, mode.IsOrtho, isReversedZ: false, isOpenGlMinusOneToOne: true);
-                    float glLin01 = D3D11ShaderPreviewRenderer.ReconstructLinear01Depth(
+                    float glLin01 = ShaderPreviewRenderer.ReconstructLinear01Depth(
                         ndcZ, near, far, mode.IsOrtho, isReversedZ: false, isOpenGlMinusOneToOne: true);
                     Assert.True(MathF.Abs(expectedEyeDepth - glEye) < eyeTol, $"{mode.Name} OpenGL NDC eye depth mismatch.");
                     Assert.True(MathF.Abs(expectedLinear01 - glLin01) < linTol, $"{mode.Name} OpenGL NDC linear01 mismatch.");
@@ -1465,7 +1465,7 @@ public sealed class CameraTransformsAndDepthTests
         var targetRh = Vec3.Zero;
         var viewRh = Matrix4x4.CreateLookAt(eyeRh, targetRh, Vec3.UnitY);
         var projGl = CreateCamera(eyeRh, Vec3.Normalize(targetRh - eyeRh), Vec3.UnitY, 0.1f, 150f, 50f).Projection(16f / 9f);
-        var (viewUnity, projUnity, _) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        var (viewUnity, projUnity, _) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
         var vpGl = viewRh * projGl;
         var vpUnity = viewUnity * projUnity;
 
@@ -1638,7 +1638,7 @@ public sealed class CameraTransformsAndDepthTests
             float unreversedDepth = rawDepthCapture.DepthBuffer[i];
             float rawHardwareReversedZ = 1f - unreversedDepth;
             float actualLinear = linearDepthCapture.DepthBuffer[i];
-            float expectedLinear = D3D11ShaderPreviewRenderer.ReconstructLinear01Depth(
+            float expectedLinear = ShaderPreviewRenderer.ReconstructLinear01Depth(
                 rawHardwareReversedZ,
                 near: 0.1f,
                 far: 100f,

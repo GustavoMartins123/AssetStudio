@@ -933,7 +933,7 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
         foreach (var backend in GetAvailableBackends(includeOpenGl: false))
         {
             using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.AddMaterial(1, deferredGreen);
             renderer.AddMaterial(2, forwardOnlyRed);
@@ -1036,7 +1036,7 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
         foreach (var backend in GetAvailableBackends(includeOpenGl: false))
         {
             using (var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend))
-            using (var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device))
+            using (var renderer = new ShaderPreviewRenderer.SceneRenderer(device))
             {
                 AddUnitQuadMesh(renderer, 1);
                 renderer.AddMaterial(1, shadowmaskDark);
@@ -1049,7 +1049,7 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
             }
 
             using (var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend))
-            using (var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device))
+            using (var renderer = new ShaderPreviewRenderer.SceneRenderer(device))
             {
                 AddUnitQuadMesh(renderer, 1);
                 renderer.AddMaterial(1, layer1Mat);
@@ -1108,7 +1108,7 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
         foreach (var backend in GetAvailableBackends(includeOpenGl: true))
         {
             using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.AddMaterial(1, greenBase);
             renderer.AddMaterial(2, redOverlay);
@@ -1705,7 +1705,7 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
         foreach (var backend in GetAvailableBackends(includeOpenGl: false))
         {
             using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.AddMaterial(1, grayMat);
             renderer.SetUrpFeatureMaterial(1, blueFsMat);
@@ -2169,14 +2169,14 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
         return (view, projection, eye, camera.NearPlane, camera.FarPlane);
     }
 
-    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddUnitQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [

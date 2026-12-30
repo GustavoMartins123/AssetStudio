@@ -53,14 +53,14 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private readonly Queue<UploadWorkItem> _interactiveQueue = new();
     private readonly Queue<UploadWorkItem> _uploadQueue = new();
     private readonly Queue<UploadWorkItem> _backgroundCompileQueue = new();
-    private readonly Func<D3D11ShaderPreviewRenderer.SceneRenderer> _rendererFactory;
+    private readonly Func<ShaderPreviewRenderer.SceneRenderer> _rendererFactory;
     private readonly double _uploadBudgetMs;
     private readonly Thread _thread;
     private readonly GraphicsRoute _graphicsRoute = GraphicsRouting.Current;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly TaskCompletionSource _exitCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private D3D11ShaderPreviewRenderer.SceneRenderer? _renderer;
+    private ShaderPreviewRenderer.SceneRenderer? _renderer;
     private GpuMemoryTelemetryHub? _telemetryHub;
     private IDisposable? _telemetryLease;
     private VulkanPreviewDevice? _vulkanDevice;
@@ -83,12 +83,12 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private volatile bool _disposed;
 
     public Scene3DShaderViewWorker()
-        : this(static () => new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid: null, enableSharedPresent: false, singleThreaded: true), DefaultUploadBudgetMs, telemetryHub: null)
+        : this(static () => new ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid: null, enableSharedPresent: false, singleThreaded: true), DefaultUploadBudgetMs, telemetryHub: null)
     {
     }
 
     public Scene3DShaderViewWorker(long? preferredAdapterLuid, bool enableSharedPresent, GpuMemoryTelemetryHub? telemetryHub = null)
-        : this(() => new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent, singleThreaded: true), DefaultUploadBudgetMs, telemetryHub)
+        : this(() => new ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent, singleThreaded: true), DefaultUploadBudgetMs, telemetryHub)
     {
         _d3d11SharedPresentRequested = enableSharedPresent;
         Volatile.Write(ref _activeBackendKindValue, (int)ShaderPreviewBackendKind.Direct3D11);
@@ -117,7 +117,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             try
             {
                 Volatile.Write(ref _openGlTargetProfileBox, glDevice.TargetProfile);
-                return new D3D11ShaderPreviewRenderer.SceneRenderer(glDevice, enableSharedPresent: viewport != null);
+                return new ShaderPreviewRenderer.SceneRenderer(glDevice, enableSharedPresent: viewport != null);
             }
             catch
             {
@@ -175,14 +175,14 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 if (viewportReadback)
                 {
                     _activePresentationPath = Scene3DShaderPresentationPath.VulkanReadback;
-                    return new D3D11ShaderPreviewRenderer.SceneRenderer(vkDevice, enableSharedPresent: false);
+                    return new ShaderPreviewRenderer.SceneRenderer(vkDevice, enableSharedPresent: false);
                 }
                 ring = new VulkanZeroCopyPresentRing(vkDevice);
                 Volatile.Write(ref _vulkanPresentRing, ring);
                 _activePresentationPath = enableZeroCopyPresent
                     ? Scene3DShaderPresentationPath.VulkanZeroCopy
                     : Scene3DShaderPresentationPath.CpuReadbackRingFallback;
-                return new D3D11ShaderPreviewRenderer.SceneRenderer(vkDevice, enableSharedPresent: enableZeroCopyPresent);
+                return new ShaderPreviewRenderer.SceneRenderer(vkDevice, enableSharedPresent: enableZeroCopyPresent);
             }
             catch
             {
@@ -213,7 +213,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     }
 
     internal Scene3DShaderViewWorker(
-        Func<D3D11ShaderPreviewRenderer.SceneRenderer> rendererFactory,
+        Func<ShaderPreviewRenderer.SceneRenderer> rendererFactory,
         double uploadBudgetMs = DefaultUploadBudgetMs,
         GpuMemoryTelemetryHub? telemetryHub = null)
     {
@@ -232,7 +232,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
     internal void AttachMemoryTelemetryHub(GpuMemoryTelemetryHub? telemetryHub)
     {
-        D3D11ShaderPreviewRenderer.SceneRenderer? renderer;
+        ShaderPreviewRenderer.SceneRenderer? renderer;
         lock (_sync)
         {
             if (_disposed)
@@ -275,7 +275,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     internal IMemoryRecoveryParticipant CreateMemoryRecoveryParticipant() =>
         new WorkerMemoryRecoveryParticipant(this);
 
-    private string BuildTelemetryDeviceId(D3D11ShaderPreviewRenderer.SceneRenderer renderer) =>
+    private string BuildTelemetryDeviceId(ShaderPreviewRenderer.SceneRenderer renderer) =>
         $"Scene3DWorker:{renderer.BackendKind}:{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this):x}";
 
     public int PendingUploadCount
@@ -436,7 +436,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     internal Task<Scene3DShaderRenderOutcome> ScheduleVulkanSceneRenderAsync(
         int width,
         int height,
-        Func<D3D11ShaderPreviewRenderer.SceneRenderer, CancellationToken, Scene3DShaderRenderOutcome> render,
+        Func<ShaderPreviewRenderer.SceneRenderer, CancellationToken, Scene3DShaderRenderOutcome> render,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(render);
@@ -626,10 +626,10 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         return renderer.TryGetUploadedTextureStub(assetCacheKey, srgb, dimension);
     }
 
-    public Task<T> InvokeAsync<T>(Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work) =>
+    public Task<T> InvokeAsync<T>(Func<ShaderPreviewRenderer.SceneRenderer, T> work) =>
         EnqueueUploadAsync(work, CancellationToken.None);
 
-    public Task<T> InvokeAsync<T>(Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work, CancellationToken cancellationToken) =>
+    public Task<T> InvokeAsync<T>(Func<ShaderPreviewRenderer.SceneRenderer, T> work, CancellationToken cancellationToken) =>
         EnqueueUploadAsync(work, cancellationToken);
 
     /// <summary>
@@ -637,7 +637,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     /// background streaming uploads and queued renders so UI interactions stay sub-millisecond.
     /// </summary>
     public Task<T> ScheduleInteractiveAsync<T>(
-        Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work,
+        Func<ShaderPreviewRenderer.SceneRenderer, T> work,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(work);
@@ -661,7 +661,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     }
 
     public Task<T> EnqueueUploadAsync<T>(
-        Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work,
+        Func<ShaderPreviewRenderer.SceneRenderer, T> work,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(work);
@@ -685,7 +685,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     }
 
     public Task EnqueueUploadAsync(
-        Action<D3D11ShaderPreviewRenderer.SceneRenderer> work,
+        Action<ShaderPreviewRenderer.SceneRenderer> work,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(work);
@@ -697,7 +697,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     }
 
     internal void EnqueueBackgroundCompile(
-        Action<D3D11ShaderPreviewRenderer.SceneRenderer> work,
+        Action<ShaderPreviewRenderer.SceneRenderer> work,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(work);
@@ -719,7 +719,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     }
 
     internal void EnqueuePreemptibleBackgroundCompile(
-        Func<D3D11ShaderPreviewRenderer.SceneRenderer, int, Func<bool>, int> stepRunner,
+        Func<ShaderPreviewRenderer.SceneRenderer, int, Func<bool>, int> stepRunner,
         CancellationToken cancellationToken = default,
         int startStep = 0)
     {
@@ -763,8 +763,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     }
 
     private void RequeuePreemptible(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
-        Func<D3D11ShaderPreviewRenderer.SceneRenderer, int, Func<bool>, int> stepRunner,
+        ShaderPreviewRenderer.SceneRenderer renderer,
+        Func<ShaderPreviewRenderer.SceneRenderer, int, Func<bool>, int> stepRunner,
         int startStep,
         long epoch,
         CancellationToken cancellationToken)
@@ -818,7 +818,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     }
 
     public Task<T> ScheduleRender<T>(
-        Func<D3D11ShaderPreviewRenderer.SceneRenderer, CancellationToken, T> work,
+        Func<ShaderPreviewRenderer.SceneRenderer, CancellationToken, T> work,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(work);
@@ -1397,7 +1397,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         }
     }
 
-    private D3D11ShaderPreviewRenderer.SceneRenderer GetOrCreateRenderer()
+    private ShaderPreviewRenderer.SceneRenderer GetOrCreateRenderer()
     {
         var existing = Volatile.Read(ref _renderer);
         if (existing != null)
@@ -1639,13 +1639,13 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         public bool CancelableByClearPending { get; } = cancelableByClearPending;
         public bool RequiresRenderer { get; } = requiresRenderer;
 
-        public abstract void Execute(D3D11ShaderPreviewRenderer.SceneRenderer? renderer);
+        public abstract void Execute(ShaderPreviewRenderer.SceneRenderer? renderer);
         public abstract void Cancel();
         public abstract void Fail(Exception ex);
     }
 
     private sealed class UploadWorkItem<T>(
-        Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work,
+        Func<ShaderPreviewRenderer.SceneRenderer, T> work,
         CancellationToken callerToken,
         long epoch,
         bool cancelableByClearPending = true)
@@ -1655,7 +1655,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
         public Task<T> Task => _completion.Task;
 
-        public override void Execute(D3D11ShaderPreviewRenderer.SceneRenderer? renderer) =>
+        public override void Execute(ShaderPreviewRenderer.SceneRenderer? renderer) =>
             _completion.TrySetResult(work(renderer!));
 
         public override void Cancel()
@@ -1674,12 +1674,12 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     }
 
     private sealed class BackgroundCompileWorkItem(
-        Action<D3D11ShaderPreviewRenderer.SceneRenderer> work,
+        Action<ShaderPreviewRenderer.SceneRenderer> work,
         CancellationToken callerToken,
         long epoch)
         : UploadWorkItem(callerToken, epoch, cancelableByClearPending: true, requiresRenderer: true)
     {
-        public override void Execute(D3D11ShaderPreviewRenderer.SceneRenderer? renderer)
+        public override void Execute(ShaderPreviewRenderer.SceneRenderer? renderer)
         {
             if (renderer == null)
             {
@@ -1720,7 +1720,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
         public Task<T> Task => _completion.Task;
 
-        public override void Execute(D3D11ShaderPreviewRenderer.SceneRenderer? renderer) =>
+        public override void Execute(ShaderPreviewRenderer.SceneRenderer? renderer) =>
             _completion.TrySetResult(work());
 
         public override void Cancel()
@@ -1743,14 +1743,14 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         public CancellationToken CallerToken { get; } = callerToken;
         public long Epoch { get; } = epoch;
 
-        public abstract void Execute(D3D11ShaderPreviewRenderer.SceneRenderer renderer, CancellationToken token);
+        public abstract void Execute(ShaderPreviewRenderer.SceneRenderer renderer, CancellationToken token);
         public abstract void PublishResult();
         public abstract void Cancel();
         public abstract void Fail(Exception ex);
     }
 
     private sealed class RenderWorkItem<T>(
-        Func<D3D11ShaderPreviewRenderer.SceneRenderer, CancellationToken, T> work,
+        Func<ShaderPreviewRenderer.SceneRenderer, CancellationToken, T> work,
         CancellationToken callerToken,
         long epoch)
         : RenderWorkItem(callerToken, epoch)
@@ -1760,7 +1760,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
         public Task<T> Task => _completion.Task;
 
-        public override void Execute(D3D11ShaderPreviewRenderer.SceneRenderer renderer, CancellationToken token) =>
+        public override void Execute(ShaderPreviewRenderer.SceneRenderer renderer, CancellationToken token) =>
             _result = work(renderer, token);
 
         public override void PublishResult()

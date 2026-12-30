@@ -577,9 +577,9 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
                 device.DrawVertices(3);
 
                 byte[] px = device.ReadPixels(srgbDst, 2, 2, PreviewTextureFormat.Rgba8Unorm);
-                int expectedR = (int)MathF.Round(D3D11ShaderPreviewRenderer.LinearToSrgbChannel(D3D11ShaderPreviewRenderer.AcesToneMap(0.0f)) * 255f);
-                int expectedG = (int)MathF.Round(D3D11ShaderPreviewRenderer.LinearToSrgbChannel(D3D11ShaderPreviewRenderer.AcesToneMap(0.5f)) * 255f);
-                int expectedB = (int)MathF.Round(D3D11ShaderPreviewRenderer.LinearToSrgbChannel(D3D11ShaderPreviewRenderer.AcesToneMap(2.0f)) * 255f);
+                int expectedR = (int)MathF.Round(ShaderPreviewRenderer.LinearToSrgbChannel(ShaderPreviewRenderer.AcesToneMap(0.0f)) * 255f);
+                int expectedG = (int)MathF.Round(ShaderPreviewRenderer.LinearToSrgbChannel(ShaderPreviewRenderer.AcesToneMap(0.5f)) * 255f);
+                int expectedB = (int)MathF.Round(ShaderPreviewRenderer.LinearToSrgbChannel(ShaderPreviewRenderer.AcesToneMap(2.0f)) * 255f);
 
                 Assert.InRange(Math.Abs(px[0] - expectedR), 0, 2);
                 Assert.InRange(Math.Abs(px[1] - expectedG), 0, 2);
@@ -621,9 +621,9 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
                 Assert.InRange((float)halves[1], 0.49f, 0.51f);
                 Assert.InRange((float)halves[2], 0.74f, 0.76f);
                 // Right pixel linearized from sRGB (188, 128, 64)
-                Assert.InRange(MathF.Abs((float)halves[4] - D3D11ShaderPreviewRenderer.SrgbToLinearChannel(188f / 255f)), 0f, 0.01f);
-                Assert.InRange(MathF.Abs((float)halves[5] - D3D11ShaderPreviewRenderer.SrgbToLinearChannel(128f / 255f)), 0f, 0.01f);
-                Assert.InRange(MathF.Abs((float)halves[6] - D3D11ShaderPreviewRenderer.SrgbToLinearChannel(64f / 255f)), 0f, 0.01f);
+                Assert.InRange(MathF.Abs((float)halves[4] - ShaderPreviewRenderer.SrgbToLinearChannel(188f / 255f)), 0f, 0.01f);
+                Assert.InRange(MathF.Abs((float)halves[5] - ShaderPreviewRenderer.SrgbToLinearChannel(128f / 255f)), 0f, 0.01f);
+                Assert.InRange(MathF.Abs((float)halves[6] - ShaderPreviewRenderer.SrgbToLinearChannel(64f / 255f)), 0f, 0.01f);
             }
 
             // --- 3b. BuiltinGammaTransparentMergePs unpremultiplies & blends sRGB transparents without double-gamma ---
@@ -671,10 +671,10 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
                 Assert.InRange((float)halves[0], 0.39f, 0.41f);
                 // Pixel 1: alpha=128/255 (~0.502), unpremult=(64/128)=0.5 -> SrgbToLinear(0.5) ~= 0.214 blended over 0.40 -> ~0.307
                 float a1 = 128f / 255f;
-                float expected1 = D3D11ShaderPreviewRenderer.SrgbToLinearChannel((64f / 255f) / a1) * a1 + 0.40f * (1f - a1);
+                float expected1 = ShaderPreviewRenderer.SrgbToLinearChannel((64f / 255f) / a1) * a1 + 0.40f * (1f - a1);
                 Assert.InRange(MathF.Abs((float)halves[4] - expected1), 0f, 0.015f);
                 // Pixel 2: additive (a=0) -> 0.40 + SrgbToLinear(128/255)
-                float expected2 = 0.40f + D3D11ShaderPreviewRenderer.SrgbToLinearChannel(128f / 255f);
+                float expected2 = 0.40f + ShaderPreviewRenderer.SrgbToLinearChannel(128f / 255f);
                 Assert.InRange(MathF.Abs((float)halves[8] - expected2), 0f, 0.015f);
             }
 

@@ -154,7 +154,7 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
         if (!IsD3D11Available()) return;
 
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device, enableSharedPresent: true);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device, enableSharedPresent: true);
 
         var (verts, indices) = BuildUnitCube();
         renderer.AddMesh(1, verts, indices);
@@ -167,7 +167,7 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
 
         var viewRh = NMatrix.CreateLookAt(new NVector3(0f, 1.5f, 4f), NVector3.Zero, NVector3.UnitY);
         var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.1f, 50f);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 1.5f, 4f));
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 1.5f, 4f));
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with
         {
             EnableShadows = false,
@@ -203,7 +203,7 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
         if (!IsD3D11Available()) return;
 
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         var (verts, indices) = BuildUnitCube();
         renderer.AddMesh(1, verts, indices);
@@ -216,7 +216,7 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
 
         var viewRh = NMatrix.CreateLookAt(new NVector3(0f, 1.5f, 4f), NVector3.Zero, NVector3.UnitY);
         var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.1f, 50f);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 1.5f, 4f));
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 1.5f, 4f));
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with
         {
             EnableShadows = false,
@@ -310,9 +310,9 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
         var noCullOpts = cullOpts with { EnableGpuOcclusionCulling = false };
 
         using var d3d = new D3D11PreviewDevice();
-        using var srD3d = new D3D11ShaderPreviewRenderer.SceneRenderer(d3d);
+        using var srD3d = new ShaderPreviewRenderer.SceneRenderer(d3d);
         using var d3dNoCull = new D3D11PreviewDevice();
-        using var srD3dNoCull = new D3D11ShaderPreviewRenderer.SceneRenderer(d3dNoCull);
+        using var srD3dNoCull = new ShaderPreviewRenderer.SceneRenderer(d3dNoCull);
 
         foreach (var sr in new[] { srD3d, srD3dNoCull })
         {
@@ -327,7 +327,7 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
             float angle = f * 0.24f;
             var eyeRh = new NVector3(MathF.Sin(angle) * 6.5f, 0.6f, -MathF.Cos(angle) * 6.5f);
             var viewRh = NMatrix.CreateLookAt(eyeRh, new NVector3(0f, 0f, 1.0f), NVector3.UnitY);
-            var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+            var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
 
             var cullFrame = srD3d.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, cullOpts);
             var refFrame = srD3dNoCull.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, noCullOpts);
@@ -394,11 +394,11 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
         var noCullOpts = cullOpts with { EnableGpuOcclusionCulling = false };
 
         using var d3d = new D3D11PreviewDevice();
-        using var srD3d = new D3D11ShaderPreviewRenderer.SceneRenderer(d3d);
+        using var srD3d = new ShaderPreviewRenderer.SceneRenderer(d3d);
         using var vkCull = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
-        using var srVkCull = new D3D11ShaderPreviewRenderer.SceneRenderer(vkCull);
+        using var srVkCull = new ShaderPreviewRenderer.SceneRenderer(vkCull);
         using var vkNoCull = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
-        using var srVkNoCull = new D3D11ShaderPreviewRenderer.SceneRenderer(vkNoCull);
+        using var srVkNoCull = new ShaderPreviewRenderer.SceneRenderer(vkNoCull);
 
         foreach (var sr in new[] { srD3d, srVkCull, srVkNoCull })
         {
@@ -413,7 +413,7 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
             float angle = f * 0.24f;
             var eyeRh = new NVector3(MathF.Sin(angle) * 6.5f, 0.6f, -MathF.Cos(angle) * 6.5f);
             var viewRh = NMatrix.CreateLookAt(eyeRh, new NVector3(0f, 0f, 1.0f), NVector3.UnitY);
-            var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+            var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
 
             var d3dFrame = srD3d.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, cullOpts);
             var vkCullFrame = srVkCull.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, cullOpts);
@@ -443,13 +443,13 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
         if (!IsVulkanAvailable()) return;
 
         using var vk = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
-        using var sr = new D3D11ShaderPreviewRenderer.SceneRenderer(vk);
+        using var sr = new ShaderPreviewRenderer.SceneRenderer(vk);
 
         var (verts, indices) = BuildUnitCube();
         ShaderPreviewRenderer.PackSplitStreams(verts, out var s0, out var s1, out _, out _);
         var slices = new[]
         {
-            new D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc(1, 0, indices.Length, new NVector3(-0.5f), new NVector3(0.5f))
+            new ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc(1, 0, indices.Length, new NVector3(-0.5f), new NVector3(0.5f))
         };
         sr.AddSharedVertexMeshSlices(s0, s1, null, indices, slices);
         sr.SetFallbackMaterial(1, new FallbackPbrMaterialData(
@@ -468,7 +468,7 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
 
         var viewRh = NMatrix.CreateLookAt(new NVector3(0f, 0f, 7f), NVector3.Zero, NVector3.UnitY);
         var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.1f, 50f);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 0f, 7f));
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 0f, 7f));
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with
         {
             EnableShadows = false,
@@ -501,7 +501,7 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
         if (!IsVulkanAvailable()) return;
 
         using var vk = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(vk);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(vk);
 
         var (verts, indices) = BuildUnitCube();
         renderer.AddMesh(1, verts, indices);
@@ -544,7 +544,7 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
         var skin = Enumerable.Repeat(NMatrix.Identity, 16).ToArray();
         var viewRh = NMatrix.CreateLookAt(new NVector3(0f, 1.5f, 4f), NVector3.Zero, NVector3.UnitY);
         var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.1f, 50f);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 1.5f, 4f));
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 1.5f, 4f));
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with
         {
             EnableShadows = true,

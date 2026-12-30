@@ -367,12 +367,12 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         float[] unitSamples = [0f, 0.0005f, 0.0031308f, 0.01f, 0.05f, 0.18f, 0.214041144f, 0.5f, 0.75f, 0.99f, 1f];
         foreach (float lin in unitSamples)
         {
-            float srgb = D3D11ShaderPreviewRenderer.LinearToSrgbChannel(lin);
-            float srgbExt = D3D11ShaderPreviewRenderer.LinearToSrgbExtendedChannel(lin);
+            float srgb = ShaderPreviewRenderer.LinearToSrgbChannel(lin);
+            float srgbExt = ShaderPreviewRenderer.LinearToSrgbExtendedChannel(lin);
             Assert.True(MathF.Abs(srgb - srgbExt) <= 1e-6f);
             Assert.True(MathF.Abs(srgb - SoftUniformDefaults.LinearToSrgb(lin)) <= 1e-6f);
 
-            float back = D3D11ShaderPreviewRenderer.SrgbToLinearChannel(srgb);
+            float back = ShaderPreviewRenderer.SrgbToLinearChannel(srgb);
             float backSoft = SoftUniformDefaults.SrgbToLinear(srgb);
             Assert.True(MathF.Abs(back - lin) <= 1e-5f, $"sRGB round-trip failed for linear={lin}: got {back}.");
             Assert.True(MathF.Abs(backSoft - lin) <= 1e-5f, $"SoftUniformDefaults sRGB round-trip failed for linear={lin}: got {backSoft}.");
@@ -383,8 +383,8 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         float prevBack = 0f;
         foreach (float lin in hdrSamples)
         {
-            float srgbExt = D3D11ShaderPreviewRenderer.LinearToSrgbExtendedChannel(lin);
-            float back = D3D11ShaderPreviewRenderer.SrgbToLinearChannel(srgbExt);
+            float srgbExt = ShaderPreviewRenderer.LinearToSrgbExtendedChannel(lin);
+            float back = ShaderPreviewRenderer.SrgbToLinearChannel(srgbExt);
             Assert.True(float.IsFinite(srgbExt) && srgbExt > prevSrgb, $"Expected extended sRGB to grow monotonically at {lin} (got {srgbExt}, prev {prevSrgb}).");
             Assert.True(MathF.Abs(back - lin) <= 1e-4f, $"Extended HDR sRGB round-trip failed at {lin}: got {back}.");
             Assert.True(back > prevBack);
@@ -704,7 +704,7 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
             (Half)10.0f, (Half)10.0f, (Half)10.0f, (Half)1.0f,
             Half.NaN, Half.PositiveInfinity, (Half)(-1.0f), (Half)1.0f
         ];
-        byte[] opaqueOut = D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(opaqueInput, pixelCount: 4, transparent: false);
+        byte[] opaqueOut = ShaderPreviewRenderer.ResolveHdrToRgba8(opaqueInput, pixelCount: 4, transparent: false);
         Assert.True(opaqueOut[0] < opaqueOut[4] && opaqueOut[4] < opaqueOut[8]);
         Assert.Equal(0, opaqueOut[12]);
         Assert.Equal(0, opaqueOut[13]);
@@ -712,7 +712,7 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         Assert.Equal(255, opaqueOut[15]);
 
         Half[] straightInput = [(Half)0.25f, (Half)0.1f, (Half)0.05f, (Half)0.5f];
-        byte[] straightOut = D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(straightInput, pixelCount: 1, transparent: true);
+        byte[] straightOut = ShaderPreviewRenderer.ResolveHdrToRgba8(straightInput, pixelCount: 1, transparent: true);
         Assert.InRange(straightOut[3], 126, 129);
         Assert.True(straightOut[0] > straightOut[1] && straightOut[1] > straightOut[2] && straightOut[2] > 0);
 
@@ -725,7 +725,7 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
             additiveInput[i * 4 + 2] = (Half)0.25f;
             additiveInput[i * 4 + 3] = (Half)alphaSweep[i];
         }
-        byte[] additiveOut = D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(additiveInput, alphaSweep.Length, transparent: true);
+        byte[] additiveOut = ShaderPreviewRenderer.ResolveHdrToRgba8(additiveInput, alphaSweep.Length, transparent: true);
         Assert.True(additiveOut[0] > 180 && additiveOut[1] > 100 && additiveOut[2] > 70);
         for (int i = 1; i < alphaSweep.Length; i++)
         {
@@ -737,9 +737,9 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         }
 
         byte[] destination = new byte[alphaSweep.Length * 4];
-        D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(additiveInput, alphaSweep.Length, transparent: true, destination);
+        ShaderPreviewRenderer.ResolveHdrToRgba8(additiveInput, alphaSweep.Length, transparent: true, destination);
         long before = GC.GetAllocatedBytesForCurrentThread();
-        D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(additiveInput, alphaSweep.Length, transparent: true, destination);
+        ShaderPreviewRenderer.ResolveHdrToRgba8(additiveInput, alphaSweep.Length, transparent: true, destination);
         long after = GC.GetAllocatedBytesForCurrentThread();
         Assert.Equal(0L, after - before);
     }
@@ -748,48 +748,48 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
     public void BlendStateHelpers_ClassifyAllTransparentBlendModesAndOperators()
     {
         var disabled = new ShaderPreviewState { Blend = false, Source = ShaderPreviewBlend.SrcAlpha, Destination = ShaderPreviewBlend.OneMinusSrcAlpha };
-        Assert.False(D3D11ShaderPreviewRenderer.HasColorBlending(disabled));
-        Assert.False(D3D11ShaderPreviewRenderer.HasAnyBlending(disabled));
-        Assert.Equal(disabled, D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(disabled));
+        Assert.False(ShaderPreviewRenderer.HasColorBlending(disabled));
+        Assert.False(ShaderPreviewRenderer.HasAnyBlending(disabled));
+        Assert.Equal(disabled, ShaderPreviewRenderer.AdjustTransparentOverlayBlend(disabled));
 
         var identity = new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.One, Destination = ShaderPreviewBlend.Zero, Operation = ShaderPreviewBlendOp.Add };
-        Assert.False(D3D11ShaderPreviewRenderer.HasColorBlending(identity));
-        Assert.False(D3D11ShaderPreviewRenderer.HasAnyBlending(identity));
+        Assert.False(ShaderPreviewRenderer.HasColorBlending(identity));
+        Assert.False(ShaderPreviewRenderer.HasAnyBlending(identity));
 
         var alphaOnly = identity with { SourceAlpha = ShaderPreviewBlend.SrcAlpha, DestinationAlpha = ShaderPreviewBlend.OneMinusSrcAlpha };
-        Assert.False(D3D11ShaderPreviewRenderer.HasColorBlending(alphaOnly));
-        Assert.True(D3D11ShaderPreviewRenderer.HasAnyBlending(alphaOnly));
+        Assert.False(ShaderPreviewRenderer.HasColorBlending(alphaOnly));
+        Assert.True(ShaderPreviewRenderer.HasAnyBlending(alphaOnly));
 
-        var straight = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.SrcAlpha, Destination = ShaderPreviewBlend.OneMinusSrcAlpha });
+        var straight = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.SrcAlpha, Destination = ShaderPreviewBlend.OneMinusSrcAlpha });
         Assert.Equal(ShaderPreviewBlend.One, straight.SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.OneMinusSrcAlpha, straight.DestinationAlpha);
         Assert.Equal(ShaderPreviewBlendOp.Add, straight.AlphaOperation);
 
-        var premul = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.One, Destination = ShaderPreviewBlend.OneMinusSrcAlpha });
+        var premul = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.One, Destination = ShaderPreviewBlend.OneMinusSrcAlpha });
         Assert.Equal(ShaderPreviewBlend.One, premul.SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.OneMinusSrcAlpha, premul.DestinationAlpha);
 
-        var additive = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.One, Destination = ShaderPreviewBlend.One });
+        var additive = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.One, Destination = ShaderPreviewBlend.One });
         Assert.Equal(ShaderPreviewBlend.Zero, additive.SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.One, additive.DestinationAlpha);
 
-        var softAdditive = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.OneMinusDstColor, Destination = ShaderPreviewBlend.One });
+        var softAdditive = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.OneMinusDstColor, Destination = ShaderPreviewBlend.One });
         Assert.Equal(ShaderPreviewBlend.Zero, softAdditive.SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.One, softAdditive.DestinationAlpha);
 
-        var multiplicative = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.DstColor, Destination = ShaderPreviewBlend.Zero });
+        var multiplicative = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.DstColor, Destination = ShaderPreviewBlend.Zero });
         Assert.Equal(ShaderPreviewBlend.One, multiplicative.SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.OneMinusSrcAlpha, multiplicative.DestinationAlpha);
 
-        var maxOp = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.One, Destination = ShaderPreviewBlend.One, Operation = ShaderPreviewBlendOp.Max });
+        var maxOp = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.One, Destination = ShaderPreviewBlend.One, Operation = ShaderPreviewBlendOp.Max });
         Assert.Equal(ShaderPreviewBlend.One, maxOp.SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.One, maxOp.DestinationAlpha);
         Assert.Equal(ShaderPreviewBlendOp.Max, maxOp.AlphaOperation);
 
-        var minOp = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.One, Destination = ShaderPreviewBlend.One, Operation = ShaderPreviewBlendOp.Min });
+        var minOp = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.One, Destination = ShaderPreviewBlend.One, Operation = ShaderPreviewBlendOp.Min });
         Assert.Equal(ShaderPreviewBlendOp.Min, minOp.AlphaOperation);
 
-        var revSub = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.One, Destination = ShaderPreviewBlend.One, Operation = ShaderPreviewBlendOp.RevSub });
+        var revSub = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState { Blend = true, Source = ShaderPreviewBlend.One, Destination = ShaderPreviewBlend.One, Operation = ShaderPreviewBlendOp.RevSub });
         Assert.Equal(ShaderPreviewBlend.One, revSub.SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.OneMinusSrcAlpha, revSub.DestinationAlpha);
         Assert.Equal(ShaderPreviewBlendOp.Add, revSub.AlphaOperation);
@@ -830,7 +830,7 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         const int height = 32;
 
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         byte[] vs = BuildFullscreenNdcVsDxbc();
         renderer.AddMesh(1, CreateNdcQuadVertices(-1f, 1f, -1f, 1f), [0u, 1u, 2u, 0u, 2u, 3u]);
@@ -846,7 +846,7 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         renderer.AddMaterial(13, CreateBuiltinGammaScene("GammaAdditiveHdr", vs, BuildConstantColorPsDxbc(2.0f, 0.25f, 0.0f, 0.25f), additiveState));
 
         var proj = NumericsMatrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 3f, (float)width / height, 0.1f, 100f);
-        var (v, p, e) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(NumericsMatrix4x4.Identity, proj, NumericsVector3.Zero);
+        var (v, p, e) = ShaderPreviewRenderer.ConvertSceneCamera(NumericsMatrix4x4.Identity, proj, NumericsVector3.Zero);
         Scene3DShaderDraw[] alphaDraws = [new(ItemIndex: 1, MaterialKey: 10, MeshKey: 1, NumericsMatrix4x4.Identity, ViewDepth: 1f)];
 
         var preservedFrame = renderer.Render(
@@ -983,36 +983,36 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
     [Fact]
     public void RequiresDestinationColorBlend_ClassifiesDestinationDependentBlends()
     {
-        Assert.False(D3D11ShaderPreviewRenderer.RequiresDestinationColorBlend(new ShaderPreviewState { Blend = false }));
-        Assert.False(D3D11ShaderPreviewRenderer.RequiresDestinationColorBlend(new ShaderPreviewState
+        Assert.False(ShaderPreviewRenderer.RequiresDestinationColorBlend(new ShaderPreviewState { Blend = false }));
+        Assert.False(ShaderPreviewRenderer.RequiresDestinationColorBlend(new ShaderPreviewState
         {
             Blend = true,
             Source = ShaderPreviewBlend.SrcAlpha,
             Destination = ShaderPreviewBlend.OneMinusSrcAlpha,
             Operation = ShaderPreviewBlendOp.Add
         }));
-        Assert.False(D3D11ShaderPreviewRenderer.RequiresDestinationColorBlend(new ShaderPreviewState
+        Assert.False(ShaderPreviewRenderer.RequiresDestinationColorBlend(new ShaderPreviewState
         {
             Blend = true,
             Source = ShaderPreviewBlend.One,
             Destination = ShaderPreviewBlend.One,
             Operation = ShaderPreviewBlendOp.Add
         }));
-        Assert.True(D3D11ShaderPreviewRenderer.RequiresDestinationColorBlend(new ShaderPreviewState
+        Assert.True(ShaderPreviewRenderer.RequiresDestinationColorBlend(new ShaderPreviewState
         {
             Blend = true,
             Source = ShaderPreviewBlend.DstColor,
             Destination = ShaderPreviewBlend.Zero,
             Operation = ShaderPreviewBlendOp.Add
         }));
-        Assert.True(D3D11ShaderPreviewRenderer.RequiresDestinationColorBlend(new ShaderPreviewState
+        Assert.True(ShaderPreviewRenderer.RequiresDestinationColorBlend(new ShaderPreviewState
         {
             Blend = true,
             Source = ShaderPreviewBlend.Zero,
             Destination = ShaderPreviewBlend.SrcColor,
             Operation = ShaderPreviewBlendOp.Add
         }));
-        Assert.True(D3D11ShaderPreviewRenderer.RequiresDestinationColorBlend(new ShaderPreviewState
+        Assert.True(ShaderPreviewRenderer.RequiresDestinationColorBlend(new ShaderPreviewState
         {
             Blend = true,
             Source = ShaderPreviewBlend.One,
@@ -1029,7 +1029,7 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         const int height = 32;
 
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         byte[] vs = BuildFullscreenNdcVsDxbc();
         byte[] bgPs = BuildConstantColorPsDxbc(0.8f, 0.8f, 0.8f, 1.0f);
@@ -1078,7 +1078,7 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         renderer.AddMaterial(30, mulGammaQueue);
 
         var proj = NumericsMatrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 3f, (float)width / height, 0.1f, 100f);
-        var (v, p, e) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(NumericsMatrix4x4.Identity, proj, NumericsVector3.Zero);
+        var (v, p, e) = ShaderPreviewRenderer.ConvertSceneCamera(NumericsMatrix4x4.Identity, proj, NumericsVector3.Zero);
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with
         {
             EnableShadows = false,
@@ -1121,7 +1121,7 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         const int height = 32;
 
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         byte[] vs = BuildFullscreenNdcVsDxbc();
         byte[] opaquePs = BuildConstantColorPsDxbc(0.2f, 0.4f, 0.6f, 1.0f);
@@ -1188,7 +1188,7 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         renderer.AddMaterial(20, BuildCameraTextureGammaTransparentScene());
 
         var proj = NumericsMatrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 3f, (float)width / height, 0.1f, 100f);
-        var (v, p, e) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(NumericsMatrix4x4.Identity, proj, NumericsVector3.Zero);
+        var (v, p, e) = ShaderPreviewRenderer.ConvertSceneCamera(NumericsMatrix4x4.Identity, proj, NumericsVector3.Zero);
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false, EnableFog = false };
         Scene3DShaderDraw[] draws =
         [

@@ -2,7 +2,6 @@ using System;
 using System.Buffers;
 using System.IO;
 using System.Runtime.InteropServices;
-using AssetStudio.Avalonia.Services.Vulkan;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -158,8 +157,8 @@ internal sealed class TexturePreviewRenderer(IShaderPreviewDevice device) : IDis
         device.ClearBindings();
         if (_target.IsValid)
         {
-            if (device is VulkanPreviewDevice vk)
-                vk.WaitForSharedTextureConsumer(_target);
+            if (device is IZeroCopyPresentDevice zeroCopy)
+                zeroCopy.WaitForSharedTextureConsumer(_target);
             device.DestroyTexture(_target);
             _target = default;
             TargetWidth = TargetHeight = 0;
@@ -173,13 +172,13 @@ internal sealed class TexturePreviewRenderer(IShaderPreviewDevice device) : IDis
 
     private void CreateTarget(int width, int height)
     {
-        if (device is VulkanPreviewDevice vk)
+        if (device is IZeroCopyPresentDevice zeroCopy)
         {
-            if (!vk.Capabilities.SupportsZeroCopyPresentation || !vk.Capabilities.SupportsZeroCopyExternalSemaphores)
+            if (!device.Capabilities.SupportsZeroCopyPresentation || !device.Capabilities.SupportsZeroCopyExternalSemaphores)
                 throw new NotSupportedException("Vulkan texture presentation requires shared images and semaphores.");
             var kind = OperatingSystem.IsWindows() ? PreviewZeroCopyHandleType.VulkanOpaqueWin32 : PreviewZeroCopyHandleType.VulkanOpaqueFd;
-            _target = vk.CreateExportablePresentTexture(width, height, OutputFormat, kind);
-            vk.SetSharedTextureExternalSemaphoreSync(_target, true);
+            _target = zeroCopy.CreateExportablePresentTexture(width, height, OutputFormat, kind);
+            zeroCopy.SetSharedTextureExternalSemaphoreSync(_target, true);
         }
         else if (device is D3D11PreviewDevice dx)
         {

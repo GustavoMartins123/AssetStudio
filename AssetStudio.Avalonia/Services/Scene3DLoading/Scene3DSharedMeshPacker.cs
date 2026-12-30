@@ -233,7 +233,7 @@ internal static class Scene3DSharedMeshPacker
         ArgumentNullException.ThrowIfNull(indicesRightHanded);
 
         int vertexCount = interleavedRightHanded.Length / Scene3DMeshGeometryPayload.VertexFloatStride;
-        var indices = D3D11ShaderPreviewRenderer.ConvertSceneIndices(indicesRightHanded);
+        var indices = ShaderPreviewRenderer.ConvertSceneIndices(indicesRightHanded);
         if (vertexCount == 0 || indices.Length < 3)
         {
             throw new InvalidDataException("The scene mesh has no triangles.");
@@ -589,7 +589,7 @@ internal static class Scene3DSharedMeshPacker
                 }
             }
 
-            var sliceDescs = new D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc[partition.Count];
+            var sliceDescs = new ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc[partition.Count];
             visitedMark = ArrayPool<int>.Shared.Rent(packedVertexCount);
             Array.Clear(visitedMark, 0, packedVertexCount);
             var uniqueSliceVerts = new List<int>(256);
@@ -637,7 +637,7 @@ internal static class Scene3DSharedMeshPacker
                 }
 
                 var batchSlice = allSlices[partition[p].SliceOrdinal];
-                sliceDescs[p] = new D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc(
+                sliceDescs[p] = new ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc(
                     MeshKey: batchSlice.MeshIndex,
                     StartIndex: start,
                     IndexCount: count,

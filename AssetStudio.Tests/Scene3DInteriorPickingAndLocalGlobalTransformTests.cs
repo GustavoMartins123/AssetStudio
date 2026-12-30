@@ -148,7 +148,7 @@ public sealed class Scene3DInteriorPickingAndLocalGlobalTransformTests
             return;
         }
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer();
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer();
 
         // Hollow room enclosing the camera at (0, 0, 0), looking along -Z (RH -> Unity LH negates X only, preserving Z!):
         // - Far interior wall in front of camera at Unity z = -6 (RH z = -6), covering Unity x in [-6, 1] (leaving an open window for Unity x > 1).

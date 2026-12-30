@@ -2522,7 +2522,7 @@ public sealed class ProjectAndTabIsolationTests
 
         var builder = new SceneFrameBuilder(state);
         using var device = new Scene3DShaderViewTests.RecordingScenePreviewDevice(ShaderPreviewBackendKind.Vulkan, "Recording");
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         // Reset scene before retired worker runs with drawStateA.
         state.ClearSceneState();
@@ -2582,7 +2582,7 @@ public sealed class ProjectAndTabIsolationTests
         var snapshot = new Scene3DPreviewSnapshot { SceneTitle = "aborted_transition_scene" };
         using var state = new Scene3DShaderViewSessionState { Snapshot = snapshot };
         using var device = new Scene3DShaderViewTests.RecordingScenePreviewDevice(ShaderPreviewBackendKind.Vulkan, "Recording");
-        using var worker = new Scene3DShaderViewWorker(() => new D3D11ShaderPreviewRenderer.SceneRenderer(device));
+        using var worker = new Scene3DShaderViewWorker(() => new ShaderPreviewRenderer.SceneRenderer(device));
         state.Worker = worker;
         state.ReplacePrepCts(new CancellationTokenSource());
         state.DispatchedFastMeshIndices.Add(7);

@@ -41,10 +41,10 @@ public sealed class PreviewMemoryLessTests
     public void CanPackIndices16_RespectsUInt16BoundaryAndAvoidsPrimitiveRestartSentinel()
     {
         uint[] maxValid16 = [0u, 1u, 65534u];
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.CanPackIndices16(maxValid16, vertexCount: 65535));
-        Assert.False(D3D11ShaderPreviewRenderer.SceneRenderer.CanPackIndices16(maxValid16, vertexCount: 65536));
-        Assert.False(D3D11ShaderPreviewRenderer.SceneRenderer.CanPackIndices16([0u, 1u, 65535u], vertexCount: 65535));
-        Assert.False(D3D11ShaderPreviewRenderer.SceneRenderer.CanPackIndices16(maxValid16, vertexCount: 0));
+        Assert.True(ShaderPreviewRenderer.SceneRenderer.CanPackIndices16(maxValid16, vertexCount: 65535));
+        Assert.False(ShaderPreviewRenderer.SceneRenderer.CanPackIndices16(maxValid16, vertexCount: 65536));
+        Assert.False(ShaderPreviewRenderer.SceneRenderer.CanPackIndices16([0u, 1u, 65535u], vertexCount: 65535));
+        Assert.False(ShaderPreviewRenderer.SceneRenderer.CanPackIndices16(maxValid16, vertexCount: 0));
 
         if (!IsD3D11Available())
         {
@@ -55,13 +55,13 @@ public sealed class PreviewMemoryLessTests
         BuildQuadGridSplitMesh(quads, out var s0, out var s1, out var indices, out var min, out var max);
 
         using var dev16 = new D3D11PreviewDevice();
-        using var r16 = new D3D11ShaderPreviewRenderer.SceneRenderer(dev16);
+        using var r16 = new ShaderPreviewRenderer.SceneRenderer(dev16);
         long base16 = dev16.TrackedGpuMemoryBytes;
         r16.AddPrepackedMesh(1, s0, s1, null, indices, min, max);
         long delta16 = dev16.TrackedGpuMemoryBytes - base16;
 
         using var dev32 = new D3D11PreviewDevice();
-        using var r32 = new D3D11ShaderPreviewRenderer.SceneRenderer(dev32) { ForceDisableIndex16 = true };
+        using var r32 = new ShaderPreviewRenderer.SceneRenderer(dev32) { ForceDisableIndex16 = true };
         long base32 = dev32.TrackedGpuMemoryBytes;
         r32.AddPrepackedMesh(1, s0, s1, null, indices, min, max);
         long delta32 = dev32.TrackedGpuMemoryBytes - base32;
@@ -89,7 +89,7 @@ public sealed class PreviewMemoryLessTests
         byte[] RenderScenario(bool disableIndex16, bool enableGpuCulling, bool disableInstancing, out int idx16Count, out int indirectCount)
         {
             using var device = new D3D11PreviewDevice();
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device)
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device)
             {
                 ForceDisableIndex16 = disableIndex16,
                 ForceDisableInstancing = disableInstancing
@@ -192,7 +192,7 @@ public sealed class PreviewMemoryLessTests
         var sharedS0 = new List<ShaderPreviewRenderer.PositionUv0Vertex>();
         var sharedS1 = new List<ShaderPreviewRenderer.ShadingVertex>();
         var sharedIdx = new List<uint>();
-        var sliceDescs = new List<D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc>();
+        var sliceDescs = new List<ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc>();
         var perSliceData = new List<(ShaderPreviewRenderer.PositionUv0Vertex[] S0, ShaderPreviewRenderer.ShadingVertex[] S1, uint[] Idx, Vector3 Min, Vector3 Max)>();
 
         for (int s = 0; s < sliceCenters.Length; s++)
@@ -232,7 +232,7 @@ public sealed class PreviewMemoryLessTests
                 sharedIdx.Add(baseV + localIdx[i]);
             }
 
-            sliceDescs.Add(new D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc(
+            sliceDescs.Add(new ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc(
                 MeshKey: 100 + s,
                 StartIndex: startIdx,
                 IndexCount: localIdx.Length,
@@ -260,7 +260,7 @@ public sealed class PreviewMemoryLessTests
         }
 
         using var devShared = new D3D11PreviewDevice();
-        using var rShared = new D3D11ShaderPreviewRenderer.SceneRenderer(devShared);
+        using var rShared = new ShaderPreviewRenderer.SceneRenderer(devShared);
         rShared.AddMaterial(1, PrepareSimpleInstancedPipelineMaterial("Synthetic/SharedSliceParity", renderPipelineTag: "UniversalPipeline"));
         long memBeforeMesh = devShared.TrackedGpuMemoryBytes;
         rShared.AddSharedVertexMeshSlices(sharedS0.ToArray(), sharedS1.ToArray(), null, sharedIdx.ToArray(), sliceDescs);
@@ -272,7 +272,7 @@ public sealed class PreviewMemoryLessTests
         Assert.True(memAfterShared > memBeforeMesh);
 
         using var devStandalone = new D3D11PreviewDevice();
-        using var rStandalone = new D3D11ShaderPreviewRenderer.SceneRenderer(devStandalone);
+        using var rStandalone = new ShaderPreviewRenderer.SceneRenderer(devStandalone);
         rStandalone.AddMaterial(1, PrepareSimpleInstancedPipelineMaterial("Synthetic/SharedSliceParity", renderPipelineTag: "UniversalPipeline"));
         for (int s = 0; s < perSliceData.Count; s++)
         {

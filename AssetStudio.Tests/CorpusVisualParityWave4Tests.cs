@@ -30,11 +30,11 @@ public sealed class CorpusVisualParityWave4Tests
     {
         float ev13Exposure = 1f / (MathF.Pow(2f, 13f) * HdrpVolumeSettings.ImperfectLensAttenuation);
 
-        Assert.Equal(1f, D3D11ShaderPreviewRenderer.SceneRenderer.ResolveFallbackHdrpExposureScaleValue(false, ev13Exposure));
-        Assert.Equal(ev13Exposure, D3D11ShaderPreviewRenderer.SceneRenderer.ResolveFallbackHdrpExposureScaleValue(true, ev13Exposure), 6);
-        Assert.Equal(1f, D3D11ShaderPreviewRenderer.SceneRenderer.ResolveFallbackHdrpExposureScaleValue(true, 0f));
+        Assert.Equal(1f, ShaderPreviewRenderer.SceneRenderer.ResolveFallbackHdrpExposureScaleValue(false, ev13Exposure));
+        Assert.Equal(ev13Exposure, ShaderPreviewRenderer.SceneRenderer.ResolveFallbackHdrpExposureScaleValue(true, ev13Exposure), 6);
+        Assert.Equal(1f, ShaderPreviewRenderer.SceneRenderer.ResolveFallbackHdrpExposureScaleValue(true, 0f));
 
-        var scaledSpec = D3D11ShaderPreviewRenderer.SceneRenderer.ScaleFallbackSpecCubeHdr(
+        var scaledSpec = ShaderPreviewRenderer.SceneRenderer.ScaleFallbackSpecCubeHdr(
             new NumericsVector4(1000f, 1f, 0f, 0f),
             ev13Exposure);
         Assert.InRange(scaledSpec.X, 1000f * ev13Exposure - 1e-4f, 1000f * ev13Exposure + 1e-4f);
@@ -77,7 +77,7 @@ public sealed class CorpusVisualParityWave4Tests
 
         // Scene Lights mode: reconstructs physical 100,000 Lux * exposure (~10.17 linear) instead of clamped 16 without exposure.
         var sceneLighting = Scene3DSceneBuilder.ComputeEffectiveLighting([sunLight], useSceneLights: true, env, new NumericsVector3(0f, 0f, 4f));
-        var resolvedSceneMain = D3D11ShaderPreviewRenderer.SceneRenderer.ResolveFallbackMainLightColorLinearValue(
+        var resolvedSceneMain = ShaderPreviewRenderer.SceneRenderer.ResolveFallbackMainLightColorLinearValue(
             isHdrpScene: true,
             defaultMainLightColorLinear: new NumericsVector3(16f, 16f, 16f),
             sceneLighting: sceneLighting,
@@ -88,7 +88,7 @@ public sealed class CorpusVisualParityWave4Tests
         // Studio Lights mode (!UsingSceneLights): preserves pre-exposed default main light without physical EV attenuation.
         var studioLighting = Scene3DSceneBuilder.ComputeEffectiveLighting([sunLight], useSceneLights: false, env, new NumericsVector3(0f, 0f, 4f));
         var studioDefault = new NumericsVector3(1.1f, 1.05f, 1.0f);
-        var resolvedStudioMain = D3D11ShaderPreviewRenderer.SceneRenderer.ResolveFallbackMainLightColorLinearValue(
+        var resolvedStudioMain = ShaderPreviewRenderer.SceneRenderer.ResolveFallbackMainLightColorLinearValue(
             isHdrpScene: true,
             defaultMainLightColorLinear: studioDefault,
             sceneLighting: studioLighting,
@@ -112,7 +112,7 @@ public sealed class CorpusVisualParityWave4Tests
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -133,7 +133,7 @@ public sealed class CorpusVisualParityWave4Tests
             IsDoubleSided: true);
 
         byte[] d3d11Pixels;
-        using (var d3d11 = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()))
+        using (var d3d11 = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()))
         {
             d3d11.SetFallbackMaterial(1, fallbackMat);
             AddUnitQuadMesh(d3d11, meshKey: 1);
@@ -148,7 +148,7 @@ public sealed class CorpusVisualParityWave4Tests
         if (VulkanPreviewDevice.IsAvailable(out _, forceSoftware: false))
         {
             byte[] vkPixels;
-            using (var vk = new D3D11ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice(forceSoftware: false)))
+            using (var vk = new ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice(forceSoftware: false)))
             {
                 vk.SetFallbackMaterial(1, fallbackMat);
                 AddUnitQuadMesh(vk, meshKey: 1);
@@ -1015,7 +1015,7 @@ public sealed class CorpusVisualParityWave4Tests
         }
     }
 
-    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddUnitQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [

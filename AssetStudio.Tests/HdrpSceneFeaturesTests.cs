@@ -107,7 +107,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             prepareOptions);
 
         using var countingDevice = new CountingPreviewDevice(new D3D11PreviewDevice());
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(countingDevice);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(countingDevice);
         renderer.AddMaterial(1, receiverScene);
         renderer.AddMaterial(2, occluderScene);
         renderer.AddMaterial(3, distractorScene);
@@ -123,7 +123,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -224,7 +224,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -252,7 +252,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
                 rt3Value,
                 prepareOptions);
 
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
             renderer.AddMaterial(1, receiver);
             renderer.AddMaterial(2, decal);
             AddUnitQuadMesh(renderer, meshKey: 1);
@@ -339,7 +339,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         Assert.NotNull(scene.HdrpDepthDraw);
 
         using var countingDevice = new CountingPreviewDevice(new D3D11PreviewDevice());
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(countingDevice);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(countingDevice);
         renderer.AddMaterial(1, scene);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -351,7 +351,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -449,7 +449,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         Assert.NotNull(forwardMat.ShadowCasterDraw);
 
         using var countingDevice = new CountingPreviewDevice(new D3D11PreviewDevice());
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(countingDevice);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(countingDevice);
         renderer.AddMaterial(1, deferredMat);
         renderer.AddMaterial(2, forwardMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
@@ -464,7 +464,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 60f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -510,7 +510,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             new(3, MaterialKey: 1, MeshKey: 2, WorldUnity: NumericsMatrix4x4.CreateScale(0.6f, 0.6f, 1f) * NumericsMatrix4x4.CreateTranslation( 1.4f, 0.6f, 2.0f), ViewDepth: 4f, CastShadows: Renderer.ShadowCastingModeShadowsOnly)
         ];
 
-        Scene3DShaderFrame RenderFrame(D3D11ShaderPreviewRenderer.SceneRenderer target, bool shadows = true) =>
+        Scene3DShaderFrame RenderFrame(ShaderPreviewRenderer.SceneRenderer target, bool shadows = true) =>
             target.Render(draws, view, projection, eye, size, size, 0f, CancellationToken.None,
                 Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = shadows, EnableSkybox = false },
                 lighting, camera.NearPlane, camera.FarPlane);
@@ -559,7 +559,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var replacedMesh = RenderFrame(renderer);
         int replacementRedraws = renderer.LastFrameHdrpShadowCascadeRedraws;
 
-        using var control = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var control = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         control.AddMaterial(1, deferredMat);
         control.AddMaterial(2, forwardMat);
         AddUnitQuadMesh(control, meshKey: 1);
@@ -613,7 +613,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
                 [new ShaderPreviewSubShader(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["RenderPipeline"] = "HDRenderPipeline" }, "", [gbufferPass, scPass])]),
             sceneOptions: prepareOptions);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, deferredMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
         AddUnitQuadMesh(renderer, meshKey: 2);
@@ -626,7 +626,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 60f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -637,7 +637,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             new(1, MaterialKey: 1, MeshKey: 2, WorldUnity: NumericsMatrix4x4.CreateScale(0.45f, 0.45f, 1f) * NumericsMatrix4x4.CreateTranslation(0f, 0f, 1.8f), ViewDepth: 3.7f, CastShadows: Renderer.ShadowCastingModeShadowsOnly)
         ];
 
-        Scene3DShaderFrame RenderFrame(D3D11ShaderPreviewRenderer.SceneRenderer target, Scene3DEffectiveLighting lighting, bool shadows = true) =>
+        Scene3DShaderFrame RenderFrame(ShaderPreviewRenderer.SceneRenderer target, Scene3DEffectiveLighting lighting, bool shadows = true) =>
             target.Render(draws, view, projection, eye, size, size, 0f, CancellationToken.None,
                 Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = shadows, EnableSkybox = false },
                 lighting, camera.NearPlane, camera.FarPlane);
@@ -735,7 +735,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var replacedMesh = RenderFrame(renderer, pointLighting);
         int replacementDraws = renderer.LastFrameHdrpShadowDrawCount;
 
-        using var control = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var control = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         control.AddMaterial(1, deferredMat);
         AddUnitQuadMesh(control, meshKey: 1);
         AddUnitQuadMesh(control, meshKey: 2, singleTriangle: true);
@@ -781,7 +781,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var emissiveProjectorScene = PrepareSyntheticHdrpDecalProjector(includeEmissive: true, prepareOptions);
         Assert.NotNull(emissiveProjectorScene.HdrpDecalEmissiveDraw);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, receiverScene);
         renderer.AddMaterial(10, projectorScene);
         renderer.AddMaterial(11, emissiveProjectorScene);
@@ -846,7 +846,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
 
         // 1. Outside camera (z = +5.0): decal layer 0x1 hits Left wall (turns red), masked off Right wall (stays green)!
         var outsideCam = new FreeFlyCameraState { Position = new NumericsVector3(0f, 0f, 5f), PitchRadians = 0f, YawRadians = MathF.PI, NearPlane = 0.2f, FarPlane = 50f };
-        var (outView, outProj, outEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(outsideCam.ComputeViewMatrix(), outsideCam.ComputeProjectionMatrix(1f), outsideCam.Position);
+        var (outView, outProj, outEye) = ShaderPreviewRenderer.ConvertSceneCamera(outsideCam.ComputeViewMatrix(), outsideCam.ComputeProjectionMatrix(1f), outsideCam.Position);
         var outLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(Scene3DSceneBuilder.FinalizeSceneLights([sun], env), true, env, outsideCam.Position);
 
         renderer.SetHdrpDecalProjectors([new Scene3DHdrpDecalProjectorDraw(10, MakeProjector(drawDistance: 50f, decalLayerMask: 0x1u))]);
@@ -863,7 +863,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
 
         // 2. Camera INSIDE decal box (z = +1.8, strictly inside [-2.5, +2.5]^3!): backface ZTest=Greater->Less must still project cleanly!
         var insideCam = new FreeFlyCameraState { Position = new NumericsVector3(0f, 0f, 1.8f), PitchRadians = 0f, YawRadians = MathF.PI, NearPlane = 0.1f, FarPlane = 50f };
-        var (inView, inProj, inEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(insideCam.ComputeViewMatrix(), insideCam.ComputeProjectionMatrix(1f), insideCam.Position);
+        var (inView, inProj, inEye) = ShaderPreviewRenderer.ConvertSceneCamera(insideCam.ComputeViewMatrix(), insideCam.ComputeProjectionMatrix(1f), insideCam.Position);
         var inLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(Scene3DSceneBuilder.FinalizeSceneLights([sun], env), true, env, insideCam.Position);
 
         var insideFrame = renderer.Render(wallDraws, inView, inProj, inEye, size, size, 0f, CancellationToken.None, renderOptions, inLighting, insideCam.NearPlane, insideCam.FarPlane);
@@ -1403,7 +1403,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         Assert.True(fogScene.HasHeightFogVolumes);
 
         using var countingDevice = new CountingPreviewDevice(new D3D11PreviewDevice());
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(countingDevice);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(countingDevice);
         renderer.AddMaterial(1, fogScene);
         AddUnitCubeMesh(renderer, meshKey: 1);
 
@@ -1423,7 +1423,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
                 NearPlane = nearPlane,
                 FarPlane = farPlane
             };
-            var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
                 cam.ComputeViewMatrix(),
                 cam.ComputeProjectionMatrix(1f),
                 cam.Position);
@@ -1509,7 +1509,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = near,
             FarPlane = far
         };
-        var (view, reversedProj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCameraReversedZ(
+        var (view, reversedProj, eye) = ShaderPreviewRenderer.ConvertSceneCameraReversedZ(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position,
@@ -1695,9 +1695,9 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
         var planeDraw = new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(4f, 4f, 1f), ViewDepth: 4.5f);
 
-        Scene3DShaderFrame RenderLights(D3D11ShaderPreviewRenderer.SceneRenderer r, FreeFlyCameraState cam, int lightCount)
+        Scene3DShaderFrame RenderLights(ShaderPreviewRenderer.SceneRenderer r, FreeFlyCameraState cam, int lightCount)
         {
-            var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
                 cam.ComputeViewMatrix(),
                 cam.ComputeProjectionMatrix(1f),
                 cam.Position);
@@ -1708,7 +1708,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
                 CancellationToken.None, renderOptions, lighting, cam.NearPlane, cam.FarPlane);
         }
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, planeScene);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -1752,7 +1752,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         Assert.Equal(0, restoredDifference);
 
         // Cross-check the shrunk (12) and regrown (80) dynamic-slice frames against a fresh SceneRenderer (0px corruption).
-        using var referenceRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var referenceRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         referenceRenderer.AddMaterial(1, planeScene);
         AddUnitQuadMesh(referenceRenderer, meshKey: 1);
         var fresh12 = RenderLights(referenceRenderer, cameraA, 12);
@@ -2196,11 +2196,11 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = near,
             FarPlane = far
         };
-        var (view, forwardProj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, forwardProj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
-        var reversedProj = D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(forwardProj, near, far);
+        var reversedProj = ShaderPreviewRenderer.ConvertProjectionToReversedZ(forwardProj, near, far);
 
         foreach (bool reversedZ in new[] { true, false })
         {
@@ -2296,9 +2296,9 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         Assert.Equal([0, 0, 0, 0], vbufferTex.Pixels);
 
         // Frame-dependence classification for moving-camera updates
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(
+        Assert.True(ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(
             new ShaderPreviewParameter("_FrustumPlanes", 0, 1, 4, false, 6, 0), scene, draw));
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(
+        Assert.True(ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(
             new ShaderPreviewParameter("_DirectionalLightCount", 1, 1, 1, false, 1, 0), scene, draw));
     }
 
@@ -2454,7 +2454,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var scene = ShaderPreviewService.PrepareFromReader(reader, sceneOptions: prepareOptions);
 
         using var countingDevice = new CountingPreviewDevice(new D3D11PreviewDevice());
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(countingDevice);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(countingDevice);
         renderer.AddMaterial(1, scene);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -2466,7 +2466,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -2798,7 +2798,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         Assert.NotNull(scene.HdrpDepthDraw);
         Assert.Equal("DepthOnly", scene.HdrpDepthDraw!.Pass.LightMode);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, scene);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -2810,7 +2810,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -3193,7 +3193,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             rawEmission: new NumericsVector3(0.18f, 0.08f, 0.04f),
             prepareOptions);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, litDiffuseMat);
         renderer.AddMaterial(2, preExposedEmissionMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
@@ -3206,7 +3206,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix((float)width / height),
             camera.Position);
@@ -3287,7 +3287,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         const int width = 96;
         const int height = 96;
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         var camera = new FreeFlyCameraState
         {
             Position = new NumericsVector3(0f, 0f, 4f),
@@ -3297,7 +3297,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -3505,7 +3505,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             rawEmission: null,
             prepareOptions);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, smoothMetal);
         renderer.AddMaterial(2, roughMetal);
         AddUnitQuadMesh(renderer, meshKey: 1);
@@ -3540,7 +3540,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix((float)width / height),
             camera.Position);
@@ -3602,7 +3602,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         }
 
         const int size = 64;
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         var baseEnv = new Scene3DEnvironmentInfo
         {
             ActiveRenderPipeline = "HDRP",
@@ -3635,7 +3635,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -3746,7 +3746,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             [fogPass]);
         var fogScene = ShaderPreviewService.PrepareFromReader(new SyntheticShaderPreviewReader("Synthetic/AtmosphericHeightFog", [fogSub]), sceneOptions: prepareOptions);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, greenBackdrop);
         renderer.AddMaterial(2, fogScene);
         AddUnitQuadMesh(renderer, meshKey: 1);
@@ -3760,7 +3760,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 80f
         };
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -3874,7 +3874,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var coloredTrans17 = PrepareHdrpPbrPlaneMaterial("Synthetic/HdrpMatColoredTrans17",
             new(0.9f, 0.9f, 0.9f, 1f), 0.5f, new(1f, 0.0f, 0.98f, PackHdrp17MatIdCoat(2, 0f, coloredTransmission: true)), null, opts17);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, standardMat);
         renderer.AddMaterial(2, translucentMat14);
         renderer.AddMaterial(3, sssTransMat14);
@@ -3893,7 +3893,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         (byte R, byte G, byte B, byte A) RenderMat(int matKey, Scene3DEnvironmentInfo env, NumericsVector3 lightDirRh, NumericsVector3 camPosRh, float pitch = 0f, float yaw = MathF.PI)
         {
             var cam = new FreeFlyCameraState { Position = camPosRh, PitchRadians = pitch, YawRadians = yaw, NearPlane = 0.2f, FarPlane = 50f };
-            var (v, p, e) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
+            var (v, p, e) = ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
             var sun = new Scene3DLightInfo("Sun", LightType.Directional, NumericsVector3.Normalize(lightDirRh), NumericsVector3.One, 3.0f, 0f, true,
                 DirectionRH: NumericsVector3.Normalize(lightDirRh), IsSun: true);
             var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(Scene3DSceneBuilder.FinalizeSceneLights([sun], env), true, env, cam.Position);
@@ -3982,7 +3982,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var whiteMat = PrepareHdrpPbrPlaneMaterial("Synthetic/HdrpSpecialLightReceiver",
             new(0.85f, 0.85f, 0.85f, 1f), 0.6f, new(0.22f, 0.22f, 0.22f, 0f), null, prepareOptions);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, whiteMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -4015,7 +4015,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         });
 
         var cam = new FreeFlyCameraState { Position = new(0f, 0f, 6f), PitchRadians = 0f, YawRadians = MathF.PI, NearPlane = 0.2f, FarPlane = 50f };
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
         var renderOpts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
         var wallDraw = new Scene3DShaderDraw(0, 1, 1, NumericsMatrix4x4.CreateScale(5f, 5f, 1f), 6f);
 
@@ -4161,7 +4161,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var mirrorMat = PrepareHdrpPbrPlaneMaterial("Synthetic/HdrpMultiProbeMirror",
             new(0f, 0f, 0f, 1f), 0.04f, new(1f, 1f, 1f, 0f), null, prepareOptions);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, mirrorMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -4192,7 +4192,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         ]);
 
         var cam = new FreeFlyCameraState { Position = new(0f, 0f, 7f), PitchRadians = 0f, YawRadians = MathF.PI, NearPlane = 0.2f, FarPlane = 50f };
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix((float)width / height), cam.Position);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix((float)width / height), cam.Position);
         var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], true, env, cam.Position);
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
         var stripDraw = new Scene3DShaderDraw(0, 1, 1, NumericsMatrix4x4.CreateScale(9f, 3f, 1f), 7f);
@@ -4250,12 +4250,12 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var darkWallMat = PrepareHdrpPbrPlaneMaterial("Synthetic/HdrpFogWall",
             new(0.05f, 0.05f, 0.05f, 1f), 0.7f, new(0.22f, 0.22f, 0.22f, 0f), null, fogPrep);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, darkWallMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
         var cam = new FreeFlyCameraState { Position = new(0f, 0f, 6f), PitchRadians = 0f, YawRadians = MathF.PI, NearPlane = 0.2f, FarPlane = 120f };
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
         var fogLighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], true, fogEnv, cam.Position);
 
         var nearDraw = new Scene3DShaderDraw(0, 1, 1, NumericsMatrix4x4.CreateScale(1.2f, 1.5f, 1f) * NumericsMatrix4x4.CreateTranslation(-1.2f, 0f, 3.5f), 2.5f);
@@ -4393,7 +4393,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var hdShadow240Mat = BuildStrideReaderMaterial("Synthetic/HdShadow240", "_HDShadowDatas", 240, 96);
         var punctual224Mat = BuildStrideReaderMaterial("Synthetic/Punctual224", "_LightDatas", 224, 96);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, dir236Mat);
         renderer.AddMaterial(2, dir176Mat);
         renderer.AddMaterial(3, dirShadow104Mat);
@@ -4413,7 +4413,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         };
 
         var cam = new FreeFlyCameraState { Position = new(0f, 0f, 4f), PitchRadians = 0f, YawRadians = MathF.PI, NearPlane = 0.2f, FarPlane = 50f };
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
         var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(Scene3DSceneBuilder.FinalizeSceneLights([sun, pt], env), true, env, cam.Position);
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = true, EnableSkybox = false, EnableFog = false };
         var quad = NumericsMatrix4x4.CreateScale(3f, 3f, 1f);
@@ -4567,7 +4567,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         Assert.True(distortionScene.IsHdrpDistortionOnly);
         Assert.NotNull(distortionScene.HdrpDistortionDraw);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, MakeSolidForward("Synthetic/BgRed", new(0.9f, 0.05f, 0.05f, 1f)));
         renderer.AddMaterial(2, MakeSolidForward("Synthetic/BgBlue", new(0.05f, 0.10f, 0.95f, 1f)));
         renderer.AddMaterial(3, MakeSolidForward("Synthetic/BgGreen", new(0.05f, 0.95f, 0.05f, 1f)));
@@ -4579,7 +4579,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         // Distortion quad in front at z=1 covers worldX in [-1, 1] -> px [16..48].
         var view = NumericsMatrix4x4.CreateLookAt(new NumericsVector3(0f, 0f, 5f), NumericsVector3.Zero, NumericsVector3.UnitY);
         var proj = NumericsMatrix4x4.CreateOrthographic(4f, 4f, 0.5f, 20f);
-        var (uView, uProj, uEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, proj, new NumericsVector3(0f, 0f, 5f));
+        var (uView, uProj, uEye) = ShaderPreviewRenderer.ConvertSceneCamera(view, proj, new NumericsVector3(0f, 0f, 5f));
         var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], true, env, new NumericsVector3(0f, 0f, 5f));
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false, EnableFog = false };
 
@@ -4649,7 +4649,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             rawEmission: new NumericsVector3(0.65f, 0.65f, 0.65f),
             prepOpts);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, wallMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -4665,7 +4665,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var camPosRh = new NumericsVector3(1.6f, 0f, 4.0f);
         var viewRh = NumericsMatrix4x4.CreateLookAt(camPosRh, new NumericsVector3(0.4f, 0f, 0f), NumericsVector3.UnitY);
         var projRh = NumericsMatrix4x4.CreatePerspectiveFieldOfView(50f * MathF.PI / 180f, 1f, 0.2f, 50f);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projRh, camPosRh);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projRh, camPosRh);
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false, EnableFog = false };
         Scene3DShaderDraw[] draws =
         [
@@ -4734,7 +4734,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         };
         var prepOpts = Scene3DShaderPrepareOptions.ForEnvironment(null, baseEnv);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         // Mat 1: Dark scene (0.04 linear); Mat 2: Bright scene (8.0 linear); Mat 3: Ultra-bright scene (200.0 linear)
         renderer.AddMaterial(1, PrepareHdrpPbrPlaneMaterial("Synthetic/AeDark", NumericsVector4.Zero, 0.5f, NumericsVector4.Zero, new(0.04f, 0.04f, 0.04f), prepOpts));
         renderer.AddMaterial(2, PrepareHdrpPbrPlaneMaterial("Synthetic/AeBright", NumericsVector4.Zero, 0.5f, NumericsVector4.Zero, new(8.0f, 8.0f, 8.0f), prepOpts));
@@ -4747,7 +4747,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         (NumericsMatrix4x4 View, NumericsMatrix4x4 Proj, NumericsVector3 Eye, NumericsVector3 CamPos) MakeCam(float zDist)
         {
             var cam = new FreeFlyCameraState { Position = new(0f, 0f, zDist), PitchRadians = 0f, YawRadians = MathF.PI, NearPlane = 0.2f, FarPlane = 50f };
-            var (v, p, e) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
+            var (v, p, e) = ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
             return (v, p, e, cam.Position);
         }
 
@@ -4837,7 +4837,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         };
         var prepOpts = Scene3DShaderPrepareOptions.ForEnvironment(null, baseEnv);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         // Tiny bright warm HDR emissive spot (30, 14, 2) centered over pure black background.
         renderer.AddMaterial(1, PrepareHdrpPbrPlaneMaterial(
             "Synthetic/HdrpBloomSpot",
@@ -4846,7 +4846,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         AddUnitQuadMesh(renderer, meshKey: 1);
 
         var cam = new FreeFlyCameraState { Position = new(0f, 0f, 4f), PitchRadians = 0f, YawRadians = MathF.PI, NearPlane = 0.2f, FarPlane = 50f };
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false, EnableFog = false };
         Scene3DShaderDraw[] draws = [new(0, 1, 1, NumericsMatrix4x4.CreateScale(0.18f, 0.18f, 1f), 4f)];
 
@@ -4904,7 +4904,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         };
         var prepOpts = Scene3DShaderPrepareOptions.ForEnvironment(null, baseEnv);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, PrepareHdrpPbrPlaneMaterial(
             "Synthetic/HdrpVignetteUniform",
             NumericsVector4.Zero, 0.5f, NumericsVector4.Zero,
@@ -4912,7 +4912,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         AddUnitQuadMesh(renderer, meshKey: 1);
 
         var cam = new FreeFlyCameraState { Position = new(0f, 0f, 3f), PitchRadians = 0f, YawRadians = MathF.PI, NearPlane = 0.2f, FarPlane = 50f };
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(1f), cam.Position);
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false, EnableFog = false };
         Scene3DShaderDraw[] draws = [new(0, 1, 1, NumericsMatrix4x4.CreateScale(4f, 4f, 1f), 3f)];
 
@@ -5177,7 +5177,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             Srgb: false);
     }
 
-    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, bool singleTriangle = false)
+    private static void AddUnitQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, bool singleTriangle = false)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [
@@ -5190,7 +5190,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         renderer.AddMesh(meshKey, vertices, indices);
     }
 
-    private static void AddUnitCubeMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddUnitCubeMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         const float h = 0.5f;
         NumericsVector3[] corners =

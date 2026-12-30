@@ -738,7 +738,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
 
         const int width = 128;
         const int height = 128;
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var (draws, view, proj, eye, lighting) = BuildStandardTestScene(renderer, isHdrp, width, height);
 
         // Baseline: nothing configured
@@ -823,7 +823,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
             if (device == null) continue;
             string backend = useVulkan ? "Vulkan" : "D3D11";
 
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             var (draws, view0, proj, eye0, lighting) = BuildMotionBlurTestScene(renderer, width, height);
 
             // Frame 1 at eye0 (establishes history)
@@ -1121,7 +1121,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
 
         const int width = 128;
         const int height = 128;
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var (draws, view, proj, eye, lighting) = BuildVolumetricFogTestScene(renderer, width, height);
         var noFogOpts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableFog = false };
 
@@ -1150,7 +1150,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
 
             const int width = 160;
             const int height = 128;
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             var (draws, view, proj, eye, baseLighting) = BuildVolumetricFogTestScene(renderer, width, height);
 
             var hdrpStackOff = new Scene3DHdrpVolumeStack(
@@ -1234,7 +1234,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
             if (device == null) continue;
             string backend = useVulkan ? "Vulkan" : "D3D11";
 
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             var (baseDraws, view, proj, eye, baseLighting) = BuildVolumetricFogTestScene(renderer, width, height);
 
             // Enable shadow casting & receiving on all draws + directional main light shadows
@@ -1301,7 +1301,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
 
         const int width = 192;
         const int height = 128;
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var (draws, view, proj, eye, lighting) = BuildDofTestScene(renderer, width, height);
 
         var sharp = renderer.Render(draws, view, proj, eye, width, height, 1f, CancellationToken.None,
@@ -1390,7 +1390,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
 
             const int width = 128;
             const int height = 128;
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             var (draws, view, proj, eye, lighting) = BuildReflectionTestScene(renderer, width, height);
 
             renderer.SetPlanarReflectionProbes([Scene3DPlanarReflectionProbe.CreateHorizontal("Mirror", Vec3.Zero, new Vec2(10f, 10f), 128)]);
@@ -1446,8 +1446,8 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
         string effectName,
         int width,
         int height,
-        Func<D3D11ShaderPreviewRenderer.SceneRenderer, int, int, (List<Scene3DShaderDraw> Draws, Mat4 View, Mat4 Proj, Vec3 Eye, Scene3DEffectiveLighting Lighting)> setupScene,
-        Action<D3D11ShaderPreviewRenderer.SceneRenderer> configureEffect,
+        Func<ShaderPreviewRenderer.SceneRenderer, int, int, (List<Scene3DShaderDraw> Draws, Mat4 View, Mat4 Proj, Vec3 Eye, Scene3DEffectiveLighting Lighting)> setupScene,
+        Action<ShaderPreviewRenderer.SceneRenderer> configureEffect,
         Action<byte[], byte[], int, int, string> verifyEffect,
         double maxParityMae,
         int maxParityDiff,
@@ -1467,7 +1467,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
             }
 
             string backend = useVulkan ? "Vulkan" : "D3D11";
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             var (draws, view, proj, eye, lighting) = setupScene(renderer, width, height);
 
             var before = renderer.Render(draws, view, proj, eye, width, height, 1.0f, CancellationToken.None,
@@ -1511,7 +1511,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
     }
 
     private static (List<Scene3DShaderDraw> Draws, Mat4 View, Mat4 Proj, Vec3 Eye, Scene3DEffectiveLighting Lighting)
-        BuildStandardTestScene(D3D11ShaderPreviewRenderer.SceneRenderer renderer, bool isHdrp, int width, int height)
+        BuildStandardTestScene(ShaderPreviewRenderer.SceneRenderer renderer, bool isHdrp, int width, int height)
     {
         AddBoxMesh(renderer, 1);
         AddPlaneMesh(renderer, 2);
@@ -1527,13 +1527,13 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
         var eye = new Vec3(0f, 2.2f, -4.5f);
         var view = Mat4.CreateLookAt(eye, new Vec3(0f, 0.9f, 2f), Vec3.UnitY);
         var proj = CreateOpenGlPerspective(60f, (float)width / height, 0.1f, 100f);
-        var (v, p, e) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
+        var (v, p, e) = ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
         var lighting = CreateTestLighting(isHdrp);
         return (draws, v, p, e, lighting);
     }
 
     private static (List<Scene3DShaderDraw> Draws, Mat4 View, Mat4 Proj, Vec3 Eye, Scene3DEffectiveLighting Lighting)
-        BuildDofTestScene(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
+        BuildDofTestScene(ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
     {
         AddBoxMesh(renderer, 1);
         var checker = CreateCheckerTexture(64, 64, 4);
@@ -1552,12 +1552,12 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
         var eye = new Vec3(0f, 1.5f, -2.0f);
         var view = Mat4.CreateLookAt(eye, new Vec3(0f, 1.5f, 4.0f), Vec3.UnitY);
         var proj = CreateOpenGlPerspective(55f, (float)width / height, 0.1f, 100f);
-        var (v, p, e) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
+        var (v, p, e) = ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
         return (draws, v, p, e, CreateTestLighting(false));
     }
 
     private static (List<Scene3DShaderDraw> Draws, Mat4 View, Mat4 Proj, Vec3 Eye, Scene3DEffectiveLighting Lighting)
-        BuildMotionBlurTestScene(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
+        BuildMotionBlurTestScene(ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
     {
         AddBoxMesh(renderer, 1);
         renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(new Vec4(0.95f, 0.95f, 0.95f, 1f), new Vec4(0.9f, 0.9f, 0.9f, 1f), new Vec4(1, 1, 0, 0), IsUnlit: true));
@@ -1576,12 +1576,12 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
         var eye = new Vec3(0f, 1.0f, -2.0f);
         var view = Mat4.CreateLookAt(eye, new Vec3(0f, 1.0f, 4.0f), Vec3.UnitY);
         var proj = CreateOpenGlPerspective(55f, (float)width / height, 0.1f, 100f);
-        var (v, p, e) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
+        var (v, p, e) = ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
         return (draws, v, p, e, CreateTestLighting(false));
     }
 
     private static (List<Scene3DShaderDraw> Draws, Mat4 View, Mat4 Proj, Vec3 Eye, Scene3DEffectiveLighting Lighting)
-        BuildHighContrastPatternScene(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
+        BuildHighContrastPatternScene(ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
     {
         AddBoxMesh(renderer, 1);
         var checker = CreateCheckerTexture(128, 128, 16);
@@ -1596,12 +1596,12 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
         var eye = new Vec3(0f, 0f, -2.5f);
         var view = Mat4.CreateLookAt(eye, new Vec3(0f, 0f, 3.0f), Vec3.UnitY);
         var proj = CreateOpenGlPerspective(60f, (float)width / height, 0.1f, 100f);
-        var (v, p, e) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
+        var (v, p, e) = ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
         return (draws, v, p, e, CreateTestLighting(false));
     }
 
     private static (List<Scene3DShaderDraw> Draws, Mat4 View, Mat4 Proj, Vec3 Eye, Scene3DEffectiveLighting Lighting)
-        BuildFilmGrainTestScene(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
+        BuildFilmGrainTestScene(ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
     {
         AddBoxMesh(renderer, 1);
         // Left: uniform mid-gray (strong grain); right: very bright white (response attenuates grain)
@@ -1616,12 +1616,12 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
         var eye = new Vec3(0f, 0f, -2.5f);
         var view = Mat4.CreateLookAt(eye, new Vec3(0f, 0f, 3.0f), Vec3.UnitY);
         var proj = CreateOpenGlPerspective(60f, (float)width / height, 0.1f, 100f);
-        var (v, p, e) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
+        var (v, p, e) = ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
         return (draws, v, p, e, CreateTestLighting(false));
     }
 
     private static (List<Scene3DShaderDraw> Draws, Mat4 View, Mat4 Proj, Vec3 Eye, Scene3DEffectiveLighting Lighting)
-        BuildReflectionTestScene(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
+        BuildReflectionTestScene(ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
     {
         AddBoxMesh(renderer, 1);
         AddPlaneMesh(renderer, 2);
@@ -1639,12 +1639,12 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
         var eye = new Vec3(0f, 1.6f, -3.5f);
         var view = Mat4.CreateLookAt(eye, new Vec3(0f, 0.4f, 2.5f), Vec3.UnitY);
         var proj = CreateOpenGlPerspective(55f, (float)width / height, 0.1f, 100f);
-        var (v, p, e) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
+        var (v, p, e) = ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
         return (draws, v, p, e, CreateTestLighting(false));
     }
 
     private static (List<Scene3DShaderDraw> Draws, Mat4 View, Mat4 Proj, Vec3 Eye, Scene3DEffectiveLighting Lighting)
-        BuildVolumetricFogTestScene(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
+        BuildVolumetricFogTestScene(ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
     {
         AddBoxMesh(renderer, 1);
         AddPlaneMesh(renderer, 2);
@@ -1662,7 +1662,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
         var eye = new Vec3(0f, 2.0f, -2.5f);
         var view = Mat4.CreateLookAt(eye, new Vec3(0f, 2.0f, 8.0f), Vec3.UnitY);
         var proj = CreateOpenGlPerspective(55f, (float)width / height, 0.1f, 100f);
-        var (v, p, e) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
+        var (v, p, e) = ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
         // Sun roughly ahead so anisotropic forward scattering illuminates the volumetric cone
         var sunDirRh = Vec3.Normalize(new Vec3(0.0f, -0.35f, -0.94f));
         var lighting = CreateTestLighting(false, sunDirRh, sunColorSrgb: new Vec3(1.0f, 0.92f, 0.78f), sunIntensity: 1.15f);
@@ -1670,7 +1670,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
     }
 
     private static (List<Scene3DShaderDraw> Draws, Mat4 View, Mat4 Proj, Vec3 Eye, Scene3DEffectiveLighting Lighting)
-        BuildApvTestScene(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
+        BuildApvTestScene(ShaderPreviewRenderer.SceneRenderer renderer, int width, int height)
     {
         AddBoxMesh(renderer, 1);
         AddPlaneMesh(renderer, 2);
@@ -1687,7 +1687,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
         var eye = new Vec3(0f, 1.6f, -5.0f);
         var view = Mat4.CreateLookAt(eye, new Vec3(0f, 0.9f, 0.0f), Vec3.UnitY);
         var proj = CreateOpenGlPerspective(55f, (float)width / height, 0.1f, 100f);
-        var (v, p, e) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
+        var (v, p, e) = ShaderPreviewRenderer.ConvertSceneCamera(view, proj, eye);
         // Very dim direct light so indirect SH / APV irradiance dominates visibly
         var lighting = CreateTestLighting(false, sunIntensity: 0.15f);
         return (draws, v, p, e, lighting);
@@ -1775,7 +1775,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
             0f, 0f, 2f * far * near * nf, 0f);
     }
 
-    private static void AddBoxMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddBoxMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         var verts = new List<ShaderPreviewRenderer.Vertex>(24);
         var idx = new List<uint>(36);
@@ -1798,7 +1798,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
         renderer.AddMesh(meshKey, verts.ToArray(), idx.ToArray());
     }
 
-    private static void AddPlaneMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddPlaneMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         var n = Vec3.UnitY;
         var t = new Vec4(Vec3.UnitX, 1f);

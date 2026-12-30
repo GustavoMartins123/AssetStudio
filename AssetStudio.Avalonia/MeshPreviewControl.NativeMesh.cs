@@ -19,7 +19,7 @@ namespace AssetStudio.Avalonia;
 public partial class MeshPreviewControl
 {
     private readonly NativeMeshPresentationGate nativeMeshRenderGate = new();
-    private D3D11ShaderPreviewRenderer.SceneRenderer? nativeMeshRenderer;
+    private ShaderPreviewRenderer.SceneRenderer? nativeMeshRenderer;
     private IShaderPreviewDevice? nativeMeshDevice;
     private VulkanZeroCopyPresentRing? nativeMeshVulkanRing;
     private float[]? nativeMeshInterleavedSource;
@@ -193,7 +193,7 @@ public partial class MeshPreviewControl
                 aspect,
                 0.01f,
                 Math.Max(1000f, distance * 100f));
-            return D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, projection, eye);
+            return ShaderPreviewRenderer.ConvertSceneCamera(view, projection, eye);
         }
 
         var rawView = ToNumericsMatrix(legacyViewMatrix);
@@ -214,7 +214,7 @@ public partial class MeshPreviewControl
             aspect,
             MathF.Max(0.001f, cameraDistance * 0.01f),
             MathF.Max(1000f, cameraDistance * 100f));
-        return D3D11ShaderPreviewRenderer.ConvertSceneCamera(legacyView, legacyProjection, legacyEye);
+        return ShaderPreviewRenderer.ConvertSceneCamera(legacyView, legacyProjection, legacyEye);
     }
 
     internal async Task RenderNativeMeshAsync()
@@ -542,10 +542,10 @@ public partial class MeshPreviewControl
         IShaderPreviewDevice device = preferredBackend == ShaderPreviewBackendKind.Vulkan && preferredAdapterLuid is > 0
             ? new VulkanPreviewDevice(new VulkanContextOptions(PreferredAdapterLuid: preferredAdapterLuid))
             : ShaderPreviewRendererFactory.Default.CreateDevice(preferredAdapterLuid);
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer;
+        ShaderPreviewRenderer.SceneRenderer renderer;
         try
         {
-            renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device, enableSharedPresent: true);
+            renderer = new ShaderPreviewRenderer.SceneRenderer(device, enableSharedPresent: true);
         }
         catch
         {

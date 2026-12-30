@@ -1352,7 +1352,7 @@ internal sealed class Scene3DMaterialPreparer
                 cancellationToken,
                 cache: cache,
                 sceneOptions: settings,
-                isPassCompatible: D3D11ShaderPreviewRenderer.SupportsScenePassVariant);
+                isPassCompatible: ShaderPreviewRenderer.SupportsScenePassVariant);
 
         return FinalizePreparedMaterialScene(
             material,
@@ -1385,7 +1385,7 @@ internal sealed class Scene3DMaterialPreparer
                 cancellationToken,
                 cache: cache,
                 sceneOptions: options,
-                isPassCompatible: D3D11ShaderPreviewRenderer.SupportsScenePassVariant),
+                isPassCompatible: ShaderPreviewRenderer.SupportsScenePassVariant),
             cancellationToken);
 
     private PreparedScene3DShaderMaterial? GetOrPrepareSharedMaterial(
@@ -1855,7 +1855,7 @@ internal sealed class Scene3DMaterialPreparer
             Stopwatch.GetTimestamp() - startTicks);
 
         _outcomes.RecordVariantDiagnostics(prepared.VariantDiagnostics);
-        if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared, out string reason))
+        if (!ShaderPreviewRenderer.SupportsSceneRendering(prepared, out string reason))
         {
             _outcomes.IncrementUnsupportedShader();
             _outcomes.RecordShaderOutcome(material.m_Name, prepared.ShaderName, ShaderPreviewFallbackKind.ApproximatedPbr, reason);
@@ -1894,7 +1894,7 @@ internal sealed class Scene3DMaterialPreparer
             ?? (prepared.FallbackNotes.Count > 0 ? string.Join("; ", prepared.FallbackNotes) : null);
         _outcomes.RecordShaderOutcome(material.m_Name, prepared.ShaderName, prepared.FallbackKind, fallbackReason);
         _outcomes.RecordExecutionMode(prepared.ExecutionMode);
-        bool requiresFullMeshAttributes = D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(prepared);
+        bool requiresFullMeshAttributes = ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(prepared);
         return new PreparedScene3DShaderMaterial(
             prepared,
             prepared.IsAnimated,

@@ -424,7 +424,7 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
         var eyeRh = new NVector3(0f, 8f, 0.01f);
         var viewRh = NMatrix.CreateLookAt(eyeRh, NVector3.Zero, NVector3.UnitY);
         var projGl = new FreeFlyCameraState().ComputeProjectionMatrix(1f);
-        var (viewLh, projD3d, eyeLh) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        var (viewLh, projD3d, eyeLh) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
 
         var draws = new[]
         {
@@ -543,7 +543,7 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
 
         var viewRh = NMatrix.CreateLookAt(new NVector3(0f, 3f, 4f), NVector3.Zero, NVector3.UnitY);
         var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.1f, 100f);
-        var (viewLh, projD3d, eyeLh) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 3f, 4f));
+        var (viewLh, projD3d, eyeLh) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 3f, 4f));
         var draws = new[] { new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NMatrix.Identity, ViewDepth: 5f, IsFallbackPbr: true) };
         var sharedOpts = new Scene3DShaderRenderOptions(EnableShadows: false, EnableSkybox: false, EnableFog: false, UseSharedPresent: true, RequireCpuReadback: false, UnifiedMode: true);
 
@@ -650,7 +650,7 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
 
         // Live D3D11 check: ShadowPassOnly=true casts shadow WITHOUT entering color pass,
         // and SetEnvironmentReflection(..., intensity: 1f) + env.ReflectionIntensity = 0.5f is applied once (not squared).
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         var (verts, indices) = CreateQuadMesh();
         renderer.AddMesh(1, verts, indices);
         renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
@@ -677,7 +677,7 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
 
         var viewRh = NMatrix.CreateLookAt(new NVector3(0f, 6f, 0.01f), NVector3.Zero, NVector3.UnitY);
         var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.1f, 100f);
-        var (viewLh, projD3d, eyeLh) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 6f, 0.01f));
+        var (viewLh, projD3d, eyeLh) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 6f, 0.01f));
 
         var sun = new Scene3DLightInfo("Sun", LightType.Directional, new NVector3(0f, -1f, 0f), NVector3.One, 1.8f, 0f, true,
             DirectionRH: new NVector3(0f, -1f, 0f), ShadowType: 2, ShadowStrength: 1f, IsSun: true);
@@ -833,7 +833,7 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
 
             // Render a real SceneRenderer frame where sky is top (bright blue/cyan) and ground quad is bottom (bright red)
             // using a shared BGRA8 present texture!
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(angleLuid, enableSharedPresent: true);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(angleLuid, enableSharedPresent: true);
             var (quadVerts, quadIndices) = CreateQuadMesh();
             renderer.AddMesh(0, quadVerts, quadIndices);
             renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
@@ -847,7 +847,7 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
             var eyeRh = new NVector3(0f, 1f, 5f);
             var viewRh = NMatrix.CreateLookAt(eyeRh, new NVector3(0f, 1f, 0f), NVector3.UnitY);
             var projGl = new FreeFlyCameraState().ComputeProjectionMatrix(1f);
-            var (viewLh, projD3d, eyeLh) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+            var (viewLh, projD3d, eyeLh) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
 
             var groundDraw = new[]
             {

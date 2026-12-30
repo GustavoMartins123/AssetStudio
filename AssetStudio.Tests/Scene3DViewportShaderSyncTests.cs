@@ -242,7 +242,7 @@ public sealed class Scene3DViewportShaderSyncTests
             var realMesh = Assert.IsType<Mesh>(probe.ResolveHandle(meshHandle));
             meshFileName = meshHandle.SerializedFileName;
             meshPathId = meshHandle.PathID;
-            (expectedVertices, _) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(realMesh);
+            (expectedVertices, _) = ShaderPreviewRenderer.BuildSceneMeshVertices(realMesh);
         }
 
         // Register canonical file in ProjectIndex ONLY, then request mesh via lowercase archive:/ path

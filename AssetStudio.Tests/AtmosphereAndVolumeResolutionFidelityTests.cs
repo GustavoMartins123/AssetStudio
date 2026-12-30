@@ -819,13 +819,13 @@ public sealed class AtmosphereAndVolumeResolutionFidelityTests(ITestOutputHelper
     {
         var lighting = new Scene3DEffectiveLighting(Vec3.UnitY, Vec3.One, Vec3.UnitX, Vec3.One, Vec3.One, true, "");
         var sun = new Scene3DLightInfo("Sun", LightType.Directional, Vec3.UnitY, Vec3.One, 60000f, 0f, true);
-        Assert.Equal(Vec3.Zero, D3D11ShaderPreviewRenderer.SceneRenderer.VolumetricDirectionalRadiance(lighting));
-        Assert.Equal(Vec3.Zero, D3D11ShaderPreviewRenderer.SceneRenderer.VolumetricDirectionalRadiance(
+        Assert.Equal(Vec3.Zero, ShaderPreviewRenderer.SceneRenderer.VolumetricDirectionalRadiance(lighting));
+        Assert.Equal(Vec3.Zero, ShaderPreviewRenderer.SceneRenderer.VolumetricDirectionalRadiance(
             lighting with { MainLightInfo = sun with { Kind = LightType.Point } }));
-        Assert.Equal(Vec3.Zero, D3D11ShaderPreviewRenderer.SceneRenderer.VolumetricDirectionalRadiance(
+        Assert.Equal(Vec3.Zero, ShaderPreviewRenderer.SceneRenderer.VolumetricDirectionalRadiance(
             lighting with { MainLightInfo = sun with { IsEnabled = false } }));
         Assert.Equal(Vec3.One * sun.Intensity,
-            D3D11ShaderPreviewRenderer.SceneRenderer.VolumetricDirectionalRadiance(lighting with { MainLightInfo = sun }));
+            ShaderPreviewRenderer.SceneRenderer.VolumetricDirectionalRadiance(lighting with { MainLightInfo = sun }));
         foreach (float invalid in new[] { -1f, 0f, float.NaN, float.PositiveInfinity })
         {
             var volume = new Scene3DHdrpVolume(true, 0f, 1f, 0f, 0,
@@ -910,9 +910,9 @@ public sealed class AtmosphereAndVolumeResolutionFidelityTests(ITestOutputHelper
     [Fact]
     public void SkyDiffusionAndDiscreteOverridesFollowUnityParameters()
     {
-        Assert.Equal(0.75f, D3D11ShaderPreviewRenderer.SceneRenderer.GradientSkyBlend(0.5f, 1.5f));
-        Assert.Equal(0f, D3D11ShaderPreviewRenderer.SceneRenderer.GradientSkyBlend(-1f, 0f));
-        Assert.Equal(1f, D3D11ShaderPreviewRenderer.SceneRenderer.GradientSkyBlend(-0.9f, 2f));
+        Assert.Equal(0.75f, ShaderPreviewRenderer.SceneRenderer.GradientSkyBlend(0.5f, 1.5f));
+        Assert.Equal(0f, ShaderPreviewRenderer.SceneRenderer.GradientSkyBlend(-1f, 0f));
+        Assert.Equal(1f, ShaderPreviewRenderer.SceneRenderer.GradientSkyBlend(-0.9f, 2f));
         var mask = new Scene3DAssetRef("mask", 1);
         var local = new Scene3DHdrpVolume(true, 1f, 0.1f, 0f, 0,
             VisualEnvironment: new(Scene3DHdrpSkyType.Gradient),

@@ -526,7 +526,7 @@ internal sealed class Scene3DMeshBatchLoader
     {
         if (frame.SourceMesh != null && frame.UnityPositions != null)
         {
-            return D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
+            return ShaderPreviewRenderer.BuildSceneMeshVertices(
                 frame.SourceMesh,
                 frame.FirstSubMesh,
                 frame.SubMeshCount,
@@ -536,7 +536,7 @@ internal sealed class Scene3DMeshBatchLoader
 
         if (frame.SourceMesh != null && (frame.Vertices == null || frame.Vertices.Length == 0))
         {
-            return D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
+            return ShaderPreviewRenderer.BuildSceneMeshVertices(
                 frame.SourceMesh,
                 frame.FirstSubMesh,
                 frame.SubMeshCount);
@@ -1217,7 +1217,7 @@ internal sealed class Scene3DMeshBatchLoader
     {
         try
         {
-            prepared = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
+            prepared = ShaderPreviewRenderer.BuildSceneMeshVertices(
                 mesh,
                 firstSubMesh,
                 subMeshCount);

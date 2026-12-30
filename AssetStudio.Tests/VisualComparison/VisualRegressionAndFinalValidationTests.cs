@@ -601,7 +601,7 @@ public sealed class VisualRegressionAndFinalValidationTests(ITestOutputHelper ou
             VisualImageBuffer cleanCutRef;
             using (var cleanDevice = Scene3DVisualCaptureService.CreateHeadlessDevice(backend.Backend, backend.ForceSoftware))
             using (var cleanScope = cleanDevice.EnterContextScope())
-            using (var cleanRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(cleanDevice))
+            using (var cleanRenderer = new ShaderPreviewRenderer.SceneRenderer(cleanDevice))
             {
                 SetupTwoMaterialScene(cleanRenderer, verts, indices);
                 var f = cleanRenderer.Render(singleDraw, vCut, pCut, eCut, w, h, 0.16f, CancellationToken.None, opts, sceneLighting: null, cameraNear: 0.1f, cameraFar: 100f, drawListRevision: 1);
@@ -610,7 +610,7 @@ public sealed class VisualRegressionAndFinalValidationTests(ITestOutputHelper ou
 
             using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend.Backend, backend.ForceSoftware);
             using var scope = device.EnterContextScope();
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             SetupTwoMaterialScene(renderer, verts, indices);
 
             var samples = new List<VisualTemporalFrameSample>();
@@ -704,7 +704,7 @@ public sealed class VisualRegressionAndFinalValidationTests(ITestOutputHelper ou
         var primary = backends[0];
         using (var device = Scene3DVisualCaptureService.CreateHeadlessDevice(primary.Backend, primary.ForceSoftware))
         using (var scope = device.EnterContextScope())
-        using (var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device))
+        using (var renderer = new ShaderPreviewRenderer.SceneRenderer(device))
         {
             var (verts, indices) = BuildUnitCube();
             var (v, p, e) = CreateCamera(new NVector3(0f, 0f, 3f), NVector3.Zero);
@@ -942,9 +942,9 @@ public sealed class VisualRegressionAndFinalValidationTests(ITestOutputHelper ou
             var data = m.Data with
             {
                 BaseColorLinear = new NVector4(
-                    D3D11ShaderPreviewRenderer.LinearToSrgbChannel(m.Data.BaseColorLinear.X),
-                    D3D11ShaderPreviewRenderer.LinearToSrgbChannel(m.Data.BaseColorLinear.Y),
-                    D3D11ShaderPreviewRenderer.LinearToSrgbChannel(m.Data.BaseColorLinear.Z),
+                    ShaderPreviewRenderer.LinearToSrgbChannel(m.Data.BaseColorLinear.X),
+                    ShaderPreviewRenderer.LinearToSrgbChannel(m.Data.BaseColorLinear.Y),
+                    ShaderPreviewRenderer.LinearToSrgbChannel(m.Data.BaseColorLinear.Z),
                     m.Data.BaseColorLinear.W)
             };
             if (data.BaseMap != null)
@@ -1157,7 +1157,7 @@ public sealed class VisualRegressionAndFinalValidationTests(ITestOutputHelper ou
         return new VisualImageBuffer(a.Width, a.Height, px);
     }
 
-    private static void SetupTwoMaterialScene(D3D11ShaderPreviewRenderer.SceneRenderer renderer, ShaderPreviewRenderer.Vertex[] verts, uint[] indices)
+    private static void SetupTwoMaterialScene(ShaderPreviewRenderer.SceneRenderer renderer, ShaderPreviewRenderer.Vertex[] verts, uint[] indices)
     {
         renderer.AddMesh(1, verts, indices);
         renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
@@ -1206,7 +1206,7 @@ public sealed class VisualRegressionAndFinalValidationTests(ITestOutputHelper ou
     {
         var viewRh = NMatrix.CreateLookAt(eye, target, NVector3.UnitY);
         var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, 160f / 120f, 0.1f, 100f);
-        return D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eye);
+        return ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eye);
     }
 
     private static string LocateVisualReferenceRoot() =>

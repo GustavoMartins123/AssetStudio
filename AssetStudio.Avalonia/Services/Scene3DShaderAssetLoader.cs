@@ -36,7 +36,7 @@ internal sealed class PreparedSharedScene3DShaderMeshGroup : IDisposable
         uint[] combinedIndices,
         int vertexCount,
         int indexCount,
-        D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc[] slices)
+        ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc[] slices)
     {
         _stream0 = stream0;
         _stream1 = stream1;
@@ -50,7 +50,7 @@ internal sealed class PreparedSharedScene3DShaderMeshGroup : IDisposable
     public int VertexCount { get; }
     public int IndexCount { get; }
     public bool HasExtendedStream => _stream2 != null;
-    public D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc[] Slices { get; }
+    public ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc[] Slices { get; }
     public ReadOnlySpan<ShaderPreviewRenderer.PositionUv0Vertex> Stream0Span => (_stream0 ?? Array.Empty<ShaderPreviewRenderer.PositionUv0Vertex>()).AsSpan(0, VertexCount);
     public ReadOnlySpan<ShaderPreviewRenderer.ShadingVertex> Stream1Span => (_stream1 ?? Array.Empty<ShaderPreviewRenderer.ShadingVertex>()).AsSpan(0, VertexCount);
     public ReadOnlySpan<ShaderPreviewRenderer.ExtendedVertex> Stream2Span => _stream2 != null ? _stream2.AsSpan(0, VertexCount) : ReadOnlySpan<ShaderPreviewRenderer.ExtendedVertex>.Empty;

@@ -851,7 +851,7 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
     [Fact]
     public void PipelineCacheKey_UsesStructuralEqualityForDistinctColorTargetFormatArrays()
     {
-        var sceneRendererType = typeof(D3D11ShaderPreviewRenderer.SceneRenderer);
+        var sceneRendererType = typeof(ShaderPreviewRenderer.SceneRenderer);
         var keyType = sceneRendererType.GetNestedType("PipelineCacheKey", BindingFlags.NonPublic);
         var colorTargetFormatsKeyType = sceneRendererType.GetNestedType("ColorTargetFormatsKey", BindingFlags.NonPublic);
         Assert.NotNull(keyType);
@@ -1125,7 +1125,7 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
 
     private void AssertStaticFrameDrawListPixelParity(IShaderPreviewDevice device)
     {
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         renderer.AddMesh(1, CreateUnitQuadInterleavedRH(halfExtent: 0.9f), [0, 1, 2, 0, 2, 3]);
         renderer.AddMesh(2, CreateUnitTriangleInterleavedRH(radius: 0.7f), [0, 1, 2]);
@@ -1161,7 +1161,7 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
         var eyeRH = new NVector3(0f, 0.2f, 5f);
         var viewRH = NMatrix.CreateLookAt(eyeRH, NVector3.Zero, NVector3.UnitY);
         var projGl = new FreeFlyCameraState { FovDegrees = 55f, NearPlane = 0.1f, FarPlane = 100f }.ComputeProjectionMatrix(1f);
-        var (viewUnity, projUnity, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
+        var (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
 
         var options = new Scene3DShaderRenderOptions(
             EnableShadows: false,
@@ -1197,7 +1197,7 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
 
     private void AssertPackedPickingAccuracy(IShaderPreviewDevice device)
     {
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMesh(1, CreateUnitQuadInterleavedRH(halfExtent: 1.0f), [0, 1, 2, 0, 2, 3]);
 
         var eyeRH = new NVector3(0f, 0f, 5f);

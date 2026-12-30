@@ -208,7 +208,7 @@ public sealed class Scene3DEnvironmentExtractionTests
         var projection = selected.Projection(2);
         Assert.Equal(1f / 8, projection.M11);
         Assert.Equal(1f / 4, projection.M22);
-        var (_, d3dProjection, _) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(selected.View, projection, selected.PositionRH);
+        var (_, d3dProjection, _) = ShaderPreviewRenderer.ConvertSceneCamera(selected.View, projection, selected.PositionRH);
         Assert.Equal(new System.Numerics.Vector4(8f, 4f, 0f, 1f), PipelineUniformContext.OrthographicParameters(d3dProjection));
         var planes = UrpRenderPipelineProvider.ResolveProjectionParameters(d3dProjection);
         Assert.Equal(selected.NearClip, planes.Near, 4);

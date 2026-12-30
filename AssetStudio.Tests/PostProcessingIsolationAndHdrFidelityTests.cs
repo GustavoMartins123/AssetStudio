@@ -859,7 +859,7 @@ public sealed class PostProcessingIsolationAndHdrFidelityTests(ITestOutputHelper
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             using var context = device.EnterContextScope();
             renderer.SetCapturePreTonemapHdr(true);
             renderer.SetFallbackMaterial(-1, new FallbackPbrMaterialData(
@@ -873,7 +873,7 @@ public sealed class PostProcessingIsolationAndHdrFidelityTests(ITestOutputHelper
             ];
             renderer.AddMesh(1, vertices, [0, 1, 2]);
             var camera = new FreeFlyCameraState { Position = new Vec3(0f, 0f, 4f), NearPlane = 0.1f, FarPlane = 30f };
-            var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
                 Mat4.CreateLookAt(camera.Position, Vec3.Zero, Vec3.UnitY), camera.ComputeProjectionMatrix(1f), camera.Position);
             Scene3DShaderDraw[] draws = [new(target, -1, 1, Mat4.Identity, 4f, IsFallbackPbr: true)];
             var env = new Scene3DEnvironmentInfo
@@ -932,7 +932,7 @@ public sealed class PostProcessingIsolationAndHdrFidelityTests(ITestOutputHelper
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             var env = new Scene3DEnvironmentInfo { ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal };
             var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], true, env, Vec3.Zero);
             var options = Scene3DShaderRenderOptions.UnifiedDefault with
@@ -951,7 +951,7 @@ public sealed class PostProcessingIsolationAndHdrFidelityTests(ITestOutputHelper
                 renderer.Render([], view, projection, eye, 32, 32, time, System.Threading.CancellationToken.None,
                     options, lighting, 0.1f, 30f);
                 return renderer.GetDiagnosticPostFxBufferTexture(
-                    D3D11ShaderPreviewRenderer.SceneRenderer.Scene3DPostFxDiagnosticBuffer.MotionBlur).IsValid;
+                    ShaderPreviewRenderer.SceneRenderer.Scene3DPostFxDiagnosticBuffer.MotionBlur).IsValid;
             }
 
             Assert.False(Draw(0f, 0f));
@@ -1439,7 +1439,7 @@ public sealed class PostProcessingIsolationAndHdrFidelityTests(ITestOutputHelper
             Lift: new Vec4(1.0f, 0.5f, 0.5f, 0.2f),
             Gamma: new Vec4(1.0f, 1.0f, 1.0f, 0.312f),
             Gain: new Vec4(0.8f, 1.0f, 1.2f, -0.1f));
-        D3D11ShaderPreviewRenderer.SceneRenderer.PrepareUrpLiftGammaGain(lggInput, out var lift, out var invGamma, out var gain);
+        ShaderPreviewRenderer.SceneRenderer.PrepareUrpLiftGammaGain(lggInput, out var lift, out var invGamma, out var gain);
         var expLiftRgb = new Vec3(SrgbToLinear(1f), SrgbToLinear(0.5f), SrgbToLinear(0.5f)) * 0.15f;
         var expLift = expLiftRgb - new Vec3(Luma709(expLiftRgb)) + new Vec3(0.2f);
         var expGammaRgb = new Vec3(1f, 1f, 1f) * 0.8f;
@@ -1456,7 +1456,7 @@ public sealed class PostProcessingIsolationAndHdrFidelityTests(ITestOutputHelper
             Midtones: new Vec4(0.8f, 0.8f, 0.8f, -0.25f),
             Highlights: new Vec4(1.0f, 1.0f, 1.0f, 0.0f),
             ShadowsStart: 0f, ShadowsEnd: 0.3f, HighlightsStart: 0.55f, HighlightsEnd: 1f);
-        D3D11ShaderPreviewRenderer.SceneRenderer.PrepareUrpShadowsMidtonesHighlights(smhInput, out var shOut, out var midOut, out var hiOut, out _);
+        ShaderPreviewRenderer.SceneRenderer.PrepareUrpShadowsMidtonesHighlights(smhInput, out var shOut, out var midOut, out var hiOut, out _);
         var expSh = Vec3.Max(new Vec3(SrgbToLinear(0.5f), 1f, 1f) + new Vec3(1.0f), Vec3.Zero);
         var expMid = Vec3.Max(new Vec3(SrgbToLinear(0.8f)) + new Vec3(-0.25f), Vec3.Zero);
         Assert.True(Vec3.Distance(shOut, expSh) < 1e-5f, $"SMH Shadows mismatch: actual={shOut}, expected={expSh}");
@@ -1468,7 +1468,7 @@ public sealed class PostProcessingIsolationAndHdrFidelityTests(ITestOutputHelper
             Midtones: Scene3DUrpShadowsMidtonesHighlightsState.Default.Midtones,
             Highlights: new Vec4(1f, 1f, 1f, 0f),
             ShadowsStart: 0f, ShadowsEnd: 0.3f, HighlightsStart: 0.55f, HighlightsEnd: 1f);
-        D3D11ShaderPreviewRenderer.SceneRenderer.PrepareUrpShadowsMidtonesHighlights(smhMaxW, out var shMax, out var midDefault, out var hiZeroW, out _);
+        ShaderPreviewRenderer.SceneRenderer.PrepareUrpShadowsMidtonesHighlights(smhMaxW, out var shMax, out var midDefault, out var hiZeroW, out _);
         Assert.True(Vec3.Distance(shMax, new Vec3(5f)) < 1e-5f, $"SMH (1,1,1,1) must map to (5,5,5), got {shMax}.");
         Assert.True(Vec3.Distance(midDefault, Vec3.One) < 1e-5f, $"SMH Default midtones must map to (1,1,1), got {midDefault}.");
         Assert.True(Vec3.Distance(hiZeroW, Vec3.One) < 1e-5f, $"SMH (1,1,1,0) must map to (1,1,1), got {hiZeroW}.");
@@ -1614,7 +1614,7 @@ public sealed class PostProcessingIsolationAndHdrFidelityTests(ITestOutputHelper
 
             // Verify SceneRenderer converts ColorFilter from sRGB to linear before multiplying.
             const int size = 32;
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             using var ctx = device.EnterContextScope();
             renderer.SetCapturePreTonemapHdr(true);
             renderer.SetFallbackMaterial(-1, new FallbackPbrMaterialData(
@@ -1628,7 +1628,7 @@ public sealed class PostProcessingIsolationAndHdrFidelityTests(ITestOutputHelper
             ];
             renderer.AddMesh(1, verts, [0, 1, 2]);
             var cam = new FreeFlyCameraState { Position = new Vec3(0f, 0f, 3f), NearPlane = 0.1f, FarPlane = 20f };
-            var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
                 Mat4.CreateLookAt(cam.Position, Vec3.Zero, Vec3.UnitY), cam.ComputeProjectionMatrix(1f), cam.Position);
             Scene3DShaderDraw[] draws = [new(1, -1, 1, Mat4.Identity, 3f, IsFallbackPbr: true)];
             var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableFog = false, EnableShadows = false, EnableSkybox = false };

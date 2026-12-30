@@ -491,8 +491,8 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
 
     private NumericsVector4? ResolveBuiltInVector(string name)
     {
-        var (near, far) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in _projection);
-        bool isReversedZ = D3D11ShaderPreviewRenderer.IsReversedZProjection(in _projection);
+        var (near, far) = ShaderPreviewRenderer.ResolveProjectionNearFar(in _projection);
+        bool isReversedZ = ShaderPreviewRenderer.IsReversedZProjection(in _projection);
         const float detailDistanceSquared = 100 * 100;
         return name switch
         {
@@ -552,7 +552,7 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
             "_WaveAndDistance" => new NumericsVector4(_time * 0.45f, 1, 0.22f, detailDistanceSquared),
             "_ProjectionParams" => new NumericsVector4(_lighting != null ? -1 : 1, near, far, 1f / MathF.Max(far, 1e-5f)),
             "_ZBufferParams" => isReversedZ || _scene.SerializedShader
-                ? D3D11ShaderPreviewRenderer.ReversedDepthParameters(near, far)
+                ? ShaderPreviewRenderer.ReversedDepthParameters(near, far)
                 : DepthParameters(near, far),
             "unity_OrthoParams" when _lighting != null => PipelineUniformContext.OrthographicParameters(_projection),
             "unity_LightmapFade" or "unity_ShadowFadeCenterAndType" when _lighting != null => NumericsVector4.Zero,
@@ -752,8 +752,8 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         int safeWidth = Math.Max(1, width);
         int safeHeight = Math.Max(1, draw.Output?.Height ?? height);
         int additionalCount = Math.Max(0, scene.Lights.Count - 1);
-        var (projNear, projFar) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in projection);
-        bool isReversedZ = D3D11ShaderPreviewRenderer.IsReversedZProjection(in projection);
+        var (projNear, projFar) = ShaderPreviewRenderer.ResolveProjectionNearFar(in projection);
+        bool isReversedZ = ShaderPreviewRenderer.IsReversedZProjection(in projection);
         return name switch
         {
             "_MainLightPosition" => new NumericsVector4(light.Direction, 0),
@@ -823,7 +823,7 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
             "unity_WorldTransformParams" => new NumericsVector4(0f, 0f, 0f, UrpRenderPipelineProvider.ComputeWorldTransformSign(draw.Matrices)),
             "_ProjectionParams" => new NumericsVector4(-1f, projNear, projFar, 1f / MathF.Max(projFar, 1e-5f)),
             "_ZBufferParams" => isReversedZ
-                ? D3D11ShaderPreviewRenderer.ReversedDepthParameters(projNear, projFar)
+                ? ShaderPreviewRenderer.ReversedDepthParameters(projNear, projFar)
                 : DepthParameters(projNear, projFar),
             _ => null
         };

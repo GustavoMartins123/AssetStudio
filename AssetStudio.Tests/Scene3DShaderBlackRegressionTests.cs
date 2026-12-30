@@ -79,11 +79,11 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
                     continue;
                 }
 
-                Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason),
+                Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason),
                     $"{rel}/{material.m_Name}: expected SupportsSceneRendering=true, got: {reason}");
                 Assert.False(scene.IsAnimated, $"{rel}/{material.m_Name}: static fixture material must not be marked animated.");
 
-                using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+                using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
                 renderer.AddMaterial(1, scene);
                 renderer.AddMesh(1, sphereVerts, sphereIndices);
 
@@ -158,7 +158,7 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
 
         Assert.Equal(RenderPipelineKind.Urp, scene.PipelineKind);
         Assert.False(scene.IsAnimated, "Static URP shader declaring UnityPerFrame._TimeParameters must NOT be animated.");
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason), reason);
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason), reason);
 
         // Verify _ScreenSpaceShadowmapTexture defaulted to non-comparison white so regular SM5 sample() returns 1.0.
         Assert.True(scene.Textures.TryGetValue("_ScreenSpaceShadowmapTexture", out var screenSpaceShadow));
@@ -179,7 +179,7 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
         var (sphereVerts, sphereIndices) = CreateLitSphereMesh();
         var (view, proj, eye) = CreateFrontCamera();
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, singleSliceScene);
         renderer.AddMesh(1, sphereVerts, sphereIndices);
 
@@ -365,14 +365,14 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
         Assert.Equal(3000, waterScene.RenderQueue);
         Assert.Contains("_CameraOpaqueTexture", waterScene.CameraTextures);
         Assert.Contains("_CameraDepthTexture", waterScene.CameraTextures);
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(opaqueScene, out string opaqueReason), opaqueReason);
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(waterScene, out string waterReason), waterReason);
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(opaqueScene, out string opaqueReason), opaqueReason);
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(waterScene, out string waterReason), waterReason);
 
         var (sphereVerts, sphereIndices) = CreateLitSphereMesh();
         var (quadVerts, quadIndices) = CreateFrontQuadMesh(halfExtent: 1.2f);
         var (view, proj, eye) = CreateFrontCamera();
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, opaqueScene);
         renderer.AddMaterial(2, waterScene);
         renderer.AddMesh(1, sphereVerts, sphereIndices);
@@ -450,7 +450,7 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
 
         // Part A: Counting mock D3D11 device verifying exact bind/update counts for 744 draws across 50 materials.
         var countingDevice = new PerfCountingPreviewDevice();
-        using (var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(countingDevice))
+        using (var renderer = new ShaderPreviewRenderer.SceneRenderer(countingDevice))
         {
             for (int m = 0; m < materialCount; m++)
             {
@@ -508,7 +508,7 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
             return;
         }
 
-        using var liveRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var liveRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         for (int m = 0; m < materialCount; m++)
         {
             liveRenderer.AddMaterial(m + 1, CreateSyntheticUrpScene(vs, ps, materialIndex: m));
@@ -529,7 +529,7 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
         var gridEyeRh = new NVector3(0f, 0f, 9f);
         var gridViewRh = NMatrix.CreateLookAt(gridEyeRh, NVector3.Zero, NVector3.UnitY);
         var gridProjGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 4f, 1f, 0.1f, 100f);
-        var (gridView, gridProj, gridEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(gridViewRh, gridProjGl, gridEyeRh);
+        var (gridView, gridProj, gridEye) = ShaderPreviewRenderer.ConvertSceneCamera(gridViewRh, gridProjGl, gridEyeRh);
 
         var liveFrame = liveRenderer.Render(liveDraws, gridView, gridProj, gridEye, 256, 256, 0f, CancellationToken.None);
         Assert.Equal(drawCount, liveFrame.RenderedItemIndices.Count);
@@ -634,7 +634,7 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
         var eyeRh = new NVector3(0f, 0f, 3.5f);
         var viewRh = NMatrix.CreateLookAt(eyeRh, NVector3.Zero, NVector3.UnitY);
         var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 4f, 1f, 0.1f, 100f);
-        return D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        return ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
     }
 
     private readonly record struct PixelStats(int Covered, int PureBlack, double AvgR, double AvgG, double AvgB, byte MaxR, byte MaxG, byte MaxB, byte MaxA);

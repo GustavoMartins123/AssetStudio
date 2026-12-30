@@ -75,7 +75,7 @@ public sealed class OpenGlSharedPresentationTests
         using var viewport = OpenGlOffscreenContext.Viewport.Capture(consumer.GetProcAddress);
         OpenGlPreviewDevice? producer = null;
         using var worker = new Scene3DShaderViewWorker(() =>
-            new D3D11ShaderPreviewRenderer.SceneRenderer(producer = new OpenGlPreviewDevice(viewport), enableSharedPresent: true));
+            new ShaderPreviewRenderer.SceneRenderer(producer = new OpenGlPreviewDevice(viewport), enableSharedPresent: true));
 
         OpenGlPreviewDevice.PresentPacket Render(int width, int height, NumericsVector4 color) =>
             worker.ScheduleRender((renderer, _) =>

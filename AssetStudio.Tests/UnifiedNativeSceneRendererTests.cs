@@ -33,11 +33,11 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
         string[] serviceFiles =
         [
             "AssetStudio.Avalonia/Services/ShaderPreviewRendererFactory.cs",
-            "AssetStudio.Avalonia/Services/D3D11ShaderPreviewRenderer.Scene.cs",
-            "AssetStudio.Avalonia/Services/D3D11ShaderPreviewRenderer.Scene.Shadows.cs",
-            "AssetStudio.Avalonia/Services/D3D11ShaderPreviewRenderer.Scene.Environment.cs",
-            "AssetStudio.Avalonia/Services/D3D11ShaderPreviewRenderer.Scene.ProbeAtlas.cs",
-            "AssetStudio.Avalonia/Services/D3D11ShaderPreviewRenderer.Scene.FallbackPbr.cs"
+            "AssetStudio.Avalonia/Services/ShaderPreviewRenderer.Scene.cs",
+            "AssetStudio.Avalonia/Services/ShaderPreviewRenderer.Scene.Shadows.cs",
+            "AssetStudio.Avalonia/Services/ShaderPreviewRenderer.Scene.Environment.cs",
+            "AssetStudio.Avalonia/Services/ShaderPreviewRenderer.Scene.ProbeAtlas.cs",
+            "AssetStudio.Avalonia/Services/ShaderPreviewRenderer.Scene.FallbackPbr.cs"
         ];
 
         foreach (string rel in serviceFiles)
@@ -67,7 +67,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
         foreach (string matName in requiredFrameDependentMatrices)
         {
             var p = new ShaderPreviewParameter(matName, Type: 0, Rows: 4, Columns: 4, IsMatrix: true, ArraySize: 4, Offset: 0);
-            Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(p, dummyScene, dummyDraw),
+            Assert.True(ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(p, dummyScene, dummyDraw),
                 $"Matrix '{matName}' must be frame-dependent.");
         }
 
@@ -105,7 +105,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
         foreach (string vecName in requiredFrameDependentVectors)
         {
             var p = new ShaderPreviewParameter(vecName, Type: 0, Rows: 1, Columns: 4, IsMatrix: false, ArraySize: 1, Offset: 0);
-            Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(p, dummyScene, dummyDraw),
+            Assert.True(ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(p, dummyScene, dummyDraw),
                 $"Vector '{vecName}' must be frame-dependent.");
         }
 
@@ -119,7 +119,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
             using var matchedDevice = Assert.IsType<D3D11PreviewDevice>(ShaderPreviewRendererFactory.Default.CreateDevice(luid));
             Assert.Equal(luid, matchedDevice.AdapterLuid);
 
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid: luid, enableSharedPresent: true);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid: luid, enableSharedPresent: true);
             Assert.Equal(luid, renderer.DeviceAdapterLuid);
             Assert.True(renderer.SupportsSharedPresent);
         }
@@ -224,7 +224,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
         // Cutout Fallback PBR texture: left half alpha=255 (opaque), right half alpha=0 (clipped)
         var cutoutTex = CreateHalfAlphaTexture2D();
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMesh(1, quadVerts, quadIndices);
         renderer.AddMaterial(1, urpShadowScene);
         renderer.AddMaterial(2, occluderScene);
@@ -441,7 +441,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
             ForwardAddDraw = new ShaderPreviewDraw(biAddPass, new ShaderPreviewLight(NVector3.UnitY, NVector3.One))
         };
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMesh(1, quadVerts, quadIndices);
         renderer.AddMaterial(1, biScene);
         renderer.SetFallbackMaterial(2, new FallbackPbrMaterialData(
@@ -511,7 +511,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
         var (view, proj, eye) = CreateFrontCamera();
         var (quadVerts, quadIndices) = CreateFrontQuadMesh(1f);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMesh(1, quadVerts, quadIndices);
         renderer.SetSkyboxMaterial(skyboxScene);
         Assert.True(renderer.HasSkyboxMaterial);
@@ -659,7 +659,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
                 ["unity_Lightmap"] = SoftUniformDefaults.CreateSolid2D([0, 0, 0, 255])
             });
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMesh(1, quadVerts, quadIndices);
         renderer.AddMaterial(1, urpFpScene);
         renderer.SetFallbackMaterial(10, new FallbackPbrMaterialData(
@@ -799,7 +799,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
         var (view, proj, eye) = CreateFrontCamera();
         var (quadVerts, quadIndices) = CreateFrontQuadMesh(1f);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid: null, enableSharedPresent: true);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid: null, enableSharedPresent: true);
         Assert.True(renderer.SupportsSharedPresent);
 
         renderer.AddMesh(1, quadVerts, quadIndices);
@@ -902,11 +902,11 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
 
         // 1. Verify texel-snapped directional shadow ortho matrices remain aligned to worldUnitsPerTexel
         var (topView, topProj, topEye) = CreateTopDownCamera(height: 8f, halfOrtho: 2.8f);
-        var revProj = D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(topProj, 0.1f, 50f);
-        D3D11ShaderPreviewRenderer.SceneRenderer.ComputeDirectionalShadowMatrices(
+        var revProj = ShaderPreviewRenderer.ConvertProjectionToReversedZ(topProj, 0.1f, 50f);
+        ShaderPreviewRenderer.SceneRenderer.ComputeDirectionalShadowMatrices(
             in topView, in revProj, topEye, 0.1f, 50f, NVector3.UnitY,
             new NVector3(-3f, 0f, -3f), new NVector3(3f, 2f, 3f),
-            D3D11ShaderPreviewRenderer.SceneRenderer.ShadowMapSize,
+            ShaderPreviewRenderer.SceneRenderer.ShadowMapSize,
             out _, out var orthoRev, out _, out _, out _, out float texelSize, out _, out _);
         Assert.True(texelSize > 0f && float.IsFinite(texelSize));
         // Ortho translation (M41, M42) encodes -center / halfExtent; verify finite reversed-Z ortho (M33 > 0).
@@ -917,7 +917,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
         // Back-facing horizontal quad (winding flipped so its front normal points DOWN -Y, away from overhead +Y sun)
         uint[] flippedIndices = [groundIndices[0], groundIndices[2], groundIndices[1], groundIndices[3], groundIndices[5], groundIndices[4]];
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMesh(1, groundVerts, groundIndices);
         renderer.AddMesh(2, groundVerts, flippedIndices);
         renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
@@ -1058,7 +1058,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
                     ],
                     [])));
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMesh(1, quadVerts, quadIndices);
         renderer.AddMaterial(1, urpFwdScene);
         renderer.SetFallbackMaterial(10, new FallbackPbrMaterialData(
@@ -1142,8 +1142,8 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
     public void FallbackPbrDirectEnergy_MatchesUnityUrpLit_BuiltInTransparentsAvoidDoubleGamma_AndHdrSrgbPreserved_LiveD3D11()
     {
         // 1. SrgbToLinearChannel must preserve HDR values > 1.0 (no >= 1f clamp).
-        Assert.True(D3D11ShaderPreviewRenderer.SrgbToLinearChannel(2.0f) > 4.0f,
-            $"Expected HDR sRGB 2.0 to convert > 4.0 linear, got {D3D11ShaderPreviewRenderer.SrgbToLinearChannel(2.0f)}.");
+        Assert.True(ShaderPreviewRenderer.SrgbToLinearChannel(2.0f) > 4.0f,
+            $"Expected HDR sRGB 2.0 to convert > 4.0 linear, got {ShaderPreviewRenderer.SrgbToLinearChannel(2.0f)}.");
 
         if (!IsLiveD3D11Available()) return;
 
@@ -1242,7 +1242,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
             RenderQueue = 3000
         };
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMesh(1, quadVerts, quadIndices);
         renderer.AddMaterial(1, urpLitScene);
         renderer.AddMaterial(2, biTransScene);
@@ -1315,8 +1315,8 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
 
         // Built-in gamma transparent sRGB 0.5 @ alpha 0.5 over black:
         // Correct single-linearized linear value = SrgbToLinear(0.5)*0.5 ~= 0.107 -> ACES+sRGB ~= 92 (double-gamma would be ~139!).
-        int expectedTransSrgb = (int)MathF.Round(D3D11ShaderPreviewRenderer.LinearToSrgbChannel(
-            D3D11ShaderPreviewRenderer.AcesToneMap(D3D11ShaderPreviewRenderer.SrgbToLinearChannel(0.5f) * 0.5f)) * 255f);
+        int expectedTransSrgb = (int)MathF.Round(ShaderPreviewRenderer.LinearToSrgbChannel(
+            ShaderPreviewRenderer.AcesToneMap(ShaderPreviewRenderer.SrgbToLinearChannel(0.5f) * 0.5f)) * 255f);
         Assert.InRange(Math.Abs(biTransPx.R - expectedTransSrgb), 0, 10);
     }
 
@@ -1359,7 +1359,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
         var lightmapPixels = new byte[] { 0, 255, 0, 255, 0, 0, 255, 255 };
         var lightmapTex = new ShaderPreviewTexture(2, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, lightmapPixels, 1, 0, 1, 0f);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMesh(1, redVertexQuadVerts, quadIndices);
         renderer.SetLightmaps([new Scene3DLightmapGpuEntry(0, lightmapTex, TextureFormat.RGBA32)]);
         renderer.SetEnvironmentReflection(CreateSolidCubemapTexture(0, 0, 0, 255), TextureFormat.RGBA32, intensity: 0f);
@@ -1535,7 +1535,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
         var scene = CreateMinimalUrpScene(
             pass,
             textures: new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal) { ["_APVResL0_L1Rx"] = apvTex });
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason), reason);
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason), reason);
 
         var lighting = new Scene3DEffectiveLighting(NVector3.UnitZ, NVector3.One, NVector3.UnitY, NVector3.Zero, NVector3.Zero, true, "LayerTest")
         {
@@ -1544,7 +1544,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
             UseSceneLights = true
         };
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMesh(1, quadVerts, quadIndices);
         renderer.AddMaterial(1, scene);
 
@@ -1646,7 +1646,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
             pass,
             textures: new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal) { ["urp_ReflProbes_Atlas"] = fallbackAtlas });
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMesh(1, quadVerts, quadIndices);
         renderer.AddMaterial(1, scene);
         renderer.SetReflectionProbes(
@@ -1728,7 +1728,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
         typeof(Mesh).GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, true);
         typeof(Mesh).GetField("m_ProcessLock", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, new object());
 
-        var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(mesh);
+        var (vertices, indices) = ShaderPreviewRenderer.BuildSceneMeshVertices(mesh);
 
         Assert.Equal(4, vertices.Length);
         Assert.Equal(6, indices.Length);
@@ -1862,7 +1862,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
             pass,
             textures: new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal) { ["_VolumeTex"] = preview });
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMesh(1, quadVerts, quadIndices);
         renderer.AddMaterial(1, scene);
 
@@ -1922,7 +1922,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
                 []),
             new ShaderPreviewStage(gbufPs, [], []));
         var deferredScene = CreateMinimalUrpScene(gbufPass, renderQueue: 2000);
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(deferredScene, out string defReason), defReason);
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(deferredScene, out string defReason), defReason);
 
         // GrabPass transparent material sampling _GrabTexture.
         byte[] grabVs = CompileHlsl(RefractiveWaterVsHlsl, "main", "vs_4_0");
@@ -1977,7 +1977,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
             PipelineProvider = UrpRenderPipelineProvider.Instance,
             RenderQueue = 3000
         };
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(grabScene, out string grabReason), grabReason);
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(grabScene, out string grabReason), grabReason);
 
         var frontSun = new Scene3DLightInfo("FrontSun", LightType.Directional, new NVector3(0f, 0f, -1f), NVector3.One, 1.2f, 0f, true,
             DirectionRH: new NVector3(0f, 0f, -1f), ShadowType: 0, IsSun: true);
@@ -1987,7 +1987,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
             UseSceneLights = true
         };
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMesh(1, quadVerts, quadIndices);
         renderer.AddMaterial(1, deferredScene);
         renderer.AddMaterial(2, grabScene);
@@ -2326,7 +2326,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
         var eyeRh = new NVector3(0f, 0f, 3.5f);
         var viewRh = NMatrix.CreateLookAt(eyeRh, NVector3.Zero, NVector3.UnitY);
         var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 4f, 1f, 0.1f, 100f);
-        return D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        return ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
     }
 
     private static (NMatrix View, NMatrix Projection, NVector3 Eye) CreateTopDownCamera(float height, float halfOrtho)

@@ -143,7 +143,7 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
     {
         var viewRh = NMatrix.CreateLookAt(eye, target, NVector3.UnitY);
         var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.1f, 100f);
-        return D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eye);
+        return ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eye);
     }
 
     private static (byte R, byte G, byte B, byte A) SampleCenter(byte[] rgba, int width, int height)
@@ -168,7 +168,7 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
             ? new VulkanPreviewDevice(forceSoftware: false)
             : new D3D11PreviewDevice();
         using var scope = device.EnterContextScope();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         var (verts, indices) = BuildUnitCube();
         var (view, proj, eye) = CreateCamera(new NVector3(0f, 0f, 3.0f), NVector3.Zero);
@@ -878,7 +878,7 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
             ? new VulkanPreviewDevice(forceSoftware: false)
             : new D3D11PreviewDevice();
         using var scope = device.EnterContextScope();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         // Two simple single-triangle meshes so alternating meshes stay on the non-instanced FallbackPBR pipeline
         // without collapsing into instanced batches, forcing 17,000+ draws (> 4 MiB CB ring) to wrap mid-pass!

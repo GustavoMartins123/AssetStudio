@@ -489,7 +489,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
         var camTexScene = BuildCameraTextureSamplingBuiltInMaterial();
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4f);
         using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(ShaderPreviewBackendKind.Direct3D11);
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMaterial(1, camTexScene);
         AddUnitQuadMesh(renderer, 1);
         var env = CreateBuiltInLinearEnv();
@@ -529,7 +529,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
         Assert.Contains(resolveDraw.Pass.Fragment.Buffers[0].Parameters, static p => p.Name == "unity_AmbientEquator");
         Assert.Contains(resolveDraw.Pass.Fragment.Buffers[0].Parameters, static p => p.Name == "unity_AmbientGround");
 
-        var sceneResolveField = typeof(D3D11ShaderPreviewRenderer.SceneRenderer)
+        var sceneResolveField = typeof(ShaderPreviewRenderer.SceneRenderer)
             .GetField("BuiltInSceneDeferredResolvePsBytecode", BindingFlags.NonPublic | BindingFlags.Static);
         Assert.NotNull(sceneResolveField);
         var sceneResolveLazy = Assert.IsType<Lazy<byte[]>>(sceneResolveField!.GetValue(null));
@@ -619,7 +619,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
         foreach (var backend in GetRequiredAndAvailableBackends())
         {
             using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             renderer.AddMaterial(1, opaqueMat);
             renderer.AddMaterial(2, transparentMat);
             AddUnitQuadMesh(renderer, 1);
@@ -704,7 +704,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
         foreach (var backend in GetRequiredAndAvailableBackends())
         {
             using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             renderer.AddMaterial(1, mat);
             AddUnitQuadMesh(renderer, 1);
 
@@ -748,7 +748,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
         ];
 
         using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(ShaderPreviewBackendKind.Direct3D11);
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMaterial(1, receiverMat);
         renderer.AddMaterial(2, casterMat);
         AddUnitQuadMesh(renderer, 1);
@@ -778,7 +778,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
         };
 
         using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(ShaderPreviewBackendKind.Direct3D11);
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         AddUnitQuadMesh(renderer, 1);
 
         renderer.AddMaterial(1, BuildBuiltInDeferredMaterial("Synthetic/DefOccFull", new(0.8f, 0.8f, 0.8f, 1.0f), new(0.04f, 0.04f, 0.04f, 0.05f), new(0.5f, 0.5f, 1.0f, 1.0f), NumericsVector4.Zero, hdrOn: true));
@@ -897,7 +897,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
         };
 
         using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(ShaderPreviewBackendKind.Direct3D11);
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         AddUnitQuadMesh(renderer, 1);
 
         var lmHalfAlpha = CreateSolidPreviewTexture(4, 4, 255, 255, 255, 128);
@@ -1051,7 +1051,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
         var skyboxLighting = lighting with { Camera = skyboxCam };
 
         using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(ShaderPreviewBackendKind.Direct3D11);
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.SetSkyboxMaterial(skyScene);
         var skyOffPx = ReadPixel(renderer.Render([], view, projection, eye, size, size, 0f, CancellationToken.None, options with { EnableSkybox = false }, solidClearLighting, near, far).RgbaPixels.ToArray(), size, size / 2, size / 2);
         var skyOnPx = ReadPixel(renderer.Render([], view, projection, eye, size, size, 0f, CancellationToken.None, options, skyboxLighting, near, far).RgbaPixels.ToArray(), size, size / 2, size / 2);
@@ -1869,14 +1869,14 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
         return (view, projection, eye, camera.NearPlane, camera.FarPlane);
     }
 
-    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddUnitQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [

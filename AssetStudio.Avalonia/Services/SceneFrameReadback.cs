@@ -2,7 +2,6 @@
 using System;
 using System.Runtime.InteropServices;
 using AssetStudio.Avalonia.Services.OpenGl;
-using AssetStudio.Avalonia.Services.Vulkan;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -41,10 +40,10 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
         {
             if (_device is D3D11PreviewDevice dx11)
                 dx11.ReleaseReadback();
-            else if (_device is VulkanPreviewDevice vulkan)
-                vulkan.ReleaseReadback();
             else if (_device is OpenGlPreviewDevice gl)
                 gl.TrimReadback();
+            else
+                _device.ReleaseReadback();
             Clear();
         }
         _readbackWidth = readback ? width : 0;
@@ -122,10 +121,10 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
         if (reuseBuffer)
         {
             var buf = AcquireReadbackBuffer(width, height);
-            D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(hdr, pixelCount, transparent, buf, unblendedDepth);
+            ShaderPreviewRenderer.ResolveHdrToRgba8(hdr, pixelCount, transparent, buf, unblendedDepth);
             return buf;
         }
-        return D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(hdr, pixelCount, transparent, unblendedDepth);
+        return ShaderPreviewRenderer.ResolveHdrToRgba8(hdr, pixelCount, transparent, unblendedDepth);
     }
 
     internal ReadOnlySpan<float> ReadDepthPixelsView(GpuTextureHandle depthTarget, int width, int height)

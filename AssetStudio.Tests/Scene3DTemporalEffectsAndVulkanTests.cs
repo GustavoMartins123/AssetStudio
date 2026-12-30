@@ -506,7 +506,7 @@ public sealed class Scene3DTemporalEffectsAndVulkanTests
 
         // Verify SceneRenderer accepts a planar probe with ZERO cubemap probes (Cubemap == null).
         using var mockDevice = new CountingMockPreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(mockDevice);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(mockDevice);
         var planarInfo = new Scene3DReflectionProbeInfo(
             Name: "MirrorPlaneProbe",
             WorldPositionRH: Vec3.Zero,

@@ -34,7 +34,7 @@ public sealed class Scene3DRenderPerformanceTests
             ]);
 
         using var device = new BufferTrackingPreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         const int materialCount = 8;
         for (int i = 1; i <= materialCount; i++)
@@ -120,7 +120,7 @@ public sealed class Scene3DRenderPerformanceTests
         var tintB = new NumericsVector4(0.1f, 0.8f, 0.3f, 1.0f);
 
         using var device = new BufferTrackingPreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         renderer.AddMaterial(1, CreateSyntheticUrpScene(
             name: "Test/MixedA",
@@ -188,7 +188,7 @@ public sealed class Scene3DRenderPerformanceTests
                 var actual = new byte[offset + arraySize * 16 + 16];
                 var expected = new byte[actual.Length];
 
-                D3D11ShaderPreviewRenderer.SceneRenderer.WriteVectorArray(actual, offset, cols, arraySize, source, fallback);
+                ShaderPreviewRenderer.SceneRenderer.WriteVectorArray(actual, offset, cols, arraySize, source, fallback);
                 WriteVectorArrayReferenceScalar(expected, offset, cols, arraySize, source, fallback);
 
                 Assert.Equal(expected, actual);
@@ -209,7 +209,7 @@ public sealed class Scene3DRenderPerformanceTests
             ]);
 
         using var device = new BufferTrackingPreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMaterial(1, CreateSyntheticUrpScene("Test/AdditionalAndShadows", [], [additionalLightsCb, lightShadowsCb]));
         AddUnitTriangleMesh(renderer, meshKey: 1);
 
@@ -271,8 +271,8 @@ public sealed class Scene3DRenderPerformanceTests
         var shadowUpdate = device.GetLatestBufferData(device.BoundPixelCbsByDraw.Last()[3]);
         Assert.NotNull(shadowUpdate);
         var mapSize = ReadVector4(shadowUpdate!, 320);
-        Assert.Equal(1f / D3D11ShaderPreviewRenderer.SceneRenderer.ShadowMapSize, mapSize.X, precision: 6);
-        Assert.Equal(D3D11ShaderPreviewRenderer.SceneRenderer.ShadowMapSize, mapSize.Z, precision: 3);
+        Assert.Equal(1f / ShaderPreviewRenderer.SceneRenderer.ShadowMapSize, mapSize.X, precision: 6);
+        Assert.Equal(ShaderPreviewRenderer.SceneRenderer.ShadowMapSize, mapSize.Z, precision: 3);
     }
 
     [Fact]
@@ -293,7 +293,7 @@ public sealed class Scene3DRenderPerformanceTests
             ]);
 
         using var device = new BufferTrackingPreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         for (int m = 1; m <= 4; m++)
         {
@@ -427,7 +427,7 @@ public sealed class Scene3DRenderPerformanceTests
         };
 
         using var device = new BufferTrackingPreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMaterial(1, scene);
         renderer.AddMaterial(2, scene);
 
@@ -489,7 +489,7 @@ public sealed class Scene3DRenderPerformanceTests
             ]);
 
         using var device = new BufferTrackingPreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         renderer.AddMaterial(1, CreateSyntheticUrpScene("Test/MergedPerDrawMat1", [vsPerDraw], [psPerDraw]));
         renderer.AddMaterial(2, CreateSyntheticUrpScene("Test/MergedPerDrawMat2", [vsPerDraw], [psPerDraw]));
@@ -681,7 +681,7 @@ public sealed class Scene3DRenderPerformanceTests
         };
     }
 
-    private static void AddUnitTriangleMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddUnitTriangleMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         var vertices = new ShaderPreviewRenderer.Vertex[3]
         {

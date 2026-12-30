@@ -96,9 +96,9 @@ public sealed class PreviewSpirvTests
         Assert.Throws<NotSupportedException>(() => PreviewSpirv.ValidateBindings(unrelated, signature));
         var remapped = prepared with { Textures = [prepared.Textures[0] with { SamplerSlot = 1 }] };
         var renamed = prepared with { Textures = [prepared.Textures[0] with { Name = "new material" }] };
-        var key = D3D11ShaderPreviewRenderer.SceneRenderer.ComputeStageMetadataDigest(prepared);
-        Assert.NotEqual(key, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeStageMetadataDigest(remapped));
-        Assert.Equal(key, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeStageMetadataDigest(renamed));
+        var key = ShaderPreviewRenderer.SceneRenderer.ComputeStageMetadataDigest(prepared);
+        Assert.NotEqual(key, ShaderPreviewRenderer.SceneRenderer.ComputeStageMetadataDigest(remapped));
+        Assert.Equal(key, ShaderPreviewRenderer.SceneRenderer.ComputeStageMetadataDigest(renamed));
     }
 
     [Fact]

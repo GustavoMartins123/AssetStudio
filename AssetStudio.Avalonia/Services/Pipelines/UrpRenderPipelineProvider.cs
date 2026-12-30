@@ -2436,8 +2436,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
 
     internal static (float Near, float Far, bool ReversedZ) ResolveProjectionParameters(in NumericsMatrix4x4 projection)
     {
-        bool reversedZ = D3D11ShaderPreviewRenderer.IsReversedZProjection(in projection);
-        var (near, far) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in projection);
+        bool reversedZ = ShaderPreviewRenderer.IsReversedZProjection(in projection);
+        var (near, far) = ShaderPreviewRenderer.ResolveProjectionNearFar(in projection);
         return (near, far, reversedZ);
     }
 

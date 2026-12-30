@@ -223,7 +223,7 @@ public sealed class SceneContinuousAnimationUploadTests
 
         public Scene(int textureIndex = -1)
         {
-            Worker = new Scene3DShaderViewWorker(() => new D3D11ShaderPreviewRenderer.SceneRenderer(Device));
+            Worker = new Scene3DShaderViewWorker(() => new ShaderPreviewRenderer.SceneRenderer(Device));
             var item = new Scene3DRenderItem { Index = 0, MeshIndex = 0, MaterialPathId = 10, TextureIndex = textureIndex };
             State.Snapshot = new Scene3DPreviewSnapshot { Items = [item] };
             State.Worker = Worker;

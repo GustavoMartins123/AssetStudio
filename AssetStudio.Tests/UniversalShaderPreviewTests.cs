@@ -38,7 +38,7 @@ public sealed class UniversalShaderPreviewTests
                 Assert.NotEmpty(draw.Pass.Vertex.Buffers);
             }
 
-            Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), $"{material.m_Name}: {reason}");
+            Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), $"{material.m_Name}: {reason}");
         }
     }
 

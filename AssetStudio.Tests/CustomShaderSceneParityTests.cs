@@ -106,7 +106,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
         Assert.NotNull(draws[0].AdditionalOutputs);
         Assert.Equal(3, draws[0].AdditionalOutputs!.Count);
         Assert.Equal(BuiltInRenderPipelineProvider.DeferredResolvePassName, draws[1].Pass.PassName);
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out string? reason), reason);
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(scene, out string? reason), reason);
     }
 
     [Fact]
@@ -157,7 +157,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
         ];
 
         byte[] d3dPixels;
-        using (var d3dRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()))
+        using (var d3dRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()))
         {
             d3dRenderer.AddMaterial(1, scene);
             AddUnitQuadMesh(d3dRenderer, meshKey: 1);
@@ -172,7 +172,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
         if (IsVulkanAvailable())
         {
             byte[] vkPixels;
-            using (var vkRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice()))
+            using (var vkRenderer = new ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice()))
             {
                 vkRenderer.AddMaterial(1, scene);
                 AddUnitQuadMesh(vkRenderer, meshKey: 1);
@@ -806,7 +806,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
         Scene3DShaderDraw[] draws = [new(0, 1, 1, NumericsMatrix4x4.CreateScale(4f, 4f, 1f), 3f)];
 
         byte[] d3dPixels;
-        using (var d3dRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()))
+        using (var d3dRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()))
         {
             d3dRenderer.AddMaterial(1, scene);
             AddUnitQuadMesh(d3dRenderer, 1);
@@ -822,7 +822,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
         if (IsVulkanAvailable())
         {
             byte[] vkPixels;
-            using (var vkRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice()))
+            using (var vkRenderer = new ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice()))
             {
                 vkRenderer.AddMaterial(1, scene);
                 AddUnitQuadMesh(vkRenderer, 1);
@@ -1012,7 +1012,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
             new(1, MaterialKey: 2, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(0.45f, 0.45f, 1f) * NumericsMatrix4x4.CreateTranslation(0f, 0f, 0.1f), ViewDepth: 3.9f)
         ];
 
-        Scene3DShaderFrame Render(D3D11ShaderPreviewRenderer.SceneRenderer r, bool hdrGrading, bool? cameraHdr = null)
+        Scene3DShaderFrame Render(ShaderPreviewRenderer.SceneRenderer r, bool hdrGrading, bool? cameraHdr = null)
         {
             var volume = new Scene3DColorVolume(
                 Weight: 1f, BlendDistance: 0f, Colliders: null,
@@ -1039,7 +1039,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
             return r.Render(draws, view, projection, eye, size, size, 0f, CancellationToken.None, options, lighting, near, far);
         }
 
-        using var d3dRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var d3dRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         d3dRenderer.AddMaterial(1, darkBgMat);
         d3dRenderer.AddMaterial(2, superBrightMat);
         AddUnitQuadMesh(d3dRenderer, 1);
@@ -1062,7 +1062,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
 
         if (IsVulkanAvailable())
         {
-            using var vkRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice());
+            using var vkRenderer = new ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice());
             vkRenderer.AddMaterial(1, darkBgMat);
             vkRenderer.AddMaterial(2, superBrightMat);
             AddUnitQuadMesh(vkRenderer, 1);
@@ -1269,7 +1269,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
         return (view, projection, eye, near, far);
     }
 
-    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddUnitQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [

@@ -1874,7 +1874,7 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_ProjectionParams":
             {
                 var proj = ctx.Projection;
-                var (projNear, projFar) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in proj);
+                var (projNear, projFar) = ShaderPreviewRenderer.ResolveProjectionNearFar(in proj);
                 value = new(-1f, projNear, projFar, 1f / MathF.Max(projFar, 1e-5f));
                 return true;
             }
@@ -1981,14 +1981,14 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "g_fNearPlane":
             {
                 var proj = ctx.Projection;
-                var (projNear, _) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in proj);
+                var (projNear, _) = ShaderPreviewRenderer.ResolveProjectionNearFar(in proj);
                 value = new(projNear, 0, 0, 0);
                 return true;
             }
             case "g_fFarPlane":
             {
                 var proj = ctx.Projection;
-                var (_, projFar) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in proj);
+                var (_, projFar) = ShaderPreviewRenderer.ResolveProjectionNearFar(in proj);
                 value = new(projFar, 0, 0, 0);
                 return true;
             }

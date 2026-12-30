@@ -768,7 +768,7 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
             Assert.Equal("GBuffer", geometry.Pass.LightMode);
             Assert.NotNull(geometry.Output);
             Assert.Equal(3, geometry.AdditionalOutputs!.Count);
-            Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(
+            Assert.True(ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(
                 new ShaderPreviewParameter("_ViewForward", 0, 1, 4, false, 1, 0), scene, geometry));
         }, lighting =>
         {
@@ -777,7 +777,7 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
             Assert.True(lighting.TryGetVector("_WorldSpaceLightPos0", 1, 0, out var sun));
             Assert.InRange(sun.W, 0.0001249f, 0.0001251f);
         });
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), reason);
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), reason);
         if (!IsLivePreviewAvailable()) return;
 
         using var device = CreateLivePreviewDevice();
@@ -868,11 +868,11 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         var reader = new SyntheticShaderPreviewReader("Synthetic HDRP Lit", [sub]);
         var env = new Scene3DEnvironmentInfo { ActiveRenderPipeline = "HDRP", HdrpSettings = new(true, false, 0) };
         var material = ShaderPreviewService.PrepareFromReader(reader, sceneOptions: Scene3DShaderPrepareOptions.ForEnvironment(null, env));
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(CreateLivePreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateLivePreviewDevice());
         renderer.AddMaterial(1, material);
         renderer.AddMesh(1, [-1,-1,0, 0,0,1, 0,0, 1,-1,0, 0,0,1, 1,0, 0,1,0, 0,0,1, 0.5f,1], [0,1,2, 2,1,0]);
         var camera = new FreeFlyCameraState { Position = new(0, 0, 3), PitchRadians = 0, YawRadians = MathF.PI };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(camera.ComputeViewMatrix(), camera.ComputeProjectionMatrix(1), camera.Position);
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(camera.ComputeViewMatrix(), camera.ComputeProjectionMatrix(1), camera.Position);
         var point = new Scene3DLightInfo("Point", LightType.Point, new(0, 0, 1), NumericsVector3.One, 4, 2, true, RenderingLayerMask: 2);
         var spot = point with { Kind = LightType.Spot, DirectionRH = -NumericsVector3.UnitZ, SpotAngle = 35, InnerSpotAngle = 25 };
         Assert.True(Green(point) > 100);
@@ -918,12 +918,12 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         var clipped = Prepare(colorPass, discard);
         Assert.Equal(depthMode, solid.HdrpDepthDraw!.Pass.LightMode);
         if (!IsLivePreviewAvailable()) return;
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(CreateLivePreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateLivePreviewDevice());
         renderer.AddMaterial(1, solid);
         renderer.AddMaterial(2, clipped);
         renderer.AddMesh(1, [-1,-1,0, 0,0,1, 0,0, 1,-1,0, 0,0,1, 1,0, 0,1,0, 0,0,1, 0.5f,1], [0,1,2, 2,1,0]);
         var camera = new FreeFlyCameraState { Position = new(0, 0, 3), YawRadians = MathF.PI, PitchRadians = 0 };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(camera.ComputeViewMatrix(), camera.ComputeProjectionMatrix(1), camera.Position);
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(camera.ComputeViewMatrix(), camera.ComputeProjectionMatrix(1), camera.Position);
         var light = new Scene3DLightInfo("Point", LightType.Point, new(0, 0, 1), NumericsVector3.One, 4, 2, true);
         var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([light], true, env, camera.Position);
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableSkybox = false };

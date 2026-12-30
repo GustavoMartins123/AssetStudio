@@ -502,7 +502,7 @@ public sealed class FastSceneLoadAndPrepTests
         }
 
         var direct = ShaderPreviewRenderer.BuildDirectSplitSceneMesh(mesh, 1, 1, overridePos, overrideNrm);
-        var refBuilt = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(mesh, 1, 1, overridePos, overrideNrm);
+        var refBuilt = ShaderPreviewRenderer.BuildSceneMeshVertices(mesh, 1, 1, overridePos, overrideNrm);
         AssertSplitMatchesBuiltVerticesBitExact(direct, refBuilt.Vertices, refBuilt.Indices, expectExtended: false);
 
         // Interleaved fallback path parity vs ConvertInterleavedToVertices + PackSplitStreams.
@@ -553,7 +553,7 @@ public sealed class FastSceneLoadAndPrepTests
                 int subCount = Math.Max(1, mesh.m_SubMeshes?.Length ?? 0);
                 for (int s = 0; s < subCount; s++)
                 {
-                    var refBuilt = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(mesh, s, 1);
+                    var refBuilt = ShaderPreviewRenderer.BuildSceneMeshVertices(mesh, s, 1);
                     var direct = ShaderPreviewRenderer.BuildDirectSplitSceneMesh(mesh, s, 1);
                     ShaderPreviewRenderer.PackSplitStreams(refBuilt.Vertices, out _, out _, out var refStream2, out _);
                     AssertSplitMatchesBuiltVerticesBitExact(direct, refBuilt.Vertices, refBuilt.Indices, expectExtended: refStream2 != null);
@@ -1404,7 +1404,7 @@ public sealed class FastSceneLoadAndPrepTests
         bool expectExtended)
     {
         var direct = ShaderPreviewRenderer.BuildDirectSplitSceneMesh(mesh, firstSubMesh, subMeshCount);
-        var refBuilt = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(mesh, firstSubMesh, subMeshCount);
+        var refBuilt = ShaderPreviewRenderer.BuildSceneMeshVertices(mesh, firstSubMesh, subMeshCount);
         AssertSplitMatchesBuiltVerticesBitExact(direct, refBuilt.Vertices, refBuilt.Indices, expectExtended);
     }
 

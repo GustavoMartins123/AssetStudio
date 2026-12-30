@@ -884,7 +884,7 @@ public sealed class VisualDiagnosticsAndBuffersTests(ITestOutputHelper output)
         var synthScene = SyntheticVisualReferenceBuilder.BuildSingleProbeCalibrationScene(
             VisualReferenceProbeKind.ColorChart, width, height);
         var (viewRh, projGl, eyeRh) = Scene3DVisualCaptureService.BuildSceneRendererCamera(synthScene.Camera, width, height);
-        var (viewUnity, projUnity, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        var (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
         var draws = synthScene.Draws
             .Select(static d => new Scene3DShaderDraw(
                 ItemIndex: d.ItemIndex,
@@ -901,7 +901,7 @@ public sealed class VisualDiagnosticsAndBuffersTests(ITestOutputHelper output)
             .ToArray();
 
         using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(preferred.Backend, preferred.ForceSoftware);
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         foreach (var mesh in synthScene.Meshes)
         {
             renderer.AddMesh(mesh.MeshKey, mesh.Vertices, mesh.Indices);
@@ -1286,7 +1286,7 @@ public sealed class VisualDiagnosticsAndBuffersTests(ITestOutputHelper output)
             emission: new NumericsVector4(0.05f, 0.05f, 0.05f, 1.0f));
 
         using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(preferred.Backend, preferred.ForceSoftware);
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMesh(1, quadVerts, quadIndices);
         renderer.AddMaterial(10, builtInScene);
         renderer.AddMaterial(11, urpOctScene);

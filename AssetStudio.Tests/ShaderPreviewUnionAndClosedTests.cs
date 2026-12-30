@@ -171,12 +171,12 @@ public sealed class ShaderPreviewUnionAndClosedTests
         ShaderPreviewTexture texture = new(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, new byte[4], 1, 0, 1, 0f);
         Dictionary<string, ShaderPreviewTexture> textures = new(StringComparer.Ordinal) { ["_MainTex"] = texture };
 
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(CreateScene([grab, draw], textures), out string reason), reason);
-        Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(CreateScene([draw, dispatch], textures), out reason));
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(CreateScene([grab, draw], textures), out string reason), reason);
+        Assert.False(ShaderPreviewRenderer.SupportsSceneRendering(CreateScene([draw, dispatch], textures), out reason));
         Assert.Contains("compute or copy", reason, StringComparison.Ordinal);
-        Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(CreateScene([draw, copyMip], textures), out reason));
+        Assert.False(ShaderPreviewRenderer.SupportsSceneRendering(CreateScene([draw, copyMip], textures), out reason));
         Assert.Contains("compute or copy", reason, StringComparison.Ordinal);
-        Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(CreateScene([draw, presentSlice], textures), out reason));
+        Assert.False(ShaderPreviewRenderer.SupportsSceneRendering(CreateScene([draw, presentSlice], textures), out reason));
         Assert.Contains("compute or copy", reason, StringComparison.Ordinal);
     }
 

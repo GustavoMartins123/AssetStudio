@@ -215,7 +215,7 @@ public sealed class Scene3DVisualCaptureService
         }
 
         // Convert Unity LH vectors (+X right, +Y up, +Z forward) to Scene3D RH space via X-mirror (-X, Y, Z),
-        // matching Scene3DCameraInfo and D3D11ShaderPreviewRenderer.ConvertSceneCamera.
+        // matching Scene3DCameraInfo and ShaderPreviewRenderer.ConvertSceneCamera.
         var eyeRh = new Vector3(-posLh.X, posLh.Y, posLh.Z);
         var forwardRh = Vector3.Normalize(new Vector3(-forwardLh.X, forwardLh.Y, forwardLh.Z));
         var upRh = Vector3.Normalize(new Vector3(-upLh.X, upLh.Y, upLh.Z));
@@ -534,7 +534,7 @@ public sealed class Scene3DVisualCaptureService
         var viewRh = activeCamera.View;
         var projGl = activeCamera.Projection(request.Width, request.Height);
         var eyeRh = activeCamera.PositionRH;
-        var (viewUnity, projUnity, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        var (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
         bool useSceneLights = useSceneLightsOverride ?? (snapshot.SceneLights.Count > 0);
         var environment = ApplyCaptureVolume(snapshot.Environment, request);
         activeCamera = ApplyCaptureGrading(activeCamera, environment, request);
@@ -552,7 +552,7 @@ public sealed class Scene3DVisualCaptureService
             manager,
             resolveDiskPath ?? (fileName => diskPathsByName!.TryGetValue(fileName, out var diskPath) ? diskPath : null));
         using var device = CreateHeadlessDevice(request.Backend, request.ForceSoftware);
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         var cache = ShaderPreviewSceneCache.Shared;
         var variants = new SceneMaterialVariants();
@@ -717,7 +717,7 @@ public sealed class Scene3DVisualCaptureService
                                     if (realMaterialIncompatibilities != null) realMaterialIncompatibilities[realMatKey] = [incomp];
                                     Logger.Warning(nullReason);
                                 }
-                                else if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out string unsupportedReason))
+                                else if (!ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out string unsupportedReason))
                                 {
                                     string reason = $"Shader '{prepared.Scene.ShaderName}' on '{item.MaterialName}' is incompatible with scene rendering: {unsupportedReason}";
                                     realMaterialFailureReasons[realMatKey] = reason;
@@ -947,7 +947,7 @@ public sealed class Scene3DVisualCaptureService
         {
             var prevCamera = ResolveCaptureCamera(request.PreviousCamera, request.Width, request.Height, environment?.Cameras);
             prevCamera = ApplyCaptureGrading(prevCamera, environment, request);
-            var (prevViewUnity, prevProjUnity, prevEyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            var (prevViewUnity, prevProjUnity, prevEyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(
                 prevCamera.View,
                 prevCamera.Projection(request.Width, request.Height),
                 prevCamera.PositionRH);
@@ -1024,7 +1024,7 @@ public sealed class Scene3DVisualCaptureService
                 var overlayCamera = overlayCameras[overlayIdx];
                 bool isFinalPass = overlayIdx == overlayCameras.Count - 1;
                 renderer.SetCapturePreTonemapHdr(isFinalPass && request.CapturePreTonemapHdr);
-                var (overlayViewUnity, overlayProjUnity, overlayEyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+                var (overlayViewUnity, overlayProjUnity, overlayEyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(
                     overlayCamera.View,
                     overlayCamera.Projection(request.Width, request.Height),
                     overlayCamera.PositionRH);
@@ -1233,7 +1233,7 @@ public sealed class Scene3DVisualCaptureService
         var activeCamera = ReframeCamera(syntheticScene.EffectiveLighting.Camera,
             ToSceneCameraInfo(cameraSettings, request.Width, request.Height), cameraSettings);
         activeCamera = ApplyCaptureGrading(activeCamera, syntheticScene.EffectiveLighting.Environment, request);
-        var (viewUnity, projUnity, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(
             activeCamera.View,
             activeCamera.Projection(request.Width, request.Height),
             activeCamera.PositionRH);
@@ -1244,7 +1244,7 @@ public sealed class Scene3DVisualCaptureService
         };
 
         using var device = CreateHeadlessDevice(request.Backend, request.ForceSoftware);
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         if (syntheticScene.EnvironmentCubemap != null)
         {
@@ -1326,7 +1326,7 @@ public sealed class Scene3DVisualCaptureService
             var prevCamera = ReframeCamera(syntheticScene.EffectiveLighting.Camera,
                 ToSceneCameraInfo(request.PreviousCamera, request.Width, request.Height), request.PreviousCamera);
             prevCamera = ApplyCaptureGrading(prevCamera, syntheticLighting.Environment, request);
-            var (prevViewUnity, prevProjUnity, prevEyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            var (prevViewUnity, prevProjUnity, prevEyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(
                 prevCamera.View,
                 prevCamera.Projection(request.Width, request.Height),
                 prevCamera.PositionRH);
@@ -2123,7 +2123,7 @@ public sealed class Scene3DVisualCaptureService
             hdrThresholds: hdrThresholds);
     }
 
-    private static void BindEffectVolumes(D3D11ShaderPreviewRenderer.SceneRenderer renderer, Scene3DEnvironmentInfo? environment)
+    private static void BindEffectVolumes(ShaderPreviewRenderer.SceneRenderer renderer, Scene3DEnvironmentInfo? environment)
     {
         if (environment == null) return;
         renderer.SetAdvancedPostFxStack(AdvancedPostFxEvaluator.BuildStackFromEnvironment(environment));
@@ -2132,7 +2132,7 @@ public sealed class Scene3DVisualCaptureService
     }
 
     private static bool UploadSceneEnvironment(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderAssetSession session,
         Scene3DPreviewSnapshot snapshot,
         Scene3DEnvironmentInfo? environment,
@@ -2286,7 +2286,7 @@ public sealed class Scene3DVisualCaptureService
     }
 
     private static void ApplyUrpFeatureMaterials(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderAssetSession session,
         Scene3DPreviewSnapshot snapshot,
         Scene3DEnvironmentInfo? environment,
@@ -2341,7 +2341,7 @@ public sealed class Scene3DVisualCaptureService
                     {
                         Logger.Warning($"URP renderer feature '{feature.Name}' override material '{matRef.EffectiveUniqueId}' returned no prepared shader scene.");
                     }
-                    else if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out string unsupportedReason))
+                    else if (!ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out string unsupportedReason))
                     {
                         Logger.Warning($"URP renderer feature '{feature.Name}' override shader '{prepared.Scene.ShaderName}' is incompatible with scene rendering: {unsupportedReason}");
                     }
@@ -2375,7 +2375,7 @@ public sealed class Scene3DVisualCaptureService
     }
 
     private static void ApplyHdrpCustomPassMaterials(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderAssetSession session,
         Scene3DPreviewSnapshot snapshot,
         Scene3DEnvironmentInfo? environment,
@@ -2431,7 +2431,7 @@ public sealed class Scene3DVisualCaptureService
                     {
                         Logger.Warning($"HDRP custom pass '{pass.Name}' material '{matRef.EffectiveUniqueId}' returned no prepared shader scene.");
                     }
-                    else if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out string unsupportedReason))
+                    else if (!ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out string unsupportedReason))
                     {
                         Logger.Warning($"HDRP custom pass '{pass.Name}' shader '{prepared.Scene.ShaderName}' is incompatible with scene rendering: {unsupportedReason}");
                     }
@@ -2462,7 +2462,7 @@ public sealed class Scene3DVisualCaptureService
     }
 
     private static void UploadDecalProjectors(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderAssetSession session,
         Scene3DEnvironmentInfo environment,
         IReadOnlyList<Scene3DHdrpDecalProjectorInfo> decals,
@@ -2497,7 +2497,7 @@ public sealed class Scene3DVisualCaptureService
                         ? session.TryPrepareUrpDecalProjectorMaterial(environment, proj, cancellationToken, cache)
                         : session.TryPrepareHdrpDecalProjectorMaterial(environment, proj, cancellationToken, cache);
                     string? decalUnsupportedReason = null;
-                    if (decalScene != null && D3D11ShaderPreviewRenderer.SupportsSceneRendering(decalScene, out decalUnsupportedReason))
+                    if (decalScene != null && ShaderPreviewRenderer.SupportsSceneRendering(decalScene, out decalUnsupportedReason))
                     {
                         matKey = variants.ReserveKey();
                         renderer.AddMaterial(matKey, decalScene);
@@ -2538,7 +2538,7 @@ public sealed class Scene3DVisualCaptureService
     }
 
     private static bool TryEnsureMeshUploaded(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderAssetSession session,
         Scene3DPreviewSnapshot snapshot,
         int meshIndex,
@@ -2590,7 +2590,7 @@ public sealed class Scene3DVisualCaptureService
     }
 
     private static void EnsureFallbackTexturesUploaded(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderAssetSession session,
         Scene3DPreviewSnapshot snapshot,
         Dictionary<string, SerializedFile> serializedFilesByName,
@@ -2708,7 +2708,7 @@ public sealed class Scene3DVisualCaptureService
     }
 
     private static void UploadSingleFallbackTexture(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderAssetSession session,
         Scene3DPreviewSnapshot snapshot,
         Dictionary<string, SerializedFile> serializedFilesByName,
@@ -3230,7 +3230,7 @@ public sealed class Scene3DVisualCaptureService
         return "ACES";
     }
 
-    private static void ApplyRequestPostFxOverrides(D3D11ShaderPreviewRenderer.SceneRenderer renderer, VisualCaptureRequest request)
+    private static void ApplyRequestPostFxOverrides(ShaderPreviewRenderer.SceneRenderer renderer, VisualCaptureRequest request)
     {
         renderer.SetPostFxIsolationMask(request.PostFxIsolationMask ?? PostFxIsolationMask.All);
         renderer.SetAdvancedPostFxState(request.EvaluatedAdvancedPostFxOverride);
@@ -3338,7 +3338,7 @@ public sealed class Scene3DVisualCaptureService
     }
 
     private static VisualHdrBuffer? BuildCapturedPreTonemapHdrBuffer(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderFrame frame,
         bool capturePreTonemapHdr)
     {

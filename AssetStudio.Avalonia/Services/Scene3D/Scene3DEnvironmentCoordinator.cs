@@ -1279,7 +1279,7 @@ internal sealed class Scene3DEnvironmentCoordinator
                     var decalScene = isUrp
                         ? session.TryPrepareUrpDecalProjectorMaterial(env, sampleProj, prepToken, cache)
                         : session.TryPrepareHdrpDecalProjectorMaterial(env, sampleProj, prepToken, cache);
-                    if (decalScene == null || !D3D11ShaderPreviewRenderer.SupportsSceneRendering(decalScene, out _))
+                    if (decalScene == null || !ShaderPreviewRenderer.SupportsSceneRendering(decalScene, out _))
                     {
                         continue;
                     }

@@ -42,7 +42,7 @@ public sealed class GpuOcclusionCullingCoherenceTests
         const int width = 64;
         const int height = 64;
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         AddUnitQuadMesh(renderer, meshKey: 1);
         var (matPixelsWeak, matTexWeak, skyPixelsWeak) = UploadMaterialAndSkyboxReturningWeakRefs(renderer);
@@ -76,7 +76,7 @@ public sealed class GpuOcclusionCullingCoherenceTests
         _output.WriteLine($"Post-strip texture render center RGBA=({r},{gVal},{b},{frame.RgbaPixels[center + 3]})");
         // Shader outputs: R = texture.r (~0.80), G = _MainTex_TexelSize.z / 512.0 (1.0), B = _MainTex_TexelSize.w / 256.0 (1.0).
         // Unified mode applies ACES tonemapping + sRGB encoding to linear output (linear 1.0 -> ~232).
-        int expectedOne = (int)MathF.Round(D3D11ShaderPreviewRenderer.LinearToSrgbChannel(D3D11ShaderPreviewRenderer.AcesToneMap(1.0f)) * 255f);
+        int expectedOne = (int)MathF.Round(ShaderPreviewRenderer.LinearToSrgbChannel(ShaderPreviewRenderer.AcesToneMap(1.0f)) * 255f);
         Assert.InRange(r, 180, 230);
         Assert.InRange(gVal, expectedOne - 4, expectedOne + 4);
         Assert.InRange(b, expectedOne - 4, expectedOne + 4);
@@ -84,7 +84,7 @@ public sealed class GpuOcclusionCullingCoherenceTests
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static (WeakReference MatPixels, WeakReference MatTexture, WeakReference SkyPixels) UploadMaterialAndSkyboxReturningWeakRefs(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer)
+        ShaderPreviewRenderer.SceneRenderer renderer)
     {
         const int texW = 512;
         const int texH = 256;
@@ -234,7 +234,7 @@ public sealed class GpuOcclusionCullingCoherenceTests
 
         byte[] addMeshPixels;
         using (var dev = new D3D11PreviewDevice())
-        using (var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(dev))
+        using (var renderer = new ShaderPreviewRenderer.SceneRenderer(dev))
         {
             renderer.AddMaterial(1, mat);
             renderer.SetFallbackMaterial(-1, fallbackMat);
@@ -245,7 +245,7 @@ public sealed class GpuOcclusionCullingCoherenceTests
 
         byte[] prepackedPixels;
         using (var dev = new D3D11PreviewDevice())
-        using (var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(dev))
+        using (var renderer = new ShaderPreviewRenderer.SceneRenderer(dev))
         {
             renderer.AddMaterial(1, mat);
             renderer.SetFallbackMaterial(-1, fallbackMat);
@@ -667,9 +667,9 @@ public sealed class GpuOcclusionCullingCoherenceTests
         var optsCull = optsRef with { EnableGpuOcclusionCulling = true };
 
         using var devRef = new D3D11PreviewDevice();
-        using var renRef = new D3D11ShaderPreviewRenderer.SceneRenderer(devRef);
+        using var renRef = new ShaderPreviewRenderer.SceneRenderer(devRef);
         using var devCull = new D3D11PreviewDevice();
-        using var renCull = new D3D11ShaderPreviewRenderer.SceneRenderer(devCull);
+        using var renCull = new ShaderPreviewRenderer.SceneRenderer(devCull);
 
         foreach (var r in new[] { renRef, renCull })
         {
@@ -766,9 +766,9 @@ public sealed class GpuOcclusionCullingCoherenceTests
         var optsCull = optsRef with { EnableGpuOcclusionCulling = true };
 
         using var devRef = new D3D11PreviewDevice();
-        using var renRef = new D3D11ShaderPreviewRenderer.SceneRenderer(devRef);
+        using var renRef = new ShaderPreviewRenderer.SceneRenderer(devRef);
         using var devCull = new D3D11PreviewDevice();
-        using var renCull = new D3D11ShaderPreviewRenderer.SceneRenderer(devCull);
+        using var renCull = new ShaderPreviewRenderer.SceneRenderer(devCull);
 
         foreach (var r in new[] { renRef, renCull })
         {
@@ -818,9 +818,9 @@ public sealed class GpuOcclusionCullingCoherenceTests
         var optsCull = optsRef with { EnableGpuOcclusionCulling = true };
 
         using var devRef = new D3D11PreviewDevice();
-        using var renRef = new D3D11ShaderPreviewRenderer.SceneRenderer(devRef);
+        using var renRef = new ShaderPreviewRenderer.SceneRenderer(devRef);
         using var devCull = new D3D11PreviewDevice();
-        using var renCull = new D3D11ShaderPreviewRenderer.SceneRenderer(devCull);
+        using var renCull = new ShaderPreviewRenderer.SceneRenderer(devCull);
 
         foreach (var r in new[] { renRef, renCull })
         {
@@ -865,9 +865,9 @@ public sealed class GpuOcclusionCullingCoherenceTests
 
         // A) HDRP Single-Pass GBuffer (DepthPrepass skipped)
         using (var devRef = new D3D11PreviewDevice())
-        using (var renRef = new D3D11ShaderPreviewRenderer.SceneRenderer(devRef))
+        using (var renRef = new ShaderPreviewRenderer.SceneRenderer(devRef))
         using (var devCull = new D3D11PreviewDevice())
-        using (var renCull = new D3D11ShaderPreviewRenderer.SceneRenderer(devCull))
+        using (var renCull = new ShaderPreviewRenderer.SceneRenderer(devCull))
         {
             foreach (var r in new[] { renRef, renCull })
             {
@@ -880,9 +880,9 @@ public sealed class GpuOcclusionCullingCoherenceTests
 
         // B) HDRP DepthPrepass + GBuffer (ForceHdrpDepthPrepass = true)
         using (var devRef = new D3D11PreviewDevice())
-        using (var renRef = new D3D11ShaderPreviewRenderer.SceneRenderer(devRef) { ForceHdrpDepthPrepass = true })
+        using (var renRef = new ShaderPreviewRenderer.SceneRenderer(devRef) { ForceHdrpDepthPrepass = true })
         using (var devCull = new D3D11PreviewDevice())
-        using (var renCull = new D3D11ShaderPreviewRenderer.SceneRenderer(devCull) { ForceHdrpDepthPrepass = true })
+        using (var renCull = new ShaderPreviewRenderer.SceneRenderer(devCull) { ForceHdrpDepthPrepass = true })
         {
             foreach (var r in new[] { renRef, renCull })
             {
@@ -949,9 +949,9 @@ public sealed class GpuOcclusionCullingCoherenceTests
         var optsCull = optsRef with { EnableGpuOcclusionCulling = true };
 
         using var devRef = new D3D11PreviewDevice();
-        using var renRef = new D3D11ShaderPreviewRenderer.SceneRenderer(devRef);
+        using var renRef = new ShaderPreviewRenderer.SceneRenderer(devRef);
         using var devCull = new D3D11PreviewDevice();
-        using var renCull = new D3D11ShaderPreviewRenderer.SceneRenderer(devCull);
+        using var renCull = new ShaderPreviewRenderer.SceneRenderer(devCull);
 
         foreach (var r in new[] { renRef, renCull })
         {
@@ -965,8 +965,8 @@ public sealed class GpuOcclusionCullingCoherenceTests
 
     private void RunThreeFrameCoherenceSequence(
         string label,
-        D3D11ShaderPreviewRenderer.SceneRenderer renRef,
-        D3D11ShaderPreviewRenderer.SceneRenderer renCull,
+        ShaderPreviewRenderer.SceneRenderer renRef,
+        ShaderPreviewRenderer.SceneRenderer renCull,
         IReadOnlyList<Scene3DShaderDraw> draws,
         Scene3DEnvironmentInfo env,
         Scene3DLightInfo sun,
@@ -1040,7 +1040,7 @@ public sealed class GpuOcclusionCullingCoherenceTests
     };
 
     private static (Matrix4x4 View, Matrix4x4 Projection, Vector3 Eye) ConvertCamera(FreeFlyCameraState cam, float aspect) =>
-        D3D11ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(aspect), cam.Position);
+        ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(aspect), cam.Position);
 
     private static bool IsReversedZProjection(in Matrix4x4 proj) =>
         MathF.Abs(proj.M33) < 0.5f && proj.M43 > 0f;
@@ -1236,7 +1236,7 @@ public sealed class GpuOcclusionCullingCoherenceTests
         }
     }
 
-    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddUnitQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         var verts = new ShaderPreviewRenderer.Vertex[]
         {
@@ -1249,7 +1249,7 @@ public sealed class GpuOcclusionCullingCoherenceTests
         renderer.AddMesh(meshKey, verts, indices);
     }
 
-    private static void AddCompactBoxMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddCompactBoxMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         BuildUnitBox(out var verts, out var indices, extended: false);
         renderer.AddMesh(meshKey, verts, indices);

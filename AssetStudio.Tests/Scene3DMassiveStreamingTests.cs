@@ -844,7 +844,7 @@ public sealed class Scene3DMassiveStreamingTests
     public void SceneRenderer_EvictDistantResources_EvictsDistantPreservesProtectedAndRebindsAcrossQualityTiers()
     {
         using IShaderPreviewDevice device = CreateLiveGpuDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         const int size = 128;
         var camera = new FreeFlyCameraState
@@ -855,7 +855,7 @@ public sealed class Scene3DMassiveStreamingTests
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -977,7 +977,7 @@ public sealed class Scene3DMassiveStreamingTests
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -1001,7 +1001,7 @@ public sealed class Scene3DMassiveStreamingTests
             try
             {
                 using IShaderPreviewDevice device = createDevice();
-                using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+                using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
                 var evictableTex = CreateQuadrantRgba8Texture(size: 4) with
                 {
@@ -1802,7 +1802,7 @@ public sealed class Scene3DMassiveStreamingTests
                     throw new InvalidOperationException(
                         $"Created preview device backend {actualBackendKind} did not match expected {workerBackendKind}.");
                 }
-                return new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+                return new ShaderPreviewRenderer.SceneRenderer(device);
             });
             host = new LiveSceneRenderingHost
             {
@@ -1949,7 +1949,7 @@ public sealed class Scene3DMassiveStreamingTests
                 NearPlane = 0.2f,
                 FarPlane = 50f
             };
-            var (renderView, renderProj, renderEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            var (renderView, renderProj, renderEye) = ShaderPreviewRenderer.ConvertSceneCamera(
                 renderCam.ComputeViewMatrix(),
                 renderCam.ComputeProjectionMatrix(1f),
                 renderCam.Position);
@@ -2575,7 +2575,7 @@ public sealed class Scene3DMassiveStreamingTests
         return count;
     }
 
-    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddUnitQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [

@@ -45,7 +45,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
     private bool TryCreateBackend(
         TestGpuBackend backend,
         out IDisposable? device,
-        out D3D11ShaderPreviewRenderer.SceneRenderer? renderer,
+        out ShaderPreviewRenderer.SceneRenderer? renderer,
         out Scene3DShaderRenderOptions opts)
     {
         device = null;
@@ -68,7 +68,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
 
             var d3d = new D3D11PreviewDevice();
             device = d3d;
-            renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(d3d);
+            renderer = new ShaderPreviewRenderer.SceneRenderer(d3d);
             return true;
         }
 
@@ -81,7 +81,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
 
         var vk = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
         device = vk;
-        renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(vk);
+        renderer = new ShaderPreviewRenderer.SceneRenderer(vk);
         opts = opts with
         {
             RequireCpuReadback = true,
@@ -251,7 +251,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
         var targetRH = new NVector3(0f, 0.8f, 0f);
         var viewRH = NMatrix.CreateLookAt(eyeRH, targetRH, NVector3.UnitY);
         var projGl = new FreeFlyCameraState { NearPlane = 0.05f, FarPlane = 100f }.ComputeProjectionMatrix(1f);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
 
         var sun = new Scene3DLightInfo(
             "OverheadSun",
@@ -358,7 +358,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
         var eyeRH = new NVector3(0f, 0.7f, 2.2f);
         var viewRH = NMatrix.CreateLookAt(eyeRH, new NVector3(0f, 0.7f, 0f), NVector3.UnitY);
         var projGl = new FreeFlyCameraState { NearPlane = 0.05f, FarPlane = 100f }.ComputeProjectionMatrix(1f);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
 
         opts = opts with { EnableShadows = false, EnableGpuOcclusionCulling = false };
 
@@ -449,7 +449,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
         var targetRH = new NVector3(0f, 0.85f, 0f);
         var viewRH = NMatrix.CreateLookAt(eyeRH, targetRH, NVector3.UnitY);
         var projGl = new FreeFlyCameraState { NearPlane = 0.05f, FarPlane = 100f }.ComputeProjectionMatrix((float)width / height);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
 
         var sun = new Scene3DLightInfo(
             "Sun",
@@ -626,7 +626,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
         var eyeRH = new NVector3(0f, 1.45f, 2.8f);
         var viewRH = NMatrix.CreateLookAt(eyeRH, new NVector3(0f, 0.25f, 0f), NVector3.UnitY);
         var projGl = new FreeFlyCameraState { NearPlane = 0.05f, FarPlane = 100f }.ComputeProjectionMatrix(1f);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
 
         opts = opts with { EnableShadows = false };
 
@@ -748,7 +748,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
         var eyeRH = new NVector3(0f, 3.6f, 4.2f);
         var viewRH = NMatrix.CreateLookAt(eyeRH, new NVector3(0f, 0.2f, -0.8f), NVector3.UnitY);
         var projGl = new FreeFlyCameraState { NearPlane = 0.05f, FarPlane = 100f }.ComputeProjectionMatrix(1f);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
 
         // Light coming from front-left-above so shadows fall cleanly back-right across the visible ground.
         var sun = new Scene3DLightInfo(
@@ -896,7 +896,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
         var eyeRH = new NVector3(0f, 0f, 2.5f);
         var viewRH = NMatrix.CreateLookAt(eyeRH, NVector3.Zero, NVector3.UnitY);
         var projGl = new FreeFlyCameraState { NearPlane = 0.1f, FarPlane = 100f }.ComputeProjectionMatrix(1f);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
 
         renderer.SetWalkAvatar(payloadRest);
         byte[] restPixels = renderer.Render([groundDraw], view, proj, eye, width, height, 0f, CancellationToken.None, opts, null, 0.1f, 100f).RgbaPixels.ToArray();
@@ -938,7 +938,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
         var targetRH = new NVector3(0f, 0.875f, 0f);
         var viewRH = NMatrix.CreateLookAt(eyeRH, targetRH, NVector3.UnitY);
         var projGl = new FreeFlyCameraState { NearPlane = 0.05f, FarPlane = 100f }.ComputeProjectionMatrix(1f);
-        var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
+        var (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRH, projGl, eyeRH);
 
         var sun = new Scene3DLightInfo(
             "Sun",
@@ -1189,7 +1189,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
         if (IsD3D11Available())
         {
             using var okWorker = new Scene3DShaderViewWorker(
-                static () => new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()));
+                static () => new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()));
             for (int i = 0; i < 10; i++)
             {
                 bool busyOnSuccessContinuation = true;
@@ -1572,7 +1572,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
             SkinPoseHash: 0);
     }
 
-    private static void AddHorizontalGroundQuad(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, float halfExtent, float y)
+    private static void AddHorizontalGroundQuad(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, float halfExtent, float y)
     {
         var n = new NVector4(0f, 1f, 0f, 0f);
         var t = new NVector4(1f, 0f, 0f, 1f);
@@ -1588,7 +1588,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
     }
 
     private static void AddVerticalQuad(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         int meshKey,
         float minX,
         float maxX,

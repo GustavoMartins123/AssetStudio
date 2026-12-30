@@ -7087,9 +7087,9 @@ public static class Scene3DSceneBuilder
                 float eb = float.IsFinite(customCol.Value.B) ? MathF.Max(0f, customCol.Value.B) : 0f;
                 emission = isSrgbLdrEmission
                     ? new System.Numerics.Vector3(
-                        D3D11ShaderPreviewRenderer.SrgbToLinearChannel(er),
-                        D3D11ShaderPreviewRenderer.SrgbToLinearChannel(eg),
-                        D3D11ShaderPreviewRenderer.SrgbToLinearChannel(eb))
+                        ShaderPreviewRenderer.SrgbToLinearChannel(er),
+                        ShaderPreviewRenderer.SrgbToLinearChannel(eg),
+                        ShaderPreviewRenderer.SrgbToLinearChannel(eb))
                     : new System.Numerics.Vector3(er, eg, eb);
             }
         }

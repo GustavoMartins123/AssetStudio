@@ -966,7 +966,7 @@ public static class SyntheticVisualReferenceBuilder
         int height)
     {
         var (viewRh, projGl, _) = Scene3DVisualCaptureService.BuildSceneRendererCamera(camera, width, height);
-        var (view, proj, _) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new Vector3(-camera.Position[0], camera.Position[1], camera.Position[2]));
+        var (view, proj, _) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new Vector3(-camera.Position[0], camera.Position[1], camera.Position[2]));
         var vp = view * proj;
 
         float minPx = float.PositiveInfinity;
@@ -1252,7 +1252,7 @@ public static class SyntheticVisualReferenceBuilder
                 }
 
                 float linear = x / (float)Math.Max(1, width - 1);
-                byte srgb = ToByte(D3D11ShaderPreviewRenderer.LinearToSrgbChannel(linear));
+                byte srgb = ToByte(ShaderPreviewRenderer.LinearToSrgbChannel(linear));
                 pixels[offset] = bar is 0 or 1 ? srgb : (byte)0;
                 pixels[offset + 1] = bar is 0 or 2 ? srgb : (byte)0;
                 pixels[offset + 2] = bar is 0 or 3 ? srgb : (byte)0;
@@ -1588,9 +1588,9 @@ public static class SyntheticVisualReferenceBuilder
 
     internal static Vector4 SrgbToLinearVec4(Vector3 srgb, float alpha) =>
         new(
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(srgb.X),
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(srgb.Y),
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(srgb.Z),
+            ShaderPreviewRenderer.SrgbToLinearChannel(srgb.X),
+            ShaderPreviewRenderer.SrgbToLinearChannel(srgb.Y),
+            ShaderPreviewRenderer.SrgbToLinearChannel(srgb.Z),
             alpha);
 
     internal static byte ToByte(float value) =>

@@ -89,7 +89,7 @@ internal sealed class BuiltInLightingPreview
         new(size, size, 1, PreviewTextureFormat.Rgba16Float, 8, false, new byte[size * size * 8], 1, 1, 1, 0);
 
     internal static NumericsMatrix DepthProjection(NumericsMatrix projection, bool reversedDepth) =>
-        reversedDepth && !D3D11ShaderPreviewRenderer.IsReversedZProjection(in projection)
+        reversedDepth && !ShaderPreviewRenderer.IsReversedZProjection(in projection)
             ? projection * NumericsMatrix.CreateScale(1, 1, -1) * NumericsMatrix.CreateTranslation(0, 0, 1)
             : projection;
 

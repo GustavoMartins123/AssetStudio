@@ -8,7 +8,7 @@ using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Models;
 using Xunit;
-using ScenePreview = AssetStudio.Avalonia.Services.D3D11ShaderPreviewRenderer;
+using ScenePreview = AssetStudio.Avalonia.Services.ShaderPreviewRenderer;
 
 namespace AssetStudio.Tests;
 

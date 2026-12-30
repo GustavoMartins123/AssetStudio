@@ -1286,7 +1286,7 @@ public sealed class ReflectionsAndRefractionFidelityTests(ITestOutputHelper outp
             Ior = 1.42f,
             Transmission = 0.6f
         };
-        var properties = D3D11ShaderPreviewRenderer.SceneRenderer.ResolveTransmissionProperties(
+        var properties = ShaderPreviewRenderer.SceneRenderer.ResolveTransmissionProperties(
             data, Vec3.One, Mat4.CreateScale(2f, 3f, 0.125f));
         Assert.Equal(new Vec4(1.42f, 0.125f, 0f, 0.6f), properties);
     }

@@ -330,7 +330,7 @@ public sealed class UrpDeferredAndLegacyStrippedTests(ITestOutputHelper output)
 
         byte[] RenderWith(IShaderPreviewDevice device)
         {
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             renderer.AddMaterial(1, matMetallic);
             renderer.AddMaterial(2, matSpecular);
             renderer.AddMaterial(3, matOct);
@@ -408,7 +408,7 @@ public sealed class UrpDeferredAndLegacyStrippedTests(ITestOutputHelper output)
 
         byte[] RenderScenario(IShaderPreviewDevice device, bool enableShadows, bool enableFog, bool usePointLightOnly, bool includeTransparent)
         {
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             renderer.AddMaterial(1, matReceiver);
             renderer.AddMaterial(2, matNoShadow);
             renderer.AddMaterial(3, matTransparentBlue);
@@ -589,7 +589,7 @@ public sealed class UrpDeferredAndLegacyStrippedTests(ITestOutputHelper output)
         void VerifyBackend(string label, Func<IShaderPreviewDevice> factory, out byte[] freshPixels)
         {
             // 1) Fresh renderer calling legacy non-unified Render() directly (InvViewProj/AmbientSky/AmbientGround never touched by UnifiedRender).
-            using (var freshRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(factory()))
+            using (var freshRenderer = new ShaderPreviewRenderer.SceneRenderer(factory()))
             {
                 AddUnitQuadMesh(freshRenderer, 1);
                 freshRenderer.AddMaterial(1, matSkyFace);
@@ -600,7 +600,7 @@ public sealed class UrpDeferredAndLegacyStrippedTests(ITestOutputHelper output)
 
             // 2) Reused renderer: render a unified frame with heavy cyan fog + different camera FIRST, then non-unified Render().
             byte[] afterUnifiedPixels;
-            using (var reusedRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(factory()))
+            using (var reusedRenderer = new ShaderPreviewRenderer.SceneRenderer(factory()))
             {
                 AddUnitQuadMesh(reusedRenderer, 1);
                 reusedRenderer.AddMaterial(1, matSkyFace);
@@ -1724,14 +1724,14 @@ public sealed class UrpDeferredAndLegacyStrippedTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
         return (view, projection, eye, camera.NearPlane, camera.FarPlane);
     }
 
-    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddUnitQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [

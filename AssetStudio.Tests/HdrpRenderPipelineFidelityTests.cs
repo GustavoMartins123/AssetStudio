@@ -401,8 +401,8 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         Assert.Equal(alphaCutoffEnable, fallback.AutoAlphaClip);
 
         Assert.Equal(1500f, surface.EmissionColor.X, precision: 2);
-        Assert.Equal(D3D11ShaderPreviewRenderer.SrgbToLinearChannel(0.5f) * 1500f, surface.EmissionColor.Y, precision: 2);
-        Assert.Equal(D3D11ShaderPreviewRenderer.SrgbToLinearChannel(0.2f) * 1500f, surface.EmissionColor.Z, precision: 2);
+        Assert.Equal(ShaderPreviewRenderer.SrgbToLinearChannel(0.5f) * 1500f, surface.EmissionColor.Y, precision: 2);
+        Assert.Equal(ShaderPreviewRenderer.SrgbToLinearChannel(0.2f) * 1500f, surface.EmissionColor.Z, precision: 2);
         Assert.Equal(0.25f, surface.EmissiveExposureWeight, precision: 5);
         Assert.Equal(0.25f, fallback.EmissiveExposureWeight, precision: 5);
         Assert.Null(surface.HdrpLit);
@@ -426,8 +426,8 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
             keywords: new HashSet<string>(StringComparer.Ordinal),
             hasEmissionTexture: false);
         Assert.Equal(1500f, resolvedWithUseIntensity.X, precision: 2);
-        Assert.Equal(D3D11ShaderPreviewRenderer.SrgbToLinearChannel(0.5f) * 1500f, resolvedWithUseIntensity.Y, precision: 2);
-        Assert.Equal(D3D11ShaderPreviewRenderer.SrgbToLinearChannel(0.2f) * 1500f, resolvedWithUseIntensity.Z, precision: 2);
+        Assert.Equal(ShaderPreviewRenderer.SrgbToLinearChannel(0.5f) * 1500f, resolvedWithUseIntensity.Y, precision: 2);
+        Assert.Equal(ShaderPreviewRenderer.SrgbToLinearChannel(0.2f) * 1500f, resolvedWithUseIntensity.Z, precision: 2);
         Assert.Equal(0.25f, Scene3DSceneBuilder.ResolveEmissiveExposureWeight(floats), precision: 5);
 
         var floatsRawEmission = new Dictionary<string, float>(floats, StringComparer.Ordinal)
@@ -507,7 +507,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
             new NumericsVector3(0.5f, 0.5f, 0.5f), 1f, 0f, true,
             DirectionRH: -NumericsVector3.UnitY,
             UseColorTemperature: false);
-        float expectedLinearHalf = D3D11ShaderPreviewRenderer.SrgbToLinearChannel(0.5f);
+        float expectedLinearHalf = ShaderPreviewRenderer.SrgbToLinearChannel(0.5f);
         AssertVec3Equal(new NumericsVector3(expectedLinearHalf), midGrayLight.EffectiveColorLinear, tolerance: 1e-4f);
 
         var tintedWarmLight = midGrayLight with { UseColorTemperature = true, ColorTemperature = 2500f };
@@ -1117,7 +1117,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         foreach (var backend in GetAvailableBackends(includeOpenGl: true))
         {
             using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.SetFallbackMaterial(1, metalMat);
             renderer.AddMaterial(2, forwardOnlyProbeMat);
@@ -1199,7 +1199,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         foreach (var backend in GetAvailableBackends(includeOpenGl: true))
         {
             using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.SetFallbackMaterial(1, emissiveWeight0);
             renderer.SetFallbackMaterial(2, emissiveWeight1);
@@ -1317,7 +1317,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         foreach (var backend in GetAvailableBackends(includeOpenGl: false))
         {
             using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.AddMaterial(1, layeredRedMat);
             renderer.AddMaterial(2, unlayeredBlueMat);
@@ -1407,7 +1407,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         foreach (var backend in GetAvailableBackends(includeOpenGl: false))
         {
             using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.AddMaterial(1, opaqueBackdropMat);
             renderer.AddMaterial(2, refractiveMat);
@@ -1501,7 +1501,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         foreach (var backend in GetAvailableBackends(includeOpenGl: true))
         {
             using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.SetFallbackMaterial(1, whiteMat);
 
@@ -1543,7 +1543,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         };
         var mat = CreateSyntheticMaterial([], floats, colors, [], []);
         var surface = MaterialPbrApproximationResolver.Resolve(mat, "HDRP/Lit");
-        float expected = D3D11ShaderPreviewRenderer.SrgbToLinearChannel(0.5f) * 100f;
+        float expected = ShaderPreviewRenderer.SrgbToLinearChannel(0.5f) * 100f;
         Assert.InRange(expected, 20f, 23f);
         Assert.Equal(expected, surface.EmissionColor.X, precision: 2);
         Assert.Equal(expected, surface.EmissionColor.Y, precision: 2);
@@ -1860,7 +1860,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
             double RenderConvergedLuma(float curveEv, float compensation)
             {
                 using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
-                using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+                using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
                 AddUnitQuadMesh(renderer, 1);
                 renderer.SetFallbackMaterial(1, mat);
                 var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([sun], true, MakeCurveEnv(curveEv, compensation), eye);
@@ -2276,9 +2276,9 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
             ViewDepth: 5.5f, IsFallbackPbr: true));
         var drawArray = draws.ToArray();
 
-        var cbRingAllocatedField = typeof(D3D11ShaderPreviewRenderer.SceneRenderer)
+        var cbRingAllocatedField = typeof(ShaderPreviewRenderer.SceneRenderer)
             .GetField("_cbRingAllocatedBytes", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var cbRingOffsetField = typeof(D3D11ShaderPreviewRenderer.SceneRenderer)
+        var cbRingOffsetField = typeof(ShaderPreviewRenderer.SceneRenderer)
             .GetField("_cbRingOffset", BindingFlags.Instance | BindingFlags.NonPublic)!;
         Assert.NotNull(cbRingAllocatedField);
         Assert.NotNull(cbRingOffsetField);
@@ -2287,9 +2287,9 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         foreach (var backend in backends)
         {
             using var devRef = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
-            using var renRef = new D3D11ShaderPreviewRenderer.SceneRenderer(devRef);
+            using var renRef = new ShaderPreviewRenderer.SceneRenderer(devRef);
             using var devCull = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
-            using var renCull = new D3D11ShaderPreviewRenderer.SceneRenderer(devCull);
+            using var renCull = new ShaderPreviewRenderer.SceneRenderer(devCull);
 
             foreach (var r in new[] { renRef, renCull })
             {
@@ -2902,14 +2902,14 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
         return (view, projection, eye, camera.NearPlane, camera.FarPlane);
     }
 
-    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddUnitQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [

@@ -27,7 +27,7 @@ public sealed class Scene3DShaderViewTests
         var eyeRightHanded = new NVector3(3f, 2f, 5f);
         var viewRightHanded = NMatrix.CreateLookAt(eyeRightHanded, new NVector3(0.5f, 0f, 0f), NVector3.UnitY);
         var projectionOpenGl = new FreeFlyCameraState().ComputeProjectionMatrix(16f / 9f);
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRightHanded, projectionOpenGl, eyeRightHanded);
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRightHanded, projectionOpenGl, eyeRightHanded);
 
         var unityPoint = new NVector3(-0.7f, 0.4f, 1.2f);
         var rightHandedPoint = new NVector3(-unityPoint.X, unityPoint.Y, unityPoint.Z);
@@ -47,7 +47,7 @@ public sealed class Scene3DShaderViewTests
         var view = NMatrix.CreateLookAt(new NVector3(0, 0, 10), NVector3.Zero, NVector3.UnitY);
         var projection = NMatrix.CreatePerspectiveFieldOfView(1f, 1.5f, 0.1f, 100f);
 
-        var matrices = D3D11ShaderPreviewRenderer.BuildObjectMatrices(world, view, projection);
+        var matrices = ShaderPreviewRenderer.BuildObjectMatrices(world, view, projection);
 
         Assert.Equal(world * view * projection, matrices["glstate_matrix_mvp"]);
         Assert.Equal(world * view * projection, matrices["unity_MatrixMVP"]);
@@ -64,35 +64,35 @@ public sealed class Scene3DShaderViewTests
         var texture = new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, new byte[4], 1, 0, 1, 0f);
         var textures = new Dictionary<string, ShaderPreviewTexture> { ["_MainTex"] = texture };
 
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures), out var reason), reason);
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures), out var reason), reason);
 
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(
             CreateScene(new ShaderPreviewOperation[] { new ShaderPreviewGrab("_GrabTexture", false), Draw(pass) }, textures), out reason), reason);
 
-        Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
+        Assert.False(ShaderPreviewRenderer.SupportsSceneRendering(
             CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, new Dictionary<string, ShaderPreviewTexture>()), out reason));
         Assert.Contains("_MainTex", reason, StringComparison.Ordinal);
 
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(
             CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures, cameraTextures: new HashSet<string> { "_CameraDepthTexture" }), out reason), reason);
 
-        Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
+        Assert.False(ShaderPreviewRenderer.SupportsSceneRendering(
             CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures, cameraTextures: new HashSet<string> { "_CameraMotionVectorsTexture" }), out _));
 
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(
             CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures, ShaderPreviewGeometry.Particles), out reason), reason);
 
-        Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
+        Assert.False(ShaderPreviewRenderer.SupportsSceneRendering(
             CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures, ShaderPreviewGeometry.ScreenQuad), out _));
 
-        Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(CreateScene(Array.Empty<ShaderPreviewOperation>(), textures), out reason));
+        Assert.False(ShaderPreviewRenderer.SupportsSceneRendering(CreateScene(Array.Empty<ShaderPreviewOperation>(), textures), out reason));
         Assert.Contains("no forward pass", reason, StringComparison.Ordinal);
     }
 
     [Fact]
     public void SceneIndices_KeepTheSceneWindingThatDirect3DTreatsAsFront()
     {
-        Assert.Equal(new uint[] { 0, 2, 1, 3, 4, 5 }, D3D11ShaderPreviewRenderer.ConvertSceneIndices(new[] { 0, 2, 1, 3, 4, 5, 6 }));
+        Assert.Equal(new uint[] { 0, 2, 1, 3, 4, 5 }, ShaderPreviewRenderer.ConvertSceneIndices(new[] { 0, 2, 1, 3, 4, 5, 6 }));
     }
 
     [Fact]
@@ -115,7 +115,7 @@ public sealed class Scene3DShaderViewTests
         typeof(Mesh).GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, true);
         typeof(Mesh).GetField("m_ProcessLock", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, new object());
 
-        var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(mesh);
+        var (vertices, indices) = ShaderPreviewRenderer.BuildSceneMeshVertices(mesh);
 
         Assert.Equal(3, vertices.Length);
         Assert.Equal(3, indices.Length);
@@ -174,7 +174,7 @@ public sealed class Scene3DShaderViewTests
         typeof(Mesh).GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, true);
         typeof(Mesh).GetField("m_ProcessLock", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, new object());
 
-        var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(mesh, firstSubMesh: 1, subMeshCount: 1);
+        var (vertices, indices) = ShaderPreviewRenderer.BuildSceneMeshVertices(mesh, firstSubMesh: 1, subMeshCount: 1);
 
         Assert.Equal(3, vertices.Length);
         Assert.Equal(3, indices.Length);
@@ -196,7 +196,7 @@ public sealed class Scene3DShaderViewTests
             SourceAlpha = ShaderPreviewBlend.SrcAlpha,
             DestinationAlpha = ShaderPreviewBlend.OneMinusSrcAlpha
         };
-        var adjustedAlpha = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(alphaState);
+        var adjustedAlpha = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(alphaState);
         Assert.Equal(ShaderPreviewBlend.One, adjustedAlpha.SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.OneMinusSrcAlpha, adjustedAlpha.DestinationAlpha);
 
@@ -208,12 +208,12 @@ public sealed class Scene3DShaderViewTests
             SourceAlpha = ShaderPreviewBlend.SrcAlpha,
             DestinationAlpha = ShaderPreviewBlend.One
         };
-        var adjustedAdditive = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(additiveState);
+        var adjustedAdditive = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(additiveState);
         Assert.Equal(ShaderPreviewBlend.Zero, adjustedAdditive.SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.One, adjustedAdditive.DestinationAlpha);
 
         var unblendedState = new ShaderPreviewState { Blend = false };
-        Assert.Equal(unblendedState, D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(unblendedState));
+        Assert.Equal(unblendedState, ShaderPreviewRenderer.AdjustTransparentOverlayBlend(unblendedState));
 
         byte[] rgba =
         {
@@ -222,7 +222,7 @@ public sealed class Scene3DShaderViewTests
             50, 60, 70, 0    // background depth == 1 -> leave untouched
         };
         float[] depth = { 0.4f, 0.5f, 1.0f };
-        D3D11ShaderPreviewRenderer.PromoteUnblendedTransparentAlpha(rgba, depth);
+        ShaderPreviewRenderer.PromoteUnblendedTransparentAlpha(rgba, depth);
         Assert.Equal(255, rgba[3]);
         Assert.Equal(120, rgba[7]);
         Assert.Equal(0, rgba[11]);
@@ -242,7 +242,7 @@ public sealed class Scene3DShaderViewTests
         {
             Assert.True(material.m_Shader.TryGet(out var shader));
             var scene = ShaderPreviewService.Prepare(shader, material, (_, _) => throw new InvalidDataException(), manager.ResolveHandle, default);
-            Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), $"{material.m_Name}: {reason}");
+            Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), $"{material.m_Name}: {reason}");
         }
     }
 
@@ -303,7 +303,7 @@ public sealed class Scene3DShaderViewTests
     public void SceneRenderer_ExecutesCrossPlatformOnAbstractDeviceAndDeduplicatesSharedGpuTextures()
     {
         var device = new RecordingScenePreviewDevice(ShaderPreviewBackendKind.Vulkan, "Mock Vulkan 1.2");
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         Assert.Equal(ShaderPreviewBackendKind.Vulkan, renderer.BackendKind);
         Assert.Equal("Mock Vulkan 1.2", renderer.BackendName);
@@ -385,7 +385,7 @@ public sealed class Scene3DShaderViewTests
     public async Task SceneRenderer_AndWorker_ExposeGpuResidentStubs_ReuseGpuTextureAndClearOnDispose()
     {
         var device = new RecordingScenePreviewDevice(ShaderPreviewBackendKind.Direct3D11, "Mock D3D11");
-        using var worker = new Scene3DShaderViewWorker(() => new D3D11ShaderPreviewRenderer.SceneRenderer(device));
+        using var worker = new Scene3DShaderViewWorker(() => new ShaderPreviewRenderer.SceneRenderer(device));
 
         var pass = CreateTexturedDxbcPass("_MainTex");
         var texKey = new ShaderPreviewSceneCache.TextureCacheKey("sharedassets0.assets#deadbeef", 777, LinearColorSpace: true);
@@ -544,7 +544,7 @@ public sealed class Scene3DShaderViewTests
     public async Task Scene3DShaderViewWorker_CoalescesRendersLatestWinsAndCancelsPendingWorkOnClear()
     {
         var device = new RecordingScenePreviewDevice(ShaderPreviewBackendKind.OpenGL, "Mock OpenGL");
-        using var worker = new Scene3DShaderViewWorker(() => new D3D11ShaderPreviewRenderer.SceneRenderer(device));
+        using var worker = new Scene3DShaderViewWorker(() => new ShaderPreviewRenderer.SceneRenderer(device));
 
         using var firstRenderEntered = new ManualResetEventSlim(false);
         using var releaseFirstRender = new ManualResetEventSlim(false);
@@ -625,7 +625,7 @@ public sealed class Scene3DShaderViewTests
                 cache: cache);
 
             Assert.NotNull(scene.PipelineProvider);
-            Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), $"{material.m_Name}: {reason}");
+            Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), $"{material.m_Name}: {reason}");
         }
 
         int cachedReadersAfterFirstPass = cache.ReaderCount;
@@ -643,7 +643,7 @@ public sealed class Scene3DShaderViewTests
                 CancellationToken.None,
                 pipelineRegistry: RenderPipelineRegistry.Default,
                 cache: cache);
-            Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), $"{material.m_Name}: {reason}");
+            Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), $"{material.m_Name}: {reason}");
         }
 
         Assert.Equal(cachedReadersAfterFirstPass, cache.ReaderCount);
@@ -688,7 +688,7 @@ public sealed class Scene3DShaderViewTests
             if (ShaderPreviewRendererFactory.Default.IsAvailable)
             {
                 Assert.NotNull(prepared);
-                Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared!.Scene, out var reason), reason);
+                Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(prepared!.Scene, out var reason), reason);
             }
         }
 
@@ -700,7 +700,7 @@ public sealed class Scene3DShaderViewTests
     public void SceneRenderer_DestroysGpuResourcesOnResizeMeshReplaceRemoveAndDispose()
     {
         var device = new RecordingScenePreviewDevice(ShaderPreviewBackendKind.Vulkan, "Mock Vulkan");
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         var pass = CreateTexturedDxbcPass("_MainTex");
         var texture = new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [255, 255, 255, 255], 1, 0, 1, 0f)
@@ -829,7 +829,7 @@ public sealed class Scene3DShaderViewTests
     public void FallbackSceneTextureUpload_StoresGpuTexturesWithoutCpuRetentionWall()
     {
         var device = new RecordingScenePreviewDevice(ShaderPreviewBackendKind.Vulkan, "Mock Vulkan");
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         const int textureCount = 64;
         var pixelWeakRefs = new WeakReference[textureCount];
@@ -992,28 +992,28 @@ public sealed class Scene3DShaderViewTests
 
         // Fast-tier compatible pass (POSITION + NORMAL + TEXCOORD0 + TEXCOORD1).
         var fastPass = MakePass([("POSITION", 0, 15), ("NORMAL", 0, 7), ("TEXCOORD", 0, 3), ("TEXCOORD", 1, 3)]);
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsScenePassVariant(fastPass));
+        Assert.True(ShaderPreviewRenderer.SupportsScenePassVariant(fastPass));
         var fastScene = CreateScene([Draw(fastPass)], new Dictionary<string, ShaderPreviewTexture>());
-        Assert.False(D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(fastScene));
+        Assert.False(ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(fastScene));
 
         // Vertex color, tangent, skinning, or TEXCOORD2 require full mesh upgrade.
         var colorPass = MakePass([("POSITION", 0, 15), ("COLOR", 0, 15)]);
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(CreateScene([Draw(colorPass)], new Dictionary<string, ShaderPreviewTexture>())));
+        Assert.True(ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(CreateScene([Draw(colorPass)], new Dictionary<string, ShaderPreviewTexture>())));
 
         var tangentPass = MakePass([("POSITION", 0, 15), ("NORMAL", 0, 7), ("TANGENT", 0, 15)]);
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(CreateScene([Draw(tangentPass)], new Dictionary<string, ShaderPreviewTexture>())));
+        Assert.True(ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(CreateScene([Draw(tangentPass)], new Dictionary<string, ShaderPreviewTexture>())));
 
         var uv2Pass = MakePass([("POSITION", 0, 15), ("TEXCOORD", 2, 3)]);
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(CreateScene([Draw(uv2Pass)], new Dictionary<string, ShaderPreviewTexture>())));
+        Assert.True(ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(CreateScene([Draw(uv2Pass)], new Dictionary<string, ShaderPreviewTexture>())));
 
         var skinPass = MakePass([("POSITION", 0, 15), ("BLENDINDICES", 0, 15)]);
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(CreateScene([Draw(skinPass)], new Dictionary<string, ShaderPreviewTexture>())));
+        Assert.True(ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(CreateScene([Draw(skinPass)], new Dictionary<string, ShaderPreviewTexture>())));
 
         // Invalid/empty vertex stage or DOTS/stereo instancing keywords are rejected as scene pass variants.
         var emptyVsPass = MakePass([("POSITION", 0, 15)], validVs: false);
-        Assert.False(D3D11ShaderPreviewRenderer.SupportsScenePassVariant(emptyVsPass));
+        Assert.False(ShaderPreviewRenderer.SupportsScenePassVariant(emptyVsPass));
         var dotsPass = fastPass with { Keywords = ["DOTS_INSTANCING_ON"] };
-        Assert.False(D3D11ShaderPreviewRenderer.SupportsScenePassVariant(dotsPass));
+        Assert.False(ShaderPreviewRenderer.SupportsScenePassVariant(dotsPass));
 
         // _GBUFFER_NORMALS_OCT is disfavored in both URP keyword sets so non-octahedral GBuffer variants are preferred.
         Assert.Contains("_GBUFFER_NORMALS_OCT", (IReadOnlySet<string>)ShaderPreviewService.UnsupportedUniversalKeywordSet);
@@ -1025,10 +1025,10 @@ public sealed class Scene3DShaderViewTests
     {
         var largeProbes = Enumerable.Repeat((FaceSize: 1024, MipCount: 7), 64).ToArray();
         var (width, height, effectiveMaxFaceSize, locations, tiles) =
-            D3D11ShaderPreviewRenderer.SceneRenderer.ComputeProbeAtlasLayout(largeProbes);
+            ShaderPreviewRenderer.SceneRenderer.ComputeProbeAtlasLayout(largeProbes);
 
-        Assert.InRange(width, 2, D3D11ShaderPreviewRenderer.SceneRenderer.MaxProbeAtlasDimension);
-        Assert.InRange(height, 2, D3D11ShaderPreviewRenderer.SceneRenderer.MaxProbeAtlasDimension);
+        Assert.InRange(width, 2, ShaderPreviewRenderer.SceneRenderer.MaxProbeAtlasDimension);
+        Assert.InRange(height, 2, ShaderPreviewRenderer.SceneRenderer.MaxProbeAtlasDimension);
         Assert.True(effectiveMaxFaceSize < 1024);
         Assert.Equal(64 * 7, tiles.Count);
         Assert.Equal(tiles.Count, locations.Length);
@@ -1059,7 +1059,7 @@ public sealed class Scene3DShaderViewTests
         {
             var p = new ShaderPreviewParameter(paramName, Offset: 0, Rows: 1, Columns: 4, ArraySize: 1, IsMatrix: false, Type: 3);
             Assert.True(
-                D3D11ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(p, scene, draw),
+                ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(p, scene, draw),
                 $"Expected instanced parameter '{paramName}' to classify as frame-dependent.");
         }
     }
@@ -1068,7 +1068,7 @@ public sealed class Scene3DShaderViewTests
     public void SharedPresentationRequiresATarget()
     {
         var device = new RecordingScenePreviewDevice(ShaderPreviewBackendKind.Vulkan, "Mock Vulkan");
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
             BaseColorLinear: NVector4.One,
             EmissionColorLinear: NVector4.Zero,

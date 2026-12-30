@@ -389,7 +389,7 @@ public sealed class UrpLitAndSceneLightingPipelineTests
                 manager.ResolveHandle,
                 CancellationToken.None);
 
-            Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason), $"{relPath}: {reason}");
+            Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason), $"{relPath}: {reason}");
             Assert.NotNull(scene.ShadowCasterDraw);
             Assert.Equal("ShadowCaster", scene.ShadowCasterDraw!.Pass.LightMode, ignoreCase: true);
             Assert.Contains("SHADOWS_DEPTH", scene.ShadowCasterDraw.Pass.Keywords);

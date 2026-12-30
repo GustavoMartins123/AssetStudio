@@ -2546,13 +2546,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         return true;
     }
 
-    private static D3D11ShaderPreviewRenderer.SceneRenderer CreateSceneRenderer(
+    private static ShaderPreviewRenderer.SceneRenderer CreateSceneRenderer(
         long? preferredAdapterLuid,
         bool enableSharedPresent)
     {
         try
         {
-            return new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent, singleThreaded: true);
+            return new ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent, singleThreaded: true);
         }
         catch (Exception ex)
         {

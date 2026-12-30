@@ -15,7 +15,7 @@ namespace AssetStudio.Avalonia.Services.Shaders.Preparation;
 internal static class CompatibilityAndFallbackStage
 {
     internal static bool IsSceneCompatiblePass(LegacyShaderPreviewPass pass) =>
-        D3D11ShaderPreviewRenderer.IsSceneCompatiblePass(pass)
+        ShaderPreviewRenderer.IsSceneCompatiblePass(pass)
         && !pass.Keywords.Any(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords.Contains);
 
     internal static string DescribePassIncompatibility(LegacyShaderPreviewPass pass)
@@ -34,7 +34,7 @@ internal static class CompatibilityAndFallbackStage
             }
         }
 
-        if (!D3D11ShaderPreviewRenderer.IsSceneCompatiblePass(pass))
+        if (!ShaderPreviewRenderer.IsSceneCompatiblePass(pass))
         {
             string kwList = pass.Keywords.Count > 0 ? string.Join(", ", pass.Keywords) : "<none>";
             return $"pass '{pass.PassName}' uses unsupported Scene 3D variant features (keywords: [{kwList}])";

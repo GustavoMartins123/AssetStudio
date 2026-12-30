@@ -170,37 +170,37 @@ public sealed class TransparencyAndRenderStateFidelityTests
             new(itemIndex, 1, 1, NumMat4.Identity, depth, IsFallbackPbr: true,
                 SortingLayerOrder: layerOrder, SortingOrder: sortingOrder, RendererPriority: priority, SortingFudge: fudge);
 
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+        Assert.True(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
             Draw(0, layerOrder: 0, sortingOrder: 99, priority: 99, depth: 1f), 4000,
             Draw(1, layerOrder: 1, sortingOrder: -99, priority: -99, depth: 999f), 2500) < 0);
 
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+        Assert.True(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
             Draw(0, sortingOrder: 1, priority: 99, depth: 1f), 4000,
             Draw(1, sortingOrder: 2, priority: -99, depth: 999f), 2500) < 0);
 
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+        Assert.True(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
             Draw(0, priority: 99, depth: 1f), 3000,
             Draw(1, priority: -99, depth: 999f), 3001) < 0);
 
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+        Assert.True(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
             Draw(0, priority: 1, depth: 1f), 3000,
             Draw(1, priority: 2, depth: 999f), 3000) < 0);
 
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+        Assert.True(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
             Draw(0, depth: 10f, fudge: 5f), 3000,
             Draw(1, depth: 12f, fudge: 0f), 3000) < 0);
 
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+        Assert.True(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
             Draw(2, depth: 10f), 3000,
             Draw(5, depth: 10f), 3000) < 0);
 
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+        Assert.True(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
             Draw(0, depth: 100f), 3000,
             Draw(1, depth: float.NaN), 3000) < 0);
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+        Assert.True(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
             Draw(0, depth: -100f), 3000,
             Draw(1, depth: float.PositiveInfinity), 3000) < 0);
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+        Assert.True(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
             Draw(0, depth: 0f), 3000,
             Draw(1, depth: float.NegativeInfinity), 3000) < 0);
 
@@ -225,22 +225,22 @@ public sealed class TransparencyAndRenderStateFidelityTests
         for (int i = 0; i < samples.Count; i++)
         {
             var si = samples[i];
-            Assert.Equal(0, D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+            Assert.Equal(0, ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
                 in si.Draw, si.Queue, in si.Draw, si.Queue));
             for (int j = 0; j < samples.Count; j++)
             {
                 var sj = samples[j];
-                int ij = Math.Sign(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+                int ij = Math.Sign(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
                     in si.Draw, si.Queue, in sj.Draw, sj.Queue));
-                int ji = Math.Sign(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+                int ji = Math.Sign(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
                     in sj.Draw, sj.Queue, in si.Draw, si.Queue));
                 Assert.Equal(-ji, ij);
                 for (int k = 0; k < samples.Count; k++)
                 {
                     var sk = samples[k];
-                    int jk = Math.Sign(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+                    int jk = Math.Sign(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
                         in sj.Draw, sj.Queue, in sk.Draw, sk.Queue));
-                    int ik = Math.Sign(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+                    int ik = Math.Sign(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
                         in si.Draw, si.Queue, in sk.Draw, sk.Queue));
                     if (ij < 0 && jk < 0)
                     {
@@ -264,12 +264,12 @@ public sealed class TransparencyAndRenderStateFidelityTests
             large.Add((Draw(i, rng.Next(0, 3), rng.Next(-1, 2), rng.Next(-1, 2), d, f), 3000 + rng.Next(0, 2)));
         }
         large.Sort(static (a, b) =>
-            D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(in a.Draw, a.Queue, in b.Draw, b.Queue));
+            ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(in a.Draw, a.Queue, in b.Draw, b.Queue));
         for (int i = 1; i < large.Count; i++)
         {
             var prev = large[i - 1];
             var curr = large[i];
-            Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
+            Assert.True(ShaderPreviewRenderer.SceneRenderer.CompareTransparentDraws(
                 in prev.Draw, prev.Queue, in curr.Draw, curr.Queue) <= 0);
         }
     }
@@ -344,7 +344,7 @@ public sealed class TransparencyAndRenderStateFidelityTests
             AlphaOperation = ShaderPreviewBlendOp.Add,
             HasExplicitSeparateAlphaBlend = true
         };
-        var preservedExplicit = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(explicitAlpha);
+        var preservedExplicit = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(explicitAlpha);
         Assert.Equal(ShaderPreviewBlend.One, preservedExplicit.SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.Zero, preservedExplicit.DestinationAlpha);
 
@@ -354,7 +354,7 @@ public sealed class TransparencyAndRenderStateFidelityTests
             DestinationAlpha = ShaderPreviewBlend.One,
             HasExplicitSeparateAlphaBlend = false
         };
-        var preservedInferred = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(inferredExplicit);
+        var preservedInferred = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(inferredExplicit);
         Assert.Equal(ShaderPreviewBlend.Zero, preservedInferred.SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.One, preservedInferred.DestinationAlpha);
 
@@ -376,7 +376,7 @@ public sealed class TransparencyAndRenderStateFidelityTests
                     ShaderPreviewBlend.Zero, ShaderPreviewBlend.One, ShaderPreviewBlendOp.Add, ShaderPreviewBlendOp.Add, 15)
             ]
         };
-        var adjusted = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(nonExplicitAlphaWithMrt);
+        var adjusted = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(nonExplicitAlphaWithMrt);
         Assert.Equal(ShaderPreviewBlend.One, adjusted.SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.OneMinusSrcAlpha, adjusted.DestinationAlpha);
         Assert.NotNull(adjusted.ColorTargetBlends);
@@ -385,7 +385,7 @@ public sealed class TransparencyAndRenderStateFidelityTests
         Assert.Equal(ShaderPreviewBlend.Zero, adjusted.ColorTargetBlends[1].SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.One, adjusted.ColorTargetBlends[1].DestinationAlpha);
 
-        var additiveAdjusted = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState
+        var additiveAdjusted = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState
         {
             Blend = true,
             Source = ShaderPreviewBlend.SrcAlpha,
@@ -396,7 +396,7 @@ public sealed class TransparencyAndRenderStateFidelityTests
         Assert.Equal(ShaderPreviewBlend.Zero, additiveAdjusted.SourceAlpha);
         Assert.Equal(ShaderPreviewBlend.One, additiveAdjusted.DestinationAlpha);
 
-        var multiplyAdjusted = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState
+        var multiplyAdjusted = ShaderPreviewRenderer.AdjustTransparentOverlayBlend(new ShaderPreviewState
         {
             Blend = true,
             Source = ShaderPreviewBlend.DstColor,
@@ -460,7 +460,7 @@ public sealed class TransparencyAndRenderStateFidelityTests
     [Fact]
     public void UrpRenderObjectsStencil_StrippedBinary_NeedsD3D11DepthStencil_AndFallbackPbrState_AreFaithful()
     {
-        var applyOverrideMethod = typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetMethod(
+        var applyOverrideMethod = typeof(ShaderPreviewRenderer.SceneRenderer).GetMethod(
             "ApplyRenderObjectsStateOverrides",
             BindingFlags.NonPublic | BindingFlags.Static,
             null,
@@ -567,12 +567,12 @@ public sealed class TransparencyAndRenderStateFidelityTests
 
         var backends = GetRequiredBackends();
         using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backends[0].Kind, backends[0].ForceSoftware);
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
-        var needsStencilMethod = typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetMethod(
+        var needsStencilMethod = typeof(ShaderPreviewRenderer.SceneRenderer).GetMethod(
             "NeedsD3D11DepthStencil",
             BindingFlags.NonPublic | BindingFlags.Instance);
-        var frameContextField = typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetField(
+        var frameContextField = typeof(ShaderPreviewRenderer.SceneRenderer).GetField(
             "_frameContext",
             BindingFlags.NonPublic | BindingFlags.Instance);
         Assert.NotNull(needsStencilMethod);
@@ -618,10 +618,10 @@ public sealed class TransparencyAndRenderStateFidelityTests
         renderer.RemoveFallbackMaterial(42);
         Assert.False((bool)needsStencilMethod.Invoke(renderer, null)!);
 
-        var resolveKeyMethod = typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetMethod(
+        var resolveKeyMethod = typeof(ShaderPreviewRenderer.SceneRenderer).GetMethod(
             "ResolveFallbackPipelineStateKey",
             BindingFlags.NonPublic | BindingFlags.Static);
-        var buildStateMethod = typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetMethod(
+        var buildStateMethod = typeof(ShaderPreviewRenderer.SceneRenderer).GetMethod(
             "BuildFallbackPbrState",
             BindingFlags.NonPublic | BindingFlags.Static);
         Assert.NotNull(resolveKeyMethod);
@@ -883,7 +883,7 @@ public sealed class TransparencyAndRenderStateFidelityTests
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -908,7 +908,7 @@ public sealed class TransparencyAndRenderStateFidelityTests
         {
             string label = $"{backend.Kind}(sw={backend.ForceSoftware})";
             using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend.Kind, backend.ForceSoftware);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
             AddQuadMesh(renderer, 1, -1.5f, 1.5f, -1.5f, 1.5f);
             AddQuadMesh(renderer, 2, -1.5f, 0f, -1.5f, 1.5f);
@@ -1012,7 +1012,7 @@ public sealed class TransparencyAndRenderStateFidelityTests
         return (x, y);
     }
 
-    private static void AddQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, float x0, float x1, float y0, float y1)
+    private static void AddQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, float x0, float x1, float y0, float y1)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [

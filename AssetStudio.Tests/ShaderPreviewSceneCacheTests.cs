@@ -209,13 +209,13 @@ public sealed class ShaderPreviewSceneCacheTests
         Assert.Equal(pixels.Length, stub.EffectivePixelByteLength);
         Assert.Same(stub, stub.ToGpuResidentStub());
 
-        var fullKey = D3D11ShaderPreviewRenderer.SceneRenderer.SharedTextureKey.Create(full, generateMips: false);
-        var stubKey = D3D11ShaderPreviewRenderer.SceneRenderer.SharedTextureKey.Create(stub, generateMips: false);
+        var fullKey = ShaderPreviewRenderer.SceneRenderer.SharedTextureKey.Create(full, generateMips: false);
+        var stubKey = ShaderPreviewRenderer.SceneRenderer.SharedTextureKey.Create(stub, generateMips: false);
         Assert.Equal(fullKey, stubKey);
         Assert.Equal(pixels.Length, stubKey.PixelByteLength);
 
-        var fullGenMipsKey = D3D11ShaderPreviewRenderer.SceneRenderer.SharedTextureKey.Create(full, generateMips: true);
-        var stubGenMipsKey = D3D11ShaderPreviewRenderer.SceneRenderer.SharedTextureKey.Create(stub, generateMips: true);
+        var fullGenMipsKey = ShaderPreviewRenderer.SceneRenderer.SharedTextureKey.Create(full, generateMips: true);
+        var stubGenMipsKey = ShaderPreviewRenderer.SceneRenderer.SharedTextureKey.Create(stub, generateMips: true);
         Assert.Equal(fullGenMipsKey, stubGenMipsKey);
         Assert.NotEqual(fullKey, fullGenMipsKey);
     }

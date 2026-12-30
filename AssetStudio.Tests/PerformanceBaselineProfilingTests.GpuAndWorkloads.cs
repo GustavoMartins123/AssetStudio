@@ -1304,7 +1304,7 @@ public sealed partial class PerformanceBaselineProfilingTests
     private sealed class NativeSceneRendererSession : IGpuBenchmarkSession
     {
         private readonly IShaderPreviewDevice _device;
-        private readonly D3D11ShaderPreviewRenderer.SceneRenderer _renderer;
+        private readonly ShaderPreviewRenderer.SceneRenderer _renderer;
         private readonly List<Scene3DShaderDraw> _draws;
         private readonly NumericsMatrix4x4 _projection;
         private readonly NumericsVector3 _target;
@@ -1324,10 +1324,10 @@ public sealed partial class PerformanceBaselineProfilingTests
             _device = device;
             _width = width;
             _height = height;
-            D3D11ShaderPreviewRenderer.SceneRenderer? renderer = null;
+            ShaderPreviewRenderer.SceneRenderer? renderer = null;
             try
             {
-                renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+                renderer = new ShaderPreviewRenderer.SceneRenderer(device);
                 _renderer = renderer;
 
                 for (int i = 0; i < snapshot.UniqueMeshes.Count; i++)

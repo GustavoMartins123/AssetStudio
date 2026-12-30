@@ -1051,7 +1051,7 @@ public sealed class VisualComparisonInfrastructureTests(ITestOutputHelper output
         devicePool.AttachTelemetryHub(telemetryHub);
 
         var (viewRh, projGl, eyeRh) = Scene3DVisualCaptureService.BuildSceneRendererCamera(synthScene.Camera, 160, 120);
-        var (viewUnity, projUnity, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        var (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
         var draws = synthScene.Draws
             .Select(d => new Scene3DShaderDraw(
                 ItemIndex: d.ItemIndex,
@@ -1074,7 +1074,7 @@ public sealed class VisualComparisonInfrastructureTests(ITestOutputHelper output
                 Assert.Equal(1, devicePool.ActiveLeaseCount);
                 Assert.Equal(1, telemetryHub.RegisteredDeviceCount);
 
-                using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(lease.Device);
+                using var renderer = new ShaderPreviewRenderer.SceneRenderer(lease.Device);
                 foreach (var mesh in synthScene.Meshes)
                 {
                     renderer.AddMesh(mesh.MeshKey, mesh.Vertices, mesh.Indices);

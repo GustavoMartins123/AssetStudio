@@ -114,7 +114,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             DisableMultiDrawIndirect: true,
             DisableDrawIndirectCount: true,
             DisableBindlessTextures: true)))
-        using (var srFb = new D3D11ShaderPreviewRenderer.SceneRenderer(vkFb))
+        using (var srFb = new ShaderPreviewRenderer.SceneRenderer(vkFb))
         {
             scene.Upload(srFb);
             for (int w = 0; w < 2; w++)
@@ -132,7 +132,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         byte[] defPixels;
         VulkanDeviceStats defStats;
         using (var vkDef = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false)))
-        using (var srDef = new D3D11ShaderPreviewRenderer.SceneRenderer(vkDef))
+        using (var srDef = new ShaderPreviewRenderer.SceneRenderer(vkDef))
         {
             scene.Upload(srDef);
             for (int w = 0; w < 2; w++)
@@ -173,7 +173,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
 
         // Verify MDI-only mode (bindless disabled, MDI enabled) matches fallback bit-for-bit.
         using (var vkMdi = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false, DisableBindlessTextures: true)))
-        using (var srMdi = new D3D11ShaderPreviewRenderer.SceneRenderer(vkMdi))
+        using (var srMdi = new ShaderPreviewRenderer.SceneRenderer(vkMdi))
         {
             scene.Upload(srMdi);
             for (int w = 0; w < 2; w++)
@@ -196,7 +196,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         if (D3D11Supported.Value)
         {
             using var d3d = new D3D11PreviewDevice();
-            using var srD3d = new D3D11ShaderPreviewRenderer.SceneRenderer(d3d);
+            using var srD3d = new ShaderPreviewRenderer.SceneRenderer(d3d);
             scene.Upload(srD3d);
             var d3dFrame = srD3d.Render(scene.Draws, scene.View, scene.Proj, scene.Eye, width, height, 0f, CancellationToken.None, opts, null, scene.Near, scene.Far);
             Assert.Equal(0, srD3d.LastFrameMdiCallCount);
@@ -231,7 +231,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             DisableMultiDrawIndirect: true,
             DisableDrawIndirectCount: true,
             DisableBindlessTextures: true)))
-        using (var srRef = new D3D11ShaderPreviewRenderer.SceneRenderer(vkRef))
+        using (var srRef = new ShaderPreviewRenderer.SceneRenderer(vkRef))
         {
             scene.Upload(srRef);
             var frame = srRef.Render(scene.Draws, scene.View, scene.Proj, scene.Eye, width, height, 0f, CancellationToken.None, opts, null, scene.Near, scene.Far);
@@ -251,7 +251,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         foreach (var (name, vkOpts, expectMdiDisabled) in configs)
         {
             using var vk = new VulkanPreviewDevice(vkOpts);
-            using var sr = new D3D11ShaderPreviewRenderer.SceneRenderer(vk);
+            using var sr = new ShaderPreviewRenderer.SceneRenderer(vk);
             scene.Upload(sr);
             var frame = sr.Render(scene.Draws, scene.View, scene.Proj, scene.Eye, width, height, 0f, CancellationToken.None, opts, null, scene.Near, scene.Far);
             var (mae, maxDiff) = ComparePixels(frame.RgbaPixels.ToArray(), referencePixels);
@@ -299,7 +299,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         byte[][] refFrames = new byte[frameCount][];
         using (var vkRef = new VulkanPreviewDevice(new VulkanContextOptions(
             ForceSoftware: false, DisableMultiDrawIndirect: true, DisableDrawIndirectCount: true, DisableBindlessTextures: true)))
-        using (var srRef = new D3D11ShaderPreviewRenderer.SceneRenderer(vkRef))
+        using (var srRef = new ShaderPreviewRenderer.SceneRenderer(vkRef))
         {
             scene.Upload(srRef);
             for (int f = 0; f < frameCount; f++)
@@ -325,7 +325,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         foreach (var (name, vkOpts, expectCount, expectMdi) in modes)
         {
             using var vk = new VulkanPreviewDevice(vkOpts);
-            using var sr = new D3D11ShaderPreviewRenderer.SceneRenderer(vk);
+            using var sr = new ShaderPreviewRenderer.SceneRenderer(vk);
             scene.Upload(sr);
             for (int f = 0; f < frameCount; f++)
             {
@@ -373,7 +373,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         if (D3D11Supported.Value)
         {
             using var d3d = new D3D11PreviewDevice();
-            using var srD3d = new D3D11ShaderPreviewRenderer.SceneRenderer(d3d);
+            using var srD3d = new ShaderPreviewRenderer.SceneRenderer(d3d);
             scene.Upload(srD3d);
             for (int f = 0; f < frameCount; f++)
             {
@@ -447,7 +447,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         long fbDrawCalls;
         using (var vkFb = new VulkanPreviewDevice(new VulkanContextOptions(
             ForceSoftware: false, DisableMultiDrawIndirect: true, DisableDrawIndirectCount: true, DisableBindlessTextures: true)))
-        using (var srFb = new D3D11ShaderPreviewRenderer.SceneRenderer(vkFb))
+        using (var srFb = new ShaderPreviewRenderer.SceneRenderer(vkFb))
         {
             srFb.AddSharedVertexMeshSlices(s0, s1, null, indices, slices);
             srFb.AddMaterial(1, instMat);
@@ -459,7 +459,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
 
         byte[] mdiPixels;
         using (var vkMdi = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false)))
-        using (var srMdi = new D3D11ShaderPreviewRenderer.SceneRenderer(vkMdi))
+        using (var srMdi = new ShaderPreviewRenderer.SceneRenderer(vkMdi))
         {
             srMdi.AddSharedVertexMeshSlices(s0, s1, null, indices, slices);
             srMdi.AddMaterial(1, instMat);
@@ -485,7 +485,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         if (D3D11Supported.Value)
         {
             using var d3d = new D3D11PreviewDevice();
-            using var srD3d = new D3D11ShaderPreviewRenderer.SceneRenderer(d3d);
+            using var srD3d = new ShaderPreviewRenderer.SceneRenderer(d3d);
             srD3d.AddSharedVertexMeshSlices(s0, s1, null, indices, slices);
             srD3d.AddMaterial(1, instMat);
             var d3dPixels = srD3d.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, opts, null, 0.2f, 100f).RgbaPixels.ToArray();
@@ -546,7 +546,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         foreach (var createDevice in devices)
         {
             using (var dev = createDevice())
-            using (var srStatic = new D3D11ShaderPreviewRenderer.SceneRenderer(dev))
+            using (var srStatic = new ShaderPreviewRenderer.SceneRenderer(dev))
             {
                 srStatic.AddMesh(1, quadVerts, quadIdx);
                 srStatic.AddMaterial(1, staticMat);
@@ -568,7 +568,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             }
 
             using (var dev = createDevice())
-            using (var srAnim = new D3D11ShaderPreviewRenderer.SceneRenderer(dev))
+            using (var srAnim = new ShaderPreviewRenderer.SceneRenderer(dev))
             {
                 srAnim.AddMesh(1, quadVerts, quadIdx);
                 srAnim.AddMaterial(1, animatedMat);
@@ -642,7 +642,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         };
 
         using var devCull = new D3D11PreviewDevice();
-        using var srCull = new D3D11ShaderPreviewRenderer.SceneRenderer(devCull);
+        using var srCull = new ShaderPreviewRenderer.SceneRenderer(devCull);
         srCull.AddMesh(1, quadVerts, quadIdx);
         srCull.AddMaterial(1, passAMat);
         srCull.AddMaterial(2, passBGammaMat);
@@ -657,7 +657,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         Assert.True(srCull.LastGpuPhase2RescueDispatched);
 
         using var devRef = new D3D11PreviewDevice();
-        using var srRef = new D3D11ShaderPreviewRenderer.SceneRenderer(devRef);
+        using var srRef = new ShaderPreviewRenderer.SceneRenderer(devRef);
         srRef.AddMesh(1, quadVerts, quadIdx);
         srRef.AddMaterial(1, passAMat);
         var afterRemoveRef = srRef.Render(passAOnly, view, proj, eye, width, height, 0f, CancellationToken.None, optsNoCull, lighting, 0.2f, 100f).RgbaPixels.ToArray();
@@ -705,7 +705,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         };
 
         using var dev = new D3D11PreviewDevice();
-        using var sr = new D3D11ShaderPreviewRenderer.SceneRenderer(dev);
+        using var sr = new ShaderPreviewRenderer.SceneRenderer(dev);
         sr.AddMesh(1, quadVerts, quadIdx);
         sr.AddMaterial(1, staticMat);
 
@@ -714,7 +714,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         Assert.False(sr.LastGpuPhase2RescueDispatched);
 
         const System.Reflection.BindingFlags bf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-        var srType = typeof(D3D11ShaderPreviewRenderer.SceneRenderer);
+        var srType = typeof(ShaderPreviewRenderer.SceneRenderer);
         var frameCtxType = srType.GetNestedType("SceneFrameContext", System.Reflection.BindingFlags.NonPublic)!;
         var frameCtx = Activator.CreateInstance(frameCtxType)!;
         frameCtxType.GetField("Width")!.SetValue(frameCtx, width);
@@ -832,7 +832,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         };
 
         using var devCull = new D3D11PreviewDevice();
-        using var srCull = new D3D11ShaderPreviewRenderer.SceneRenderer(devCull);
+        using var srCull = new ShaderPreviewRenderer.SceneRenderer(devCull);
         srCull.AddMesh(1, quadVerts, quadIdx);
         srCull.AddMaterial(1, staticMat);
         srCull.AddMaterial(2, animMat);
@@ -847,7 +847,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         }
 
         using var devRef = new D3D11PreviewDevice();
-        using var srRef = new D3D11ShaderPreviewRenderer.SceneRenderer(devRef);
+        using var srRef = new ShaderPreviewRenderer.SceneRenderer(devRef);
         srRef.AddMesh(1, quadVerts, quadIdx);
         srRef.AddMaterial(1, staticMat);
         srRef.AddMaterial(2, animMat);
@@ -941,7 +941,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             byte[] splitPixels;
             byte splitCenterR;
             using (var dev = createDevice())
-            using (var srSplit = new D3D11ShaderPreviewRenderer.SceneRenderer(dev))
+            using (var srSplit = new ShaderPreviewRenderer.SceneRenderer(dev))
             {
                 srSplit.AddMesh(1, quadVerts, quadIdx);
                 srSplit.AddMaterial(1, bgMat);
@@ -957,7 +957,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             }
 
             using (var dev = createDevice())
-            using (var srSplitGpuCull = new D3D11ShaderPreviewRenderer.SceneRenderer(dev))
+            using (var srSplitGpuCull = new ShaderPreviewRenderer.SceneRenderer(dev))
             {
                 srSplitGpuCull.AddMesh(1, quadVerts, quadIdx);
                 srSplitGpuCull.AddMaterial(1, bgMat);
@@ -975,7 +975,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             }
 
             using (var dev = createDevice())
-            using (var srPrepass = new D3D11ShaderPreviewRenderer.SceneRenderer(dev))
+            using (var srPrepass = new ShaderPreviewRenderer.SceneRenderer(dev))
             {
                 srPrepass.AddMesh(1, quadVerts, quadIdx);
                 srPrepass.AddMaterial(1, bgMat);
@@ -1011,7 +1011,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         for (int cycle = 0; cycle < 3; cycle++)
         {
             using var vk = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
-            using var sr = new D3D11ShaderPreviewRenderer.SceneRenderer(vk);
+            using var sr = new ShaderPreviewRenderer.SceneRenderer(vk);
             scene.Upload(sr);
             var (v, p, e) = scene.Cameras[0];
             _ = sr.Render(scene.Draws, v, p, e, width, height, 0f, CancellationToken.None, opts, null, scene.Near, scene.Far);
@@ -1107,7 +1107,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         };
         var sceneLighting = Scene3DSceneBuilder.ComputeEffectiveLighting([sunLight], useSceneLights: true, env, eye);
 
-        void UploadScene(D3D11ShaderPreviewRenderer.SceneRenderer renderer)
+        void UploadScene(ShaderPreviewRenderer.SceneRenderer renderer)
         {
             renderer.AddSharedVertexMeshSlices(s0, s1, null, indices, slices);
             for (int m = 0; m < matCount; m++)
@@ -1148,7 +1148,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             DisableMultiDrawIndirect: true,
             DisableDrawIndirectCount: true,
             DisableBindlessTextures: true)))
-        using (var srFb = new D3D11ShaderPreviewRenderer.SceneRenderer(vkFb))
+        using (var srFb = new ShaderPreviewRenderer.SceneRenderer(vkFb))
         {
             UploadScene(srFb);
             nonMdiPixels = srFb.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, opts, sceneLighting, 0.2f, 120f).RgbaPixels.ToArray();
@@ -1159,7 +1159,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
 
         byte[] mdiPixels;
         using (var vkMdi = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false)))
-        using (var srMdi = new D3D11ShaderPreviewRenderer.SceneRenderer(vkMdi))
+        using (var srMdi = new ShaderPreviewRenderer.SceneRenderer(vkMdi))
         {
             UploadScene(srMdi);
             mdiPixels = srMdi.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, opts, sceneLighting, 0.2f, 120f).RgbaPixels.ToArray();
@@ -1193,7 +1193,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
 
         // Also confirm MDI-only (bindless disabled) matches bit-for-bit under physical HDRP exposure.
         using (var vkMdiOnly = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false, DisableBindlessTextures: true)))
-        using (var srMdiOnly = new D3D11ShaderPreviewRenderer.SceneRenderer(vkMdiOnly))
+        using (var srMdiOnly = new ShaderPreviewRenderer.SceneRenderer(vkMdiOnly))
         {
             UploadScene(srMdiOnly);
             var mdiOnlyPixels = srMdiOnly.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, opts, sceneLighting, 0.2f, 120f).RgbaPixels.ToArray();
@@ -1218,7 +1218,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         if (D3D11Supported.Value)
         {
             using var d3d = new D3D11PreviewDevice();
-            using var srD3d = new D3D11ShaderPreviewRenderer.SceneRenderer(d3d);
+            using var srD3d = new ShaderPreviewRenderer.SceneRenderer(d3d);
             UploadScene(srD3d);
             var d3dPixels = srD3d.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, opts, sceneLighting, 0.2f, 120f).RgbaPixels.ToArray();
             var (maeD3d, maxD3d) = ComparePixels(mdiPixels, d3dPixels);
@@ -1452,7 +1452,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
     // -------------------------------------------------------------------------
 
     private sealed record SyntheticScene(
-        Action<D3D11ShaderPreviewRenderer.SceneRenderer> Upload,
+        Action<ShaderPreviewRenderer.SceneRenderer> Upload,
         Scene3DShaderDraw[] Draws,
         NumericsMatrix4x4 View,
         NumericsMatrix4x4 Proj,
@@ -1461,7 +1461,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         float Far);
 
     private sealed record MultiCameraScene(
-        Action<D3D11ShaderPreviewRenderer.SceneRenderer> Upload,
+        Action<ShaderPreviewRenderer.SceneRenderer> Upload,
         Scene3DShaderDraw[] Draws,
         (NumericsMatrix4x4 View, NumericsMatrix4x4 Proj, NumericsVector3 Eye)[] Cameras,
         float Near,
@@ -1633,13 +1633,13 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
     }
 
     private static (ShaderPreviewRenderer.PositionUv0Vertex[] S0, ShaderPreviewRenderer.ShadingVertex[] S1, uint[] Indices,
-        D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc[] Slices)
+        ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc[] Slices)
         BuildSharedProceduralSubmeshes(int count, int baseMeshKey)
     {
         var s0 = new List<ShaderPreviewRenderer.PositionUv0Vertex>();
         var s1 = new List<ShaderPreviewRenderer.ShadingVertex>();
         var indices = new List<uint>();
-        var slices = new List<D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc>(count);
+        var slices = new List<ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc>(count);
 
         for (int i = 0; i < count; i++)
         {
@@ -1685,7 +1685,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
                 }
             }
 
-            slices.Add(new D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc(
+            slices.Add(new ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc(
                 baseMeshKey + i, iBase, indices.Count - iBase, minV, maxV));
         }
 
@@ -1727,7 +1727,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             NearPlane = near,
             FarPlane = far
         };
-        return D3D11ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(aspect), cam.Position);
+        return ShaderPreviewRenderer.ConvertSceneCamera(cam.ComputeViewMatrix(), cam.ComputeProjectionMatrix(aspect), cam.Position);
     }
 
     private static (double Mae, int MaxDiff) ComparePixels(byte[] a, byte[] b)

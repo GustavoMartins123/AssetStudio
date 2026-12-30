@@ -344,7 +344,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
     {
         Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost(), "D3D11 backend is required on Windows.");
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         const int cookieCount = 20;
         var refs = new Scene3DAssetRef[cookieCount];
@@ -369,9 +369,9 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
         }
 
         var flags = BindingFlags.Instance | BindingFlags.NonPublic;
-        int gridDim = (int)typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetField("_hdrpCookieGridDim", flags)!.GetValue(renderer)!;
-        int nextSlot = (int)typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetField("_hdrpCookieNextSlot", flags)!.GetValue(renderer)!;
-        int atlasSize = (int)typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetField("_hdrpCookieAtlasSize", flags)!.GetValue(renderer)!;
+        int gridDim = (int)typeof(ShaderPreviewRenderer.SceneRenderer).GetField("_hdrpCookieGridDim", flags)!.GetValue(renderer)!;
+        int nextSlot = (int)typeof(ShaderPreviewRenderer.SceneRenderer).GetField("_hdrpCookieNextSlot", flags)!.GetValue(renderer)!;
+        int atlasSize = (int)typeof(ShaderPreviewRenderer.SceneRenderer).GetField("_hdrpCookieAtlasSize", flags)!.GetValue(renderer)!;
 
         Assert.True(gridDim >= 5, $"Expected cookie atlas grid >= 5 for {cookieCount} cookies, got {gridDim}.");
         Assert.Equal(cookieCount, nextSlot);
@@ -380,7 +380,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
         // Updating an existing cookie reuses its slot in-place.
         var updatedTex = CreateSolidRgbaTexture(8, 8, 250, 200, 150, 255);
         renderer.SetLightCookie(refs[5], updatedTex);
-        int nextSlotAfterUpdate = (int)typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetField("_hdrpCookieNextSlot", flags)!.GetValue(renderer)!;
+        int nextSlotAfterUpdate = (int)typeof(ShaderPreviewRenderer.SceneRenderer).GetField("_hdrpCookieNextSlot", flags)!.GetValue(renderer)!;
         Assert.Equal(cookieCount, nextSlotAfterUpdate);
     }
 
@@ -423,9 +423,9 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
 
         // HDRP _EmissiveColorLDR converts from sRGB to linear and multiplies by _EmissiveIntensity (nits or EV100).
         var expectedLdrLinear = new NVec3(
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(1f),
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(0.5f),
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(0.25f));
+            ShaderPreviewRenderer.SrgbToLinearChannel(1f),
+            ShaderPreviewRenderer.SrgbToLinearChannel(0.5f),
+            ShaderPreviewRenderer.SrgbToLinearChannel(0.25f));
         var nits = Scene3DSceneBuilder.ResolveEffectiveEmissionColor(
             NVec3.Zero, "HDRP/Lit", colorsLdr, floatsNits, keywords: null, hasEmissionTexture: false, lightmapFlags: 1u);
         Assert.Equal(expectedLdrLinear * 12f, nits);
@@ -450,10 +450,10 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
         Assert.Equal(new NVec3(3f, 2f, 1f), withKeyword);
 
         // HdrpLitMaterial emissive flag bit layout.
-        Assert.Equal(0f, D3D11ShaderPreviewRenderer.SceneRenderer.PackHdrpEmissiveFlags(false, false));
-        Assert.Equal(1f, D3D11ShaderPreviewRenderer.SceneRenderer.PackHdrpEmissiveFlags(true, false));
-        Assert.Equal(2f, D3D11ShaderPreviewRenderer.SceneRenderer.PackHdrpEmissiveFlags(false, true));
-        Assert.Equal(3f, D3D11ShaderPreviewRenderer.SceneRenderer.PackHdrpEmissiveFlags(true, true));
+        Assert.Equal(0f, ShaderPreviewRenderer.SceneRenderer.PackHdrpEmissiveFlags(false, false));
+        Assert.Equal(1f, ShaderPreviewRenderer.SceneRenderer.PackHdrpEmissiveFlags(true, false));
+        Assert.Equal(2f, ShaderPreviewRenderer.SceneRenderer.PackHdrpEmissiveFlags(false, true));
+        Assert.Equal(3f, ShaderPreviewRenderer.SceneRenderer.PackHdrpEmissiveFlags(true, true));
     }
 
     [Fact]
@@ -584,7 +584,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
         // Gamma project preserves linear unity_SHAr/g/b without re-encoding to sRGB.
         Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var lighting = new Scene3DEffectiveLighting(
             NVec3.UnitY, NVec3.One, -NVec3.UnitY, NVec3.Zero, NVec3.Zero, UsingSceneLights: true, "gamma")
         {
@@ -593,11 +593,11 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
         };
         var shLinear = UrpRenderPipelineProvider.ComputeSceneEnvironmentSh(skyEnv, NVec3.Zero, default, useSceneEnvironment: true);
         var valuesGamma = new Dictionary<string, NVec4>(StringComparer.Ordinal);
-        var populate = typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetMethod(
+        var populate = typeof(ShaderPreviewRenderer.SceneRenderer).GetMethod(
             "PopulateUnifiedFrameValuesFromNames",
             BindingFlags.Static | BindingFlags.NonPublic);
         Assert.NotNull(populate);
-        var frameCtxType = typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetNestedType("SceneFrameContext", BindingFlags.NonPublic)!;
+        var frameCtxType = typeof(ShaderPreviewRenderer.SceneRenderer).GetNestedType("SceneFrameContext", BindingFlags.NonPublic)!;
         var frameCtx = Activator.CreateInstance(frameCtxType)!;
         frameCtxType.GetField("Width")!.SetValue(frameCtx, 64);
         frameCtxType.GetField("Height")!.SetValue(frameCtx, 64);
@@ -750,7 +750,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
         // Per-draw LPPV selection prefers explicit LightProbeVolumeOverridePathId, then smallest containing bounds.
         Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var large = new Scene3DLightProbeProxyVolumeInfo(
             GameObjectPathId: 100, "scene.assets", BoundingBoxMode: 0,
             Origin: NVec3.Zero, Size: new NVec3(20f, 20f, 20f), WorldToLocal: NMatrix.Identity,
@@ -762,8 +762,8 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
         renderer.SetLightProbeField(source);
         renderer.SetLightProbeProxyVolumes([large, small]);
 
-        var ensureMethod = typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetMethod("EnsureLppvGpuVolumesBuilt", BindingFlags.Instance | BindingFlags.NonPublic);
-        var resolveMethod = typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetMethod("ResolveLppvVolumeForDraw", BindingFlags.Instance | BindingFlags.NonPublic);
+        var ensureMethod = typeof(ShaderPreviewRenderer.SceneRenderer).GetMethod("EnsureLppvGpuVolumesBuilt", BindingFlags.Instance | BindingFlags.NonPublic);
+        var resolveMethod = typeof(ShaderPreviewRenderer.SceneRenderer).GetMethod("ResolveLppvVolumeForDraw", BindingFlags.Instance | BindingFlags.NonPublic);
         Assert.NotNull(ensureMethod);
         Assert.NotNull(resolveMethod);
         using (device.EnterContextScope())
@@ -1033,7 +1033,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
     {
         Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         byte[] vs = CompileHlsl(SimplePassthroughVsHlsl, "main", "vs_4_0");
         byte[] ps = CompileHlsl(SimpleAlphaPsHlsl, "main", "ps_4_0");
@@ -1098,7 +1098,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
         renderer.AddMaterial(10, urpScene);
         renderer.AddMaterial(11, hdrpScene);
 
-        var tryGetMat = typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetMethod("TryGetMaterial", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var tryGetMat = typeof(ShaderPreviewRenderer.SceneRenderer).GetMethod("TryGetMaterial", BindingFlags.Instance | BindingFlags.NonPublic)!;
         object?[] argsUrp = [10, null];
         Assert.True((bool)tryGetMat.Invoke(renderer, argsUrp)!);
         var urpMat = argsUrp[1]!;
@@ -1159,7 +1159,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
 
             foreach (var (name, device) in backends)
             {
-                using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+                using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
                 var (draws, view, proj, eye, lighting) = BuildComplexLitScene(renderer);
                 var frame = renderer.Render(
                     draws, view, proj, eye, w, h, 0f, CancellationToken.None,
@@ -1208,7 +1208,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
     {
         Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         var (groundVerts, groundIdx) = CreateQuadMesh(12f, 12f);
         var (cubeVerts, cubeIdx) = CreateBoxMesh(1f, 1f, 1f);
@@ -2066,7 +2066,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
     }
 
     private static (List<Scene3DShaderDraw> Draws, NMatrix View, NMatrix Proj, NVec3 Eye, Scene3DEffectiveLighting Lighting) BuildComplexLitScene(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer)
+        ShaderPreviewRenderer.SceneRenderer renderer)
     {
         var (groundVerts, groundIdx) = CreateQuadMesh(16f, 16f);
         var (pillarVerts, pillarIdx) = CreateBoxMesh(1.0f, 3.0f, 1.0f);
@@ -2285,7 +2285,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
     {
         const int size = 64;
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var (verts, idx) = CreateQuadMesh(10f, 10f);
         renderer.AddMesh(1, verts, idx);
         renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
@@ -2429,7 +2429,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false, EnableFog = false, RequireCpuReadback = true };
 
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.SetUrpFeatureMaterial(feature.OrderIndex, fsScene, bindBlitToCameraOpaque: true);
         var frame = renderer.Render([], cam.View, cam.Projection(size, size), cam.PositionRH, size, size, 0f, CancellationToken.None, opts, lighting, 0.1f, 50f);
 
@@ -2468,7 +2468,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = true, EnableFog = true, RequireCpuReadback = true };
 
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var frame = renderer.Render([], cam.View, cam.Projection(size, size), cam.PositionRH, size, size, 0f, CancellationToken.None, opts, lighting, 0.3f, 1000f);
 
         double lum = ComputeAverageLuminance(frame.RgbaPixels);
@@ -3574,7 +3574,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     {
         Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         var (groundVerts, groundIdx) = CreateQuadMesh(12f, 12f);
         var (boxVerts, boxIdx) = CreateBoxMesh(1f, 2f, 1f);
@@ -3728,7 +3728,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             "unity_ShadowColor"
         ];
 
-        var dynamicField = typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetField(
+        var dynamicField = typeof(ShaderPreviewRenderer.SceneRenderer).GetField(
             "DynamicLightingKeys",
             BindingFlags.Static | BindingFlags.NonPublic);
         Assert.NotNull(dynamicField);
@@ -3750,7 +3750,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         {
             Assert.Contains(key, dynamicKeys);
             var param = new ShaderPreviewParameter(key, 0, 1, 4, false, 1, 0);
-            Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(param, emptyScene, emptyDraw),
+            Assert.True(ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(param, emptyScene, emptyDraw),
                 $"Expected {key} to be classified as frame-dependent.");
         }
     }
@@ -3760,13 +3760,13 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     {
         Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
         using var device = new D3D11PreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
-        var resolveMethod = typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetMethod(
+        var resolveMethod = typeof(ShaderPreviewRenderer.SceneRenderer).GetMethod(
             "ResolveHdrpFrameEnvironment",
             BindingFlags.Instance | BindingFlags.NonPublic);
         Assert.NotNull(resolveMethod);
-        var frameCtxType = typeof(D3D11ShaderPreviewRenderer.SceneRenderer).GetNestedType("SceneFrameContext", BindingFlags.NonPublic)!;
+        var frameCtxType = typeof(ShaderPreviewRenderer.SceneRenderer).GetNestedType("SceneFrameContext", BindingFlags.NonPublic)!;
 
         object InvokeResolve(float[] ambientProbe)
         {

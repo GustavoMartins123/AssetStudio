@@ -4218,9 +4218,9 @@ internal static class AdvancedSceneEffectsReader
     }
 
     private static Vec3 SrgbToLinear(Vec3 srgb) => new(
-        D3D11ShaderPreviewRenderer.SrgbToLinearChannel(srgb.X),
-        D3D11ShaderPreviewRenderer.SrgbToLinearChannel(srgb.Y),
-        D3D11ShaderPreviewRenderer.SrgbToLinearChannel(srgb.Z));
+        ShaderPreviewRenderer.SrgbToLinearChannel(srgb.X),
+        ShaderPreviewRenderer.SrgbToLinearChannel(srgb.Y),
+        ShaderPreviewRenderer.SrgbToLinearChannel(srgb.Z));
 
     private static bool TryReadAlignedBool(ReadOnlySpan<byte> buf, ref int pos, out bool value)
     {

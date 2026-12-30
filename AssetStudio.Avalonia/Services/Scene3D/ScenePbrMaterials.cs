@@ -136,9 +136,9 @@ internal static class ScenePbrMaterials
 
         var tint = liveOverride != null ? liveOverride.Tint : item.Tint;
         var baseColorLinear = new Vector4(
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(tint.X) ? MathF.Max(0f, tint.X) : 0f),
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(tint.Y) ? MathF.Max(0f, tint.Y) : 0f),
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(tint.Z) ? MathF.Max(0f, tint.Z) : 0f),
+            ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(tint.X) ? MathF.Max(0f, tint.X) : 0f),
+            ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(tint.Y) ? MathF.Max(0f, tint.Y) : 0f),
+            ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(tint.Z) ? MathF.Max(0f, tint.Z) : 0f),
             Math.Clamp(float.IsFinite(tint.W) ? tint.W : 1f, 0f, 1f));
 
         var rawEmission = liveOverride != null ? liveOverride.EmissionColor : item.EmissionColor;
@@ -1002,9 +1002,9 @@ internal static class ScenePbrMaterials
     }
 
     private static Vector3 SrgbToLinearVector3(Vector3 srgb) => new(
-        D3D11ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(srgb.X) ? MathF.Max(0f, srgb.X) : 0f),
-        D3D11ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(srgb.Y) ? MathF.Max(0f, srgb.Y) : 0f),
-        D3D11ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(srgb.Z) ? MathF.Max(0f, srgb.Z) : 0f));
+        ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(srgb.X) ? MathF.Max(0f, srgb.X) : 0f),
+        ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(srgb.Y) ? MathF.Max(0f, srgb.Y) : 0f),
+        ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(srgb.Z) ? MathF.Max(0f, srgb.Z) : 0f));
 
     private static FallbackMaskPackingMode ResolveFallbackMaskMode(Scene3DRenderItem item, MaterialLivePreviewOverride? liveOverride)
     {

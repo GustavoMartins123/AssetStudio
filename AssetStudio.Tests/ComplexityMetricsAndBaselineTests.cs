@@ -276,7 +276,7 @@ public sealed class ComplexityMetricsAndBaselineTests
 
         Assert.Equal(
             ComplexityExceptionCategory.LowLevelGraphics,
-            ClassifyComplexityCategory("AssetStudio.Avalonia/Services/D3D11ShaderPreviewRenderer.cs", "AssetStudio.Avalonia.Services.D3D11ShaderPreviewRenderer", "Render"));
+            ClassifyComplexityCategory("AssetStudio.Avalonia/Services/ShaderPreviewRenderer.cs", "AssetStudio.Avalonia.Services.ShaderPreviewRenderer", "Render"));
 
         Assert.Equal(
             ComplexityExceptionCategory.NativeInterop,
@@ -749,10 +749,12 @@ public partial class Widget
            || fileName.Contains("Triangulat", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsLowLevelGraphics(string normalizedPath, string fileName, string typeName, string fullType)
-        => fileName.StartsWith("D3D11ShaderPreviewRenderer", StringComparison.OrdinalIgnoreCase)
-           || typeName.StartsWith("D3D11ShaderPreviewRenderer", StringComparison.Ordinal)
+        => string.Equals(fileName, "ShaderPreviewRenderer.cs", StringComparison.OrdinalIgnoreCase)
+           || fileName.StartsWith("ShaderPreviewRenderer.Scene", StringComparison.OrdinalIgnoreCase)
            || string.Equals(typeName, "ShaderPreviewRenderer", StringComparison.Ordinal)
-           || string.Equals(fileName, "ShaderPreviewRenderer.cs", StringComparison.OrdinalIgnoreCase)
+           || typeName.StartsWith("ShaderPreviewRenderer.", StringComparison.Ordinal)
+           || fullType.Contains(".Services.ShaderPreviewRenderer/", StringComparison.Ordinal)
+           || fullType.Contains(".Services.ShaderPreviewRenderer.", StringComparison.Ordinal)
            || normalizedPath.Contains("/Services/Vulkan/", StringComparison.OrdinalIgnoreCase)
            || normalizedPath.Contains("/Services/OpenGl/", StringComparison.OrdinalIgnoreCase)
            || normalizedPath.Contains("/Services/Dxbc/", StringComparison.OrdinalIgnoreCase)

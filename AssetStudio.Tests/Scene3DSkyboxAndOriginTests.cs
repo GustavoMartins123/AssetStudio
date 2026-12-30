@@ -61,7 +61,7 @@ public sealed class Scene3DSkyboxAndOriginTests
             blend: false,
             skyboxSide: -1);
 
-        bool supported = D3D11ShaderPreviewRenderer.SupportsSceneRendering(skyMeshScene, out string reason);
+        bool supported = ShaderPreviewRenderer.SupportsSceneRendering(skyMeshScene, out string reason);
         Assert.True(supported, $"Expected Skybox scene mesh with SkyboxSide=-1 to be supported, got: {reason}");
         Assert.Equal(string.Empty, reason);
 
@@ -71,10 +71,10 @@ public sealed class Scene3DSkyboxAndOriginTests
             renderQueue: 1000,
             blend: false,
             skyboxSide: 0);
-        Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(sixSidedScene, out _));
+        Assert.False(ShaderPreviewRenderer.SupportsSceneRendering(sixSidedScene, out _));
 
         using var device = new RecordingPreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMaterial(1, skyMeshScene);
         Assert.True(renderer.HasMaterial(1));
         Assert.False(renderer.IsMaterialTransparent(1));
@@ -97,7 +97,7 @@ public sealed class Scene3DSkyboxAndOriginTests
             skyboxSide: -1);
 
         using var device = new RecordingPreviewDevice();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMaterial(1, opaqueScene);
         renderer.SetSkyboxMaterial(globalSkyScene);
 
@@ -137,10 +137,10 @@ public sealed class Scene3DSkyboxAndOriginTests
 
         // Verify the skybox Reversed-Z projection maps any forward unit-sphere point to exact z_ndc = 0.0
         // so GEqual never overwrites opaque geometry (whose depth > 0.0 in Reversed-Z).
-        var buildProj = typeof(D3D11ShaderPreviewRenderer.SceneRenderer)
+        var buildProj = typeof(ShaderPreviewRenderer.SceneRenderer)
             .GetMethod("BuildSkyboxProjectionMatrix", BindingFlags.NonPublic | BindingFlags.Static);
         Assert.NotNull(buildProj);
-        var reversedProj = D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(proj, 0.1f, 500f);
+        var reversedProj = ShaderPreviewRenderer.ConvertProjectionToReversedZ(proj, 0.1f, 500f);
         var skyProj = (NumericsMatrix4x4)buildProj!.Invoke(null, [reversedProj, 64, 64, true])!;
         var viewPoint = new NumericsVector4(0.2f, 0.3f, -1f, 1f);
         var clip = NumericsVector4.Transform(viewPoint, skyProj);

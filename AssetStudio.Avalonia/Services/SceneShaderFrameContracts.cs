@@ -307,6 +307,6 @@ internal sealed record FallbackPbrMaterialData(
     {
         // Standard marks only the scalar _Metallic as [Gamma]. Texture samples are already linear.
         float value = Math.Clamp(Metallic, 0f, 1f);
-        return builtIn && IsUnityStandard ? D3D11ShaderPreviewRenderer.SrgbToLinearChannel(value) : value;
+        return builtIn && IsUnityStandard ? ShaderPreviewRenderer.SrgbToLinearChannel(value) : value;
     }
 }

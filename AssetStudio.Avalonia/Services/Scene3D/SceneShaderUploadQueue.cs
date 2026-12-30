@@ -153,7 +153,7 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
                 prewarmedAny |= PrewarmDrawArtifacts(urpDn, vkProfile, glProfile);
             }
 
-            D3D11ShaderPreviewRenderer.SceneRenderer.PrewarmMaterialBindingPlans(scene, prepToken);
+            ShaderPreviewRenderer.SceneRenderer.PrewarmMaterialBindingPlans(scene, prepToken);
             if (prewarmedAny)
             {
                 ShaderArtifactShareHub.Default.Telemetry.RecordAsyncCompile();
@@ -190,14 +190,14 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
         bool isInstanced)
     {
         var vertexStage = isInstanced
-            ? D3D11ShaderPreviewRenderer.SceneRenderer.TryExpandInstancedStageBytecodeCore(pass.Vertex)
+            ? ShaderPreviewRenderer.SceneRenderer.TryExpandInstancedStageBytecodeCore(pass.Vertex)
             : pass.Vertex;
         var fragmentStage = isInstanced
-            ? D3D11ShaderPreviewRenderer.SceneRenderer.TryExpandInstancedStageBytecodeCore(pass.Fragment)
+            ? ShaderPreviewRenderer.SceneRenderer.TryExpandInstancedStageBytecodeCore(pass.Fragment)
             : pass.Fragment;
         var geometryStage = pass.Geometry != null
             ? (isInstanced
-                ? D3D11ShaderPreviewRenderer.SceneRenderer.TryExpandInstancedStageBytecodeCore(pass.Geometry)
+                ? ShaderPreviewRenderer.SceneRenderer.TryExpandInstancedStageBytecodeCore(pass.Geometry)
                 : pass.Geometry)
             : null;
 
@@ -528,7 +528,7 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
     }
 
     private void UploadMaterialOnWorker(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderMaterialPrepWork work,
         PreparedScene3DShaderMaterial prepared)
     {

@@ -157,7 +157,7 @@ public sealed class Scene3DShaderAssetLoaderTests
             if (ShaderPreviewRendererFactory.Default.IsAvailable)
             {
                 Assert.NotNull(preparedExact);
-                Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(preparedExact!.Scene, out var reason), reason);
+                Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(preparedExact!.Scene, out var reason), reason);
             }
 
             // 2. Sibling fallback: MaterialSourceFileName points to Entry 0 while MaterialPathId lives in Entry 1.
@@ -175,7 +175,7 @@ public sealed class Scene3DShaderAssetLoaderTests
             if (ShaderPreviewRendererFactory.Default.IsAvailable)
             {
                 Assert.NotNull(preparedSibling);
-                Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(preparedSibling!.Scene, out var reason), reason);
+                Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(preparedSibling!.Scene, out var reason), reason);
             }
 
             // Reused the already-open multi-file bundle without reopening it.
@@ -303,7 +303,7 @@ public sealed class Scene3DShaderAssetLoaderTests
             if (ShaderPreviewRendererFactory.Default.IsAvailable)
             {
                 Assert.NotNull(prepared);
-                Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared!.Scene, out var reason), reason);
+                Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(prepared!.Scene, out var reason), reason);
             }
 
             // Targeted single-m_FileID loading must NEVER query or open the unrelated external bundle!
@@ -370,7 +370,7 @@ public sealed class Scene3DShaderAssetLoaderTests
             if (ShaderPreviewRendererFactory.Default.IsAvailable)
             {
                 Assert.NotNull(prepared);
-                Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared!.Scene, out var reason), reason);
+                Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(prepared!.Scene, out var reason), reason);
             }
             Assert.Empty(mainManager.assetsFileList);
         }

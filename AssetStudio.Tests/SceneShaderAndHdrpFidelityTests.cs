@@ -339,7 +339,7 @@ public sealed class SceneShaderAndHdrpFidelityTests
             };
         }
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, MakeSimpleScene("Universal Render Pipeline/Unlit", psGreen, opaqueState, queue: 2000));
         renderer.AddMaterial(2, MakeSimpleScene("VolumetricFog2/VolumetricFog2DURP", psWhiteOverlay, transparentFrontCullState, queue: 3100));
         renderer.AddMaterial(3, MakeSimpleScene("BOXOPHOBIC/Atmospherics/Height Fog Standalone", psWhiteOverlay, transparentFrontCullState, queue: 3000));
@@ -354,7 +354,7 @@ public sealed class SceneShaderAndHdrpFidelityTests
             NearPlane = 0.1f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -525,7 +525,7 @@ public sealed class SceneShaderAndHdrpFidelityTests
         }
 
         const int size = 64;
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, BuildSyntheticHdrpGBufferMaterial(
             diffuse: new NumericsVector3(0.65f, 0.65f, 0.65f),
             perceptualRoughness: 0.55f,
@@ -541,7 +541,7 @@ public sealed class SceneShaderAndHdrpFidelityTests
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -641,7 +641,7 @@ public sealed class SceneShaderAndHdrpFidelityTests
         float previous = float.PositiveInfinity;
         for (int mip = 0; mip <= 6; mip++)
         {
-            D3D11ShaderPreviewRenderer.SceneRenderer.BuildHdrpProbeKernel(mip, samples);
+            ShaderPreviewRenderer.SceneRenderer.BuildHdrpProbeKernel(mip, samples);
             float total = 0f, cosine = 0f;
             foreach (var s in samples)
             {
@@ -687,7 +687,7 @@ public sealed class SceneShaderAndHdrpFidelityTests
     [Fact]
     public void HdrpLit_ScalesBothProbeIntensitiesWithoutChangingProjectionPadding()
     {
-        var scaled = D3D11ShaderPreviewRenderer.SceneRenderer.ScaleFallbackSpecCubeHdr(
+        var scaled = ShaderPreviewRenderer.SceneRenderer.ScaleFallbackSpecCubeHdr(
             new NumericsVector4(2f, 4f, -0.125f, 0.25f), 0.5f);
         Assert.Equal(new NumericsVector4(1f, 2f, -0.125f, 0.25f), scaled);
     }
@@ -706,7 +706,7 @@ public sealed class SceneShaderAndHdrpFidelityTests
         if (!IsD3D11Available())
             return;
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         AddUnitQuadMesh(renderer, 1);
         var diffuse = new FallbackPbrMaterialData(NumericsVector4.One, default, new(1, 1, 0, 0),
             Smoothness: 0.75f, IsDoubleSided: true);
@@ -719,7 +719,7 @@ public sealed class SceneShaderAndHdrpFidelityTests
             1, 1, 1, 0, Srgb: false))]);
 
         var eye = new NumericsVector3(0, 0, 4);
-        var (view, projection, cameraEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, cameraEye) = ShaderPreviewRenderer.ConvertSceneCamera(
             NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY),
             NumericsMatrix4x4.CreateOrthographic(4f, 4f, 0.1f, 50f), eye);
         var env = new Scene3DEnvironmentInfo
@@ -802,12 +802,12 @@ public sealed class SceneShaderAndHdrpFidelityTests
         if (!IsD3D11Available())
             return;
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         AddUnitQuadMesh(renderer, 1, faceCamera: true);
         renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
             NumericsVector4.One, NumericsVector4.Zero, new(1, 1, 0, 0), Metallic: 0f, Smoothness: 0.1f, IsDoubleSided: true));
         var eye = new NumericsVector3(0, 0, 4);
-        var (view, projection, cameraEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, cameraEye) = ShaderPreviewRenderer.ConvertSceneCamera(
             NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY),
             NumericsMatrix4x4.CreatePerspectiveFieldOfView(1f, 1f, 0.1f, 50f), eye);
         var env = new Scene3DEnvironmentInfo
@@ -852,12 +852,12 @@ public sealed class SceneShaderAndHdrpFidelityTests
         if (!IsD3D11Available())
             return;
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         AddUnitQuadMesh(renderer, 1);
         renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
             NumericsVector4.One, NumericsVector4.Zero, new(1, 1, 0, 0), Metallic: 1f, Smoothness: 0.1f, IsDoubleSided: true));
         var eye = new NumericsVector3(0, 0, 4);
-        var (view, projection, cameraEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, cameraEye) = ShaderPreviewRenderer.ConvertSceneCamera(
             NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY),
             NumericsMatrix4x4.CreatePerspectiveFieldOfView(1f, 1f, 0.1f, 50f), eye);
         var env = new Scene3DEnvironmentInfo
@@ -931,7 +931,7 @@ public sealed class SceneShaderAndHdrpFidelityTests
         }
 
         const int size = 64;
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, BuildSyntheticHdrpGBufferMaterial(
             diffuse: new NumericsVector3(0.85f, 0.85f, 0.85f),
             perceptualRoughness: 0.7f,
@@ -947,7 +947,7 @@ public sealed class SceneShaderAndHdrpFidelityTests
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -1034,7 +1034,7 @@ public sealed class SceneShaderAndHdrpFidelityTests
         return (rgba[offset], rgba[offset + 1], rgba[offset + 2], rgba[offset + 3]);
     }
 
-    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, bool faceCamera = false)
+    private static void AddUnitQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, bool faceCamera = false)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [

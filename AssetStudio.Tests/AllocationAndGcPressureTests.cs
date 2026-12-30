@@ -1214,7 +1214,7 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
-        public void D3D11ShaderPreviewRenderer_ResolveHdrToRgba8_SpanOverloadMatchesByteArrayAndAllocatesZeroBytes()
+        public void ShaderPreviewRenderer_ResolveHdrToRgba8_SpanOverloadMatchesByteArrayAndAllocatesZeroBytes()
         {
             Half[] hdr =
             [
@@ -1231,16 +1231,16 @@ namespace AssetStudio.Tests
             float[] unblendedDepth = [0.25f, 1.0f, 0.5f, 0.1f, 1.0f, 0.75f, 0.0f, 0.0f, 0.0f];
             float[]? nullDepth = null;
 
-            byte[] expectedOpaque = D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(hdr, totalPixels, transparent: false, nullDepth);
-            byte[] expectedTransparent = D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(hdr, totalPixels, transparent: true, unblendedDepth);
+            byte[] expectedOpaque = ShaderPreviewRenderer.ResolveHdrToRgba8(hdr, totalPixels, transparent: false, nullDepth);
+            byte[] expectedTransparent = ShaderPreviewRenderer.ResolveHdrToRgba8(hdr, totalPixels, transparent: true, unblendedDepth);
 
             byte[] actualOpaque = new byte[totalPixels * 4];
             byte[] actualTransparent = new byte[totalPixels * 4];
             Array.Fill(actualOpaque, (byte)0xCC);
             Array.Fill(actualTransparent, (byte)0xCC);
 
-            D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(hdr.AsSpan(), totalPixels, transparent: false, actualOpaque.AsSpan(), nullDepth);
-            D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(hdr.AsSpan(), totalPixels, transparent: true, actualTransparent.AsSpan(), unblendedDepth);
+            ShaderPreviewRenderer.ResolveHdrToRgba8(hdr.AsSpan(), totalPixels, transparent: false, actualOpaque.AsSpan(), nullDepth);
+            ShaderPreviewRenderer.ResolveHdrToRgba8(hdr.AsSpan(), totalPixels, transparent: true, actualTransparent.AsSpan(), unblendedDepth);
 
             Assert.Equal(expectedOpaque, actualOpaque);
             Assert.Equal(expectedTransparent, actualTransparent);
@@ -1248,12 +1248,12 @@ namespace AssetStudio.Tests
             Assert.All(actualTransparent.AsSpan(providedPixels * 4).ToArray(), static b => Assert.Equal((byte)0, b));
 
             long allocBeforeOpaque = GC.GetAllocatedBytesForCurrentThread();
-            D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(hdr.AsSpan(), totalPixels, transparent: false, actualOpaque.AsSpan(), nullDepth);
+            ShaderPreviewRenderer.ResolveHdrToRgba8(hdr.AsSpan(), totalPixels, transparent: false, actualOpaque.AsSpan(), nullDepth);
             long allocAfterOpaque = GC.GetAllocatedBytesForCurrentThread();
             Assert.Equal(0L, allocAfterOpaque - allocBeforeOpaque);
 
             long allocBeforeTransparent = GC.GetAllocatedBytesForCurrentThread();
-            D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(hdr.AsSpan(), totalPixels, transparent: true, actualTransparent.AsSpan(), unblendedDepth);
+            ShaderPreviewRenderer.ResolveHdrToRgba8(hdr.AsSpan(), totalPixels, transparent: true, actualTransparent.AsSpan(), unblendedDepth);
             long allocAfterTransparent = GC.GetAllocatedBytesForCurrentThread();
             Assert.Equal(0L, allocAfterTransparent - allocBeforeTransparent);
         }

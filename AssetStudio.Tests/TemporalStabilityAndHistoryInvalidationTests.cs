@@ -499,7 +499,7 @@ public sealed class TemporalStabilityAndHistoryInvalidationTests(ITestOutputHelp
     {
         var viewRh = Mat4.CreateLookAt(eyeRh, targetRh, Vec3.UnitY);
         var projGl = new FreeFlyCameraState { NearPlane = 0.1f, FarPlane = 100f }.ComputeProjectionMatrix(aspect);
-        return D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        return ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
     }
 
     [Fact]
@@ -1301,7 +1301,7 @@ public sealed class TemporalStabilityAndHistoryInvalidationTests(ITestOutputHelp
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             renderer.AddMesh(1, verts, indices);
             renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(new Vec4(0.6f, 0.6f, 0.6f, 1f), Vec4.Zero, new Vec4(1f, 1f, 0f, 0f), 0f, 0.2f));
             renderer.SetFallbackMaterial(2, new FallbackPbrMaterialData(new Vec4(0.8f, 0.3f, 0.2f, 1f), Vec4.Zero, new Vec4(1f, 1f, 0f, 0f), 0f, 0.4f));
@@ -1437,7 +1437,7 @@ public sealed class TemporalStabilityAndHistoryInvalidationTests(ITestOutputHelp
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             renderer.AddMesh(1, verts, indices);
             renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(new Vec4(0.7f, 0.7f, 0.7f, 1f), Vec4.Zero, new Vec4(1f, 1f, 0f, 0f), 0f, 0.2f));
             renderer.SetFallbackMaterial(2, new FallbackPbrMaterialData(new Vec4(1f, 1f, 1f, 1f), new Vec4(80f, 80f, 80f, 1f), new Vec4(1f, 1f, 0f, 0f), 0f, 0.2f));
@@ -1576,13 +1576,13 @@ public sealed class TemporalStabilityAndHistoryInvalidationTests(ITestOutputHelp
         };
         var (v0, p0, e0) = BuildSceneCamera(new Vec3(0f, 0.5f, 4f), Vec3.Zero);
         var pFovJump = new FreeFlyCameraState { NearPlane = 0.1f, FarPlane = 100f, FovDegrees = 90f }.ComputeProjectionMatrix(1f);
-        var (_, pFovConv, _) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(Mat4.CreateLookAt(new Vec3(0f, 0.5f, 4f), Vec3.Zero, Vec3.UnitY), pFovJump, new Vec3(0f, 0.5f, 4f));
+        var (_, pFovConv, _) = ShaderPreviewRenderer.ConvertSceneCamera(Mat4.CreateLookAt(new Vec3(0f, 0.5f, 4f), Vec3.Zero, Vec3.UnitY), pFovJump, new Vec3(0f, 0.5f, 4f));
         var pOrtho = BuildProjection(MathF.PI / 3f, 1f, 0.1f, 100f, reversedZ: true, ortho: true);
 
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             renderer.SetCameraTaaEnabled(true);
             renderer.AddMesh(1, verts, indices);
             renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(new Vec4(0.5f, 0.7f, 0.9f, 1f), Vec4.Zero, new Vec4(1f, 1f, 0f, 0f), 0f, 0.5f));
@@ -1639,7 +1639,7 @@ public sealed class TemporalStabilityAndHistoryInvalidationTests(ITestOutputHelp
             // Hidden-tab resume and TeleportGeneration routed through SceneRenderingCoordinator + Scene3DShaderViewWorker.
             using var sessionState = new Scene3DShaderViewSessionState();
             using var host = new MinimalSceneRenderingHost();
-            var worker = new Scene3DShaderViewWorker(() => new D3D11ShaderPreviewRenderer.SceneRenderer(CreateDevice(backend)));
+            var worker = new Scene3DShaderViewWorker(() => new ShaderPreviewRenderer.SceneRenderer(CreateDevice(backend)));
             sessionState.Worker = worker;
             using var coordinator = new SceneRenderingCoordinator(sessionState, host);
             bool warmCut = await worker.ScheduleRender((wr, tok) =>

@@ -166,7 +166,7 @@ internal sealed class ScenePlanarCamera
             return projection;
         }
 
-        bool isReversedZ = D3D11ShaderPreviewRenderer.IsReversedZProjection(in projection);
+        bool isReversedZ = ShaderPreviewRenderer.IsReversedZProjection(in projection);
         var r0 = new Vec4(invProj.M11, invProj.M12, invProj.M13, invProj.M14);
         var r1 = new Vec4(invProj.M21, invProj.M22, invProj.M23, invProj.M24);
         float qx = SignOrOne(Vec4.Dot(clipPlaneView, r0));

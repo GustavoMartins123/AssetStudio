@@ -82,7 +82,7 @@ public sealed class MaterialGpuAndPreviewParityTests(ITestOutputHelper output)
         try
         {
             using var device = CreateDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
             AddLitQuadMesh(renderer, meshKey: 1, uvMax: 1f);
             AddLitQuadMesh(renderer, meshKey: 2, uvMax: 3f);
@@ -312,7 +312,7 @@ public sealed class MaterialGpuAndPreviewParityTests(ITestOutputHelper output)
             byte[] RenderOn(ShaderPreviewBackendKind backend)
             {
                 using var device = CreateDevice(backend);
-                using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+                using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
                 AddLitQuadMesh(renderer, meshKey: 1, uvMax: 1f);
                 renderer.SetFallbackMaterial(1, extendedMat);
                 var frame = renderer.Render(
@@ -397,7 +397,7 @@ public sealed class MaterialGpuAndPreviewParityTests(ITestOutputHelper output)
         byte[] RenderScene(ShaderPreviewBackendKind backend)
         {
             using var device = CreateDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddLitQuadMesh(renderer, meshKey: 1, uvMax: 1f, halfExtent: 0.45f);
             renderer.SetFallbackMaterial(1, standardMat);
             renderer.SetFallbackMaterial(2, extendedMat);
@@ -464,11 +464,11 @@ public sealed class MaterialGpuAndPreviewParityTests(ITestOutputHelper output)
         var view = NumericsMatrix4x4.CreateLookAt(position, target, NumericsVector3.UnitY);
         var proj = NumericsMatrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.1f, 50f);
         _ = size;
-        return D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, proj, position);
+        return ShaderPreviewRenderer.ConvertSceneCamera(view, proj, position);
     }
 
     private static void AddLitQuadMesh(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         int meshKey,
         float uvMax,
         float halfExtent = 1f)

@@ -9,7 +9,7 @@ using Mat4 = System.Numerics.Matrix4x4;
 using Vec2 = System.Numerics.Vector2;
 using Vec3 = System.Numerics.Vector3;
 using Vec4 = System.Numerics.Vector4;
-using ScenePreview = AssetStudio.Avalonia.Services.D3D11ShaderPreviewRenderer;
+using ScenePreview = AssetStudio.Avalonia.Services.ShaderPreviewRenderer;
 
 namespace AssetStudio.Tests;
 

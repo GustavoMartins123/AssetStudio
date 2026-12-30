@@ -422,7 +422,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
     }
 
     internal Scene3DShaderRenderOutcome BuildAndRenderFrame(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderViewRequest request,
         Scene3DShaderDrawStateSnapshot drawState,
         Scene3DDisplayMode displayMode,
@@ -493,7 +493,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             }
 
             renderToken.ThrowIfCancellationRequested();
-            var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
                 request.ViewRightHanded,
                 request.ProjectionOpenGl,
                 request.EyeRightHanded);
@@ -544,7 +544,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
     }
 
     private (bool HasAnimatedDraw, int RealDrawCount, int FallbackDrawCount) PopulateFrameDraws(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderViewRequest request,
         Scene3DShaderDrawStateSnapshot drawState,
         bool enableFog,
@@ -818,7 +818,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
     }
 
     private static Scene3DDualReflectionProbeSelection ResolveDrawReflectionProbes(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DRenderItem item,
         int selectedMaterialKey,
         bool isFallbackPbr,

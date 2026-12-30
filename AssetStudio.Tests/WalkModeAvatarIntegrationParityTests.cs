@@ -119,7 +119,7 @@ public sealed class WalkModeAvatarIntegrationParityTests(ITestOutputHelper outpu
         return (verts.ToArray(), indices.ToArray());
     }
 
-    private static void AddHorizontalGroundQuad(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, float halfExtent, float y)
+    private static void AddHorizontalGroundQuad(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, float halfExtent, float y)
     {
         var n = new Vec4(0f, 1f, 0f, 0f);
         var t = new Vec4(1f, 0f, 0f, 1f);
@@ -133,7 +133,7 @@ public sealed class WalkModeAvatarIntegrationParityTests(ITestOutputHelper outpu
         renderer.AddMesh(meshKey, verts, [0u, 1u, 2u, 0u, 2u, 3u]);
     }
 
-    private static void AddVerticalWallQuad(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, float x0, float x1, float y0, float y1, float z)
+    private static void AddVerticalWallQuad(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, float x0, float x1, float y0, float y1, float z)
     {
         var n = new Vec4(0f, 0f, 1f, 0f);
         var t = new Vec4(1f, 0f, 0f, 1f);
@@ -151,7 +151,7 @@ public sealed class WalkModeAvatarIntegrationParityTests(ITestOutputHelper outpu
     {
         var viewRh = Mat4.CreateLookAt(eyeRh, targetRh, Vec3.UnitY);
         var projGl = new FreeFlyCameraState { NearPlane = 0.05f, FarPlane = 100f }.ComputeProjectionMatrix(aspect);
-        return D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        return ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
     }
 
     private static (double R, double G, double B, double Luma) MeasureRegion(byte[] rgba, int w, int h, int x0, int y0, int x1, int y1)
@@ -477,7 +477,7 @@ public sealed class WalkModeAvatarIntegrationParityTests(ITestOutputHelper outpu
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             renderer.SetWalkAvatar(payload);
 
             var noFogPx = renderer.Render([], view, proj, eye, w, h, 0f, CancellationToken.None, opts with { EnableFog = false }, fogLighting, 0.05f, 100f).RgbaPixels;
@@ -617,7 +617,7 @@ public sealed class WalkModeAvatarIntegrationParityTests(ITestOutputHelper outpu
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddHorizontalGroundQuad(renderer, meshKey: 1, halfExtent: 4f, y: 0f);
             renderer.SetFallbackMaterial(-1, new FallbackPbrMaterialData(new Vec4(0.7f, 0.7f, 0.7f, 1f), Vec4.Zero, new Vec4(1f, 1f, 0f, 0f), 0f, 0.2f, IsDoubleSided: true));
 
@@ -766,7 +766,7 @@ public sealed class WalkModeAvatarIntegrationParityTests(ITestOutputHelper outpu
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddVerticalWallQuad(renderer, meshKey: 2, 0.0f, 0.9f, 0f, 1.6f, z: 1.2f);
             renderer.SetFallbackMaterial(-1, new FallbackPbrMaterialData(new Vec4(0.2f, 0.2f, 0.2f, 1f), Vec4.Zero, new Vec4(1f, 1f, 0f, 0f), 0f, 0.2f, IsDoubleSided: true));
 
@@ -999,7 +999,7 @@ public sealed class WalkModeAvatarIntegrationParityTests(ITestOutputHelper outpu
             }
 
             using var sceneDevice = CreateDevice(backend);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(sceneDevice);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(sceneDevice);
             renderer.SetCameraTaaEnabled(true);
             renderer.SetWalkAvatar(payloadA);
 

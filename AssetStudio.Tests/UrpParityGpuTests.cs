@@ -60,7 +60,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         var darkBgMat = BuildUrpUnlitColorMaterial("Synthetic/UrpDarkBg", new NumericsVector4(0.02f, 0.02f, 0.02f, 1f));
         var brightQuadMat = BuildUrpUnlitColorMaterial("Synthetic/UrpBrightEmitter", new NumericsVector4(14f, 14f, 14f, 1f));
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, darkBgMat);
         renderer.AddMaterial(2, brightQuadMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
@@ -155,7 +155,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
 
         var redMat = BuildUrpUnlitColorMaterial("Synthetic/UrpRedSurface", new NumericsVector4(0.65f, 0.14f, 0.12f, 1f));
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, redMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -238,7 +238,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         var midMat = BuildUrpUnlitColorMaterial("Synthetic/BandMid", new NumericsVector4(0.32f, 0.32f, 0.32f, 1f));
         var highMat = BuildUrpUnlitColorMaterial("Synthetic/BandHigh", new NumericsVector4(0.85f, 0.85f, 0.85f, 1f));
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, shadowMat);
         renderer.AddMaterial(2, midMat);
         renderer.AddMaterial(3, highMat);
@@ -362,7 +362,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
 
         var hdrMat = BuildUrpUnlitColorMaterial("Synthetic/HdrHighlight", new NumericsVector4(5.0f, 1.1f, 0.15f, 1f));
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, hdrMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
         Scene3DShaderDraw[] draws = [new(0, 1, 1, NumericsMatrix4x4.CreateScale(4f, 4f, 1f), 4.0f)];
@@ -441,7 +441,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             emissiveAdd: new NumericsVector4(0.0f, 0.70f, 0.0f, 1.0f),      // additive green emissive
             urpSettings);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, receiverMat);
         renderer.AddMaterial(2, projectorMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
@@ -546,7 +546,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             decalColor: new NumericsVector4(0.95f, 0.05f, 0.90f, 1.0f),
             urpSettings);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, frontReceiverMat);
         renderer.AddMaterial(2, tiltedReceiverMat);
         renderer.AddMaterial(3, screenSpaceDecalMat);
@@ -614,7 +614,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         var camPosRh = new NumericsVector3(1.6f, 0f, 4.0f);
         var viewRh = NumericsMatrix4x4.CreateLookAt(camPosRh, new NumericsVector3(0.4f, 0f, 0f), NumericsVector3.UnitY);
         var projRh = NumericsMatrix4x4.CreatePerspectiveFieldOfView(50f * MathF.PI / 180f, 1f, 0.2f, 50f);
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projRh, camPosRh);
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projRh, camPosRh);
         const float near = 0.2f;
         const float far = 50f;
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
@@ -627,7 +627,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         var settingsOff = settingsOn with { SsaoEnabled = false, SsaoIntensity = 0f };
 
         var ssaoDisplayMat = BuildUrpSsaoDisplayMaterial(settingsOn);
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, ssaoDisplayMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -714,7 +714,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
 
         var fpMat = BuildUrpForwardPlusProbeAndLightTestMaterial(urpSettings);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, fpMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -811,7 +811,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
 
         var dualProbeMat = BuildUrpDualSpecCubeMaterial(urpSettings);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, dualProbeMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -899,7 +899,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4f);
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         AddUnitQuadMesh(renderer, meshKey: 1);
 
         // Built-in unlit material (no Volumes -> ExecuteGpuAcesTonemapAndPresent untouched)
@@ -1276,7 +1276,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             NearPlane = 0.2f,
             FarPlane = 50f
         };
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+        var (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
             camera.ComputeViewMatrix(),
             camera.ComputeProjectionMatrix(1f),
             camera.Position);
@@ -1333,7 +1333,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             SourceFileName: "synthetic");
     }
 
-    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddUnitQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [

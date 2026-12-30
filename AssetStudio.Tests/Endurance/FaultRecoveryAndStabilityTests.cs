@@ -884,7 +884,7 @@ public sealed class FaultRecoveryAndStabilityTests
         }
 
         using (var faultingWorker = new Scene3DShaderViewWorker(
-            static () => new D3D11ShaderPreviewRenderer.SceneRenderer(new ControllablePreviewDevice())))
+            static () => new ShaderPreviewRenderer.SceneRenderer(new ControllablePreviewDevice())))
         {
             await Assert.ThrowsAsync<InvalidOperationException>(async () =>
                 await faultingWorker.EnqueueUploadAsync(static _ => throw new InvalidOperationException("Simulated upload fault."))

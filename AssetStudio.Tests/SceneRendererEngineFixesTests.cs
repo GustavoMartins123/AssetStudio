@@ -31,15 +31,15 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
         const float near = 0.05f;
         const float far = 50000f;
         var glProj = new FreeFlyCameraState { NearPlane = near, FarPlane = far }.ComputeProjectionMatrix(16f / 9f);
-        var (_, fwdProj, _) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(NMatrix.Identity, glProj, NVector3.Zero);
+        var (_, fwdProj, _) = ShaderPreviewRenderer.ConvertSceneCamera(NMatrix.Identity, glProj, NVector3.Zero);
 
-        var (resolvedNear, resolvedFar) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in fwdProj, near, far);
+        var (resolvedNear, resolvedFar) = ShaderPreviewRenderer.ResolveProjectionNearFar(in fwdProj, near, far);
         Assert.Equal(near, resolvedNear, 5);
         Assert.Equal(far, resolvedFar, 2);
 
-        var revProj = D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(fwdProj, near, far);
-        Assert.True(D3D11ShaderPreviewRenderer.IsReversedZProjection(in revProj));
-        Assert.Equal(revProj, D3D11ShaderPreviewRenderer.ConvertProjectionToReversedZ(revProj, near, far));
+        var revProj = ShaderPreviewRenderer.ConvertProjectionToReversedZ(fwdProj, near, far);
+        Assert.True(ShaderPreviewRenderer.IsReversedZProjection(in revProj));
+        Assert.Equal(revProj, ShaderPreviewRenderer.ConvertProjectionToReversedZ(revProj, near, far));
 
         // Near point maps to z/w = 1.0; far point maps to z/w = 0.0; mid point maps accurately via _ZBufferParams.
         var pNear = NVector4.Transform(new NVector4(0f, 0f, -near, 1f), revProj);
@@ -48,7 +48,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
         Assert.Equal(1f, pNear.Z / pNear.W, 4);
         Assert.Equal(0f, pFar.Z / pFar.W, 4);
 
-        var zParams = D3D11ShaderPreviewRenderer.ReversedDepthParameters(near, far);
+        var zParams = ShaderPreviewRenderer.ReversedDepthParameters(near, far);
         float rawMid = pMid.Z / pMid.W;
         float eyeMid = 1f / (zParams.Z * rawMid + zParams.W);
         float lin01Mid = 1f / (zParams.X * rawMid + zParams.Y);
@@ -56,12 +56,12 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
         Assert.InRange(lin01Mid, 12.4f / far, 12.6f / far);
 
         // ZTest inversion for Reversed-Z.
-        Assert.Equal(ShaderPreviewDepth.Greater, D3D11ShaderPreviewRenderer.InvertDepthTestForReversedZ(ShaderPreviewDepth.Less));
-        Assert.Equal(ShaderPreviewDepth.GEqual, D3D11ShaderPreviewRenderer.InvertDepthTestForReversedZ(ShaderPreviewDepth.LEqual));
-        Assert.Equal(ShaderPreviewDepth.Less, D3D11ShaderPreviewRenderer.InvertDepthTestForReversedZ(ShaderPreviewDepth.Greater));
-        Assert.Equal(ShaderPreviewDepth.LEqual, D3D11ShaderPreviewRenderer.InvertDepthTestForReversedZ(ShaderPreviewDepth.GEqual));
-        Assert.Equal(ShaderPreviewDepth.Equal, D3D11ShaderPreviewRenderer.InvertDepthTestForReversedZ(ShaderPreviewDepth.Equal));
-        Assert.Equal(ShaderPreviewDepth.Always, D3D11ShaderPreviewRenderer.InvertDepthTestForReversedZ(ShaderPreviewDepth.Always));
+        Assert.Equal(ShaderPreviewDepth.Greater, ShaderPreviewRenderer.InvertDepthTestForReversedZ(ShaderPreviewDepth.Less));
+        Assert.Equal(ShaderPreviewDepth.GEqual, ShaderPreviewRenderer.InvertDepthTestForReversedZ(ShaderPreviewDepth.LEqual));
+        Assert.Equal(ShaderPreviewDepth.Less, ShaderPreviewRenderer.InvertDepthTestForReversedZ(ShaderPreviewDepth.Greater));
+        Assert.Equal(ShaderPreviewDepth.LEqual, ShaderPreviewRenderer.InvertDepthTestForReversedZ(ShaderPreviewDepth.GEqual));
+        Assert.Equal(ShaderPreviewDepth.Equal, ShaderPreviewRenderer.InvertDepthTestForReversedZ(ShaderPreviewDepth.Equal));
+        Assert.Equal(ShaderPreviewDepth.Always, ShaderPreviewRenderer.InvertDepthTestForReversedZ(ShaderPreviewDepth.Always));
 
         // Separate-alpha blend with RGB One/Zero is NOT color blending (opaque!).
         var opaqueSeparateAlpha = new ShaderPreviewState
@@ -72,15 +72,15 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             SourceAlpha = ShaderPreviewBlend.Zero,
             DestinationAlpha = ShaderPreviewBlend.One
         };
-        Assert.False(D3D11ShaderPreviewRenderer.HasColorBlending(opaqueSeparateAlpha));
-        Assert.False(D3D11ShaderPreviewRenderer.HasColorBlending(new ShaderPreviewState { Blend = false }));
-        Assert.True(D3D11ShaderPreviewRenderer.HasColorBlending(new ShaderPreviewState
+        Assert.False(ShaderPreviewRenderer.HasColorBlending(opaqueSeparateAlpha));
+        Assert.False(ShaderPreviewRenderer.HasColorBlending(new ShaderPreviewState { Blend = false }));
+        Assert.True(ShaderPreviewRenderer.HasColorBlending(new ShaderPreviewState
         {
             Blend = true,
             Source = ShaderPreviewBlend.SrcAlpha,
             Destination = ShaderPreviewBlend.OneMinusSrcAlpha
         }));
-        Assert.True(D3D11ShaderPreviewRenderer.HasColorBlending(new ShaderPreviewState
+        Assert.True(ShaderPreviewRenderer.HasColorBlending(new ShaderPreviewState
         {
             Blend = true,
             Source = ShaderPreviewBlend.One,
@@ -88,10 +88,10 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
         }));
 
         // ACES filmic tonemap compresses HDR smoothly without hard clipping mid-high radiance.
-        Assert.Equal(0f, D3D11ShaderPreviewRenderer.AcesToneMap(0f));
-        float mid = D3D11ShaderPreviewRenderer.AcesToneMap(0.5f);
-        float high = D3D11ShaderPreviewRenderer.AcesToneMap(2.0f);
-        float veryHigh = D3D11ShaderPreviewRenderer.AcesToneMap(8.0f);
+        Assert.Equal(0f, ShaderPreviewRenderer.AcesToneMap(0f));
+        float mid = ShaderPreviewRenderer.AcesToneMap(0.5f);
+        float high = ShaderPreviewRenderer.AcesToneMap(2.0f);
+        float veryHigh = ShaderPreviewRenderer.AcesToneMap(8.0f);
         Assert.InRange(mid, 0.58f, 0.65f);
         Assert.True(high > mid && high < 0.95f);
         Assert.True(veryHigh > high && veryHigh <= 1.0f);
@@ -124,10 +124,10 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
                 new ShaderPreviewStage(ps, EngineTestDxbc.SolidColorPixelBuffers(), []));
             var scene = CreateUrpScene(pass, renderQueue: 2000);
 
-            Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason));
+            Assert.False(ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason));
             Assert.Contains(kw, reason, StringComparison.Ordinal);
 
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new DummyDevice());
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(new DummyDevice());
             Assert.Throws<NotSupportedException>(() => renderer.AddMaterial(1, scene));
         }
 
@@ -150,8 +150,8 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
                 new ShaderPreviewStage(ps, EngineTestDxbc.SolidColorPixelBuffers(), []));
             var scene = CreateUrpScene(pass, renderQueue: 2000);
 
-            Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason), reason);
-            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new DummyDevice());
+            Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason), reason);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(new DummyDevice());
             renderer.AddMaterial(1, scene);
             Assert.True(renderer.HasMaterial(1));
         }
@@ -167,8 +167,8 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             new ShaderPreviewStage(vs, [EngineTestDxbc.StandardVertexBuffers()[0], instancedCb], []),
             new ShaderPreviewStage(ps, EngineTestDxbc.SolidColorPixelBuffers(), []));
         var arrayScene = CreateUrpScene(arrayPass, renderQueue: 2000);
-        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(arrayScene, out string arrayReason), arrayReason);
-        using (var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new DummyDevice()))
+        Assert.True(ShaderPreviewRenderer.SupportsSceneRendering(arrayScene, out string arrayReason), arrayReason);
+        using (var renderer = new ShaderPreviewRenderer.SceneRenderer(new DummyDevice()))
         {
             renderer.AddMaterial(1, arrayScene);
             Assert.True(renderer.HasMaterial(1));
@@ -189,7 +189,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
         var eyeRh = new NVector3(0f, 0f, 3.5f);
         var viewRh = NMatrix.CreateLookAt(eyeRh, NVector3.Zero, NVector3.UnitY);
         var projGl = new FreeFlyCameraState { FovDegrees = 45f, NearPlane = near, FarPlane = far }.ComputeProjectionMatrix(1f);
-        var (view, fwdProj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        var (view, fwdProj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
 
         byte[] solidVs = EngineTestDxbc.BuildTransformVs();
         byte[] solidPs = EngineTestDxbc.BuildSolidColorPs();
@@ -230,7 +230,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
 
         var (quadVerts, quadIndices) = CreateFrontQuadMesh(1f);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, redScene);
         renderer.AddMaterial(2, greenScene);
         renderer.AddMaterial(3, waterScene);
@@ -326,7 +326,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             values: new Dictionary<string, NVector4>(StringComparer.Ordinal) { ["_BaseColor"] = new(0.8f, 0.25f, 0.15f, 1.0f) },
             cameraTextures: new HashSet<string>(StringComparer.Ordinal) { "_CameraDepthTexture" });
 
-        using (var opaqueOnlyRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()))
+        using (var opaqueOnlyRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()))
         {
             opaqueOnlyRenderer.AddMaterial(1, opaqueWallScene);
             opaqueOnlyRenderer.AddMesh(1, quadVerts, quadIndices);
@@ -367,7 +367,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             renderQueue: 3001,
             values: new Dictionary<string, NVector4>(StringComparer.Ordinal) { ["_BaseColor"] = new(0.85f, 0.45f, 0.10f, 0.0f) });
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, opaqueWallScene);
         renderer.AddMaterial(2, unblendedWaterScene);
         renderer.AddMaterial(3, additiveGlowScene);
@@ -435,7 +435,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             new ShaderPreviewStage(ps, [], []));
         var scene = CreateUrpScene(pass, renderQueue: 2000);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, scene);
         renderer.AddMesh(1, quadVerts, quadIndices);
 
@@ -514,7 +514,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             renderQueue: 2000,
             values: new Dictionary<string, NVector4>(StringComparer.Ordinal) { ["_BaseColor"] = new(0.1f, 0.9f, 0.95f, 1.0f) });
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, writerScene); // MaterialKey 1 sorts before MaterialKey 2 in opaque pass.
         renderer.AddMaterial(2, readerScene);
         renderer.AddMesh(1, quadVerts, quadIndices);
@@ -557,7 +557,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
                 new ShaderPreviewStage(litPs, EngineTestDxbc.DynamicLightPixelBuffers(), [])),
             renderQueue: 2000);
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, litScene);
         renderer.AddMesh(1, sphereVerts, sphereIndices);
 
@@ -655,7 +655,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             renderQueue: 2000,
             values: new Dictionary<string, NVector4>(StringComparer.Ordinal) { ["_BaseColor"] = new(0.5f, 0.5f, 0.5f, 1.0f) });
 
-        using var mixedRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var mixedRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         mixedRenderer.AddMaterial(1, builtInScene);
         mixedRenderer.AddMaterial(2, urpHalfScene);
         mixedRenderer.AddMesh(1, quadVerts, quadIndices);
@@ -725,7 +725,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             new ShaderPreviewState { Cull = ShaderPreviewCull.Off },
             new ShaderPreviewStage(EngineTestDxbc.BuildTransformVs(), EngineTestDxbc.StandardVertexBuffers(), []),
             new ShaderPreviewStage(EngineTestDxbc.BuildSolidColorPs(), EngineTestDxbc.SolidColorPixelBuffers(), []));
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, CreateUrpScene(pass, 2000, new() { ["_BaseColor"] = new(0.125f, 0.5f, 2f, 1f) }));
         renderer.AddMesh(1, vertices, indices);
 
@@ -793,7 +793,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
         var eyeRh = new NVector3(0f, 0f, 3.5f);
         var viewRh = NMatrix.CreateLookAt(eyeRh, NVector3.Zero, NVector3.UnitY);
         var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 4f, 1f, 0.1f, 100f);
-        return D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        return ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
     }
 
     private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) CreateFrontQuadMesh(float halfExtent)

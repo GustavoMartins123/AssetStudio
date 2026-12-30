@@ -814,6 +814,18 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
         private static ResourceAccountingKey CreateDeviceAccountingKey(long instanceId) =>
             new("gpu-device", $"pool-{instanceId}");
 
+        private static long QueryAllocatedBytesSafely(IShaderPreviewDevice device)
+        {
+            try
+            {
+                return Math.Max(0L, device.QueryAllocatedDeviceBytes());
+            }
+            catch
+            {
+                return 0L;
+            }
+        }
+
         private static long EstimateDeviceVramBytesScoped(IShaderPreviewDevice device)
         {
             try
@@ -823,7 +835,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             }
             catch
             {
-                return device is VulkanPreviewDevice vk ? Math.Max(0L, vk.AllocatedMemoryBytes) : 0L;
+                return QueryAllocatedBytesSafely(device);
             }
         }
 
@@ -843,11 +855,11 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     return legacyBytes;
                 }
 
-                return device is VulkanPreviewDevice vk ? Math.Max(0L, vk.AllocatedMemoryBytes) : 0L;
+                return QueryAllocatedBytesSafely(device);
             }
             catch
             {
-                return device is VulkanPreviewDevice vk ? Math.Max(0L, vk.AllocatedMemoryBytes) : 0L;
+                return QueryAllocatedBytesSafely(device);
             }
         }
 
