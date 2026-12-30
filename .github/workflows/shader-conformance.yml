@@ -1,0 +1,32 @@
+name: Mesa shader conformance
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'AssetStudioUtility/Shaders/SpirV/**'
+      - 'AssetStudio.Tests/Shaders/SpirV/**'
+      - 'tools/ShaderConformance/**'
+      - '.github/workflows/shader-conformance.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  egl:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Build native test prerequisites
+        run: |
+          cmake -S Texture2DDecoderNative -B Texture2DDecoderNative/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build Texture2DDecoderNative/build --parallel 2
+      - name: Build managed fixtures
+        run: |
+          dotnet restore AssetStudio.Tests/AssetStudio.Tests.csproj --locked-mode --disable-build-servers
+          dotnet build AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore -warnaserror --disable-build-servers
+      - name: Validate desktop OpenGL and separate OpenGL ES contexts
+        run: bash tools/ShaderConformance/mesa.sh
