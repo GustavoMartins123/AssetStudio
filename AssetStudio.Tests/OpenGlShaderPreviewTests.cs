@@ -849,6 +849,30 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
             device.ReadPixels(target, width + 1, height, PreviewTextureFormat.Rgba8Unorm));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReadPixels_DepthWithStencilWritesOnlyOneFloatPerPixel(bool useRedChannel)
+    {
+        var format = useRedChannel ? PreviewTextureFormat.R32Float : PreviewTextureFormat.Depth32Float;
+        const int width = 11, height = 7;
+        using var device = new OpenGlPreviewDevice();
+        using var context = device.EnterContextScope();
+        var target = device.CreateTexture(new PreviewTextureDesc(width, height, PreviewTextureFormat.Depth32Float,
+            PreviewTextureUsage.DepthStencil | PreviewTextureUsage.CopySource | PreviewTextureUsage.ShaderResource,
+            IncludeStencil: true));
+        device.ClearDepth(target, 0.375f, clearStencil: true);
+        int size = width * height * sizeof(float);
+        // Include space for an erroneous packed depth/stencil transfer so a regression cannot corrupt memory.
+        byte[] storage = new byte[2 * size + 8];
+        storage.AsSpan().Fill(0xad);
+        device.ReadPixelsInto(target, width, height, format, storage.AsSpan(4, size));
+        Assert.False(storage.AsSpan(0, 4).ContainsAnyExcept((byte)0xad));
+        Assert.False(storage.AsSpan(size + 4).ContainsAnyExcept((byte)0xad));
+        Assert.False(MemoryMarshal.Cast<byte, float>(storage.AsSpan(4, size)).ContainsAnyExcept(0.375f));
+        device.DestroyTexture(target);
+    }
+
     [Fact]
     public void ReadPixels_PreservesDepthAndColorFormats()
     {

@@ -337,7 +337,11 @@ internal sealed unsafe class OpenGlReadback(
         {
             throw new ArgumentException($"Cannot read {tex.Desc.Format} as {format}.", nameof(format));
         }
-        var layout = format == tex.Desc.Format ? tex.Format : textures.ResolveTextureFormat(format, srgb: false, out _);
+        // A Depth32Float target may use D32F_S8 internally. Reading it as a packed pair
+        // would request the unattached stencil plane and transfer eight bytes per pixel.
+        var layout = format == tex.Desc.Format && format != PreviewTextureFormat.Depth32Float
+            ? tex.Format
+            : textures.ResolveTextureFormat(format, srgb: false, out _);
         long byteCount = checked((long)width * height * PreviewTextureFormatInfo.GetBytesPerBlock(format));
         byte[]? result = null;
         if (allocate)
