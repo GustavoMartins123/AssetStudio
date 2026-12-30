@@ -39,6 +39,8 @@ internal readonly record struct OpenGlContextCapabilities(
     internal bool SupportsNvxGpuMemoryInfo { get; init; }
     internal bool SupportsAtiMeminfo { get; init; }
     internal GpuMemoryArchitecture MemoryArchitecture { get; init; }
+    internal OpenGlDesktopProfile? Profile { get; init; }
+    internal long AdapterLuid => Profile?.AdapterLuid ?? 0;
     internal bool SupportsGl41 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 1);
     internal bool SupportsGl43 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 3);
     internal bool SupportsGl45 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 5);
@@ -54,7 +56,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
 {
     private readonly object _sync = new();
     private readonly IPlatformContext _platform;
-    private int _scopeDepth;
+    private ContextScope? _activeScope;
     private bool _disposed;
 
     internal GlDispatchTable Gl { get; }
@@ -99,16 +101,16 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
     {
         try
         {
-            platform.MakeCurrent();
+            var previous = platform.MakeCurrent();
             try
             {
                 var gl = new GlDispatchTable(platform.GetProcAddress);
-                var caps = ProbeCapabilities(gl, platform.ApiName);
+                var caps = ProbeCapabilities(gl, platform.ApiName, platform.GetProcAddress);
                 return new OpenGlOffscreenContext(platform, gl, caps);
             }
             finally
             {
-                platform.ReleaseCurrent();
+                platform.ReleaseCurrent(previous);
             }
         }
         catch
@@ -219,7 +221,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         try
         {
             using var ctx = Create();
-            if (!ctx.Capabilities.SupportsGl41)
+            if (!ctx.Capabilities.SupportsGl41 || ctx.Capabilities.Profile?.Desktop != true)
             {
                 reason = $"OpenGL 4.1 Core or newer is required (host reported {ctx.Capabilities.MajorVersion}.{ctx.Capabilities.MinorVersion}).";
                 return false;
@@ -240,12 +242,12 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_scopeDepth == 0)
-            {
-                _platform.MakeCurrent();
-            }
-            _scopeDepth++;
-            return new ContextScope(this);
+            var scope = new ContextScope(this, _activeScope);
+            // A call through another preview may have made a different context
+            // current on this same thread. Each switch owns its restoration data.
+            if (_activeScope == null || !_platform.IsCurrent)
+                scope.Saved = _platform.MakeCurrent();
+            return _activeScope = scope;
         }
         catch
         {
@@ -254,19 +256,21 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         }
     }
 
-    private void ExitScope()
+    private void ExitScope(ContextScope scope)
     {
         try
         {
-            _scopeDepth--;
-            if (_scopeDepth == 0 && !_disposed)
-            {
-                _platform.ReleaseCurrent();
-            }
+            _activeScope = scope.Previous;
+            if (scope.Saved is { } saved)
+                _platform.ReleaseCurrent(saved);
         }
         finally
         {
-            Monitor.Exit(_sync);
+            try
+            {
+                if (_disposed && _activeScope == null) _platform.Dispose();
+            }
+            finally { Monitor.Exit(_sync); }
         }
     }
 
@@ -324,7 +328,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             gl.CheckError("smoke draw");
 
             var pixels = new byte[width * height * 4];
-            gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
+            using var pack = new OpenGlReadback.PixelPackScope(gl);
             gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
             fixed (byte* ptr = pixels)
             {
@@ -363,12 +367,8 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             {
                 return;
             }
-            if (_scopeDepth > 0)
-            {
-                AssetStudio.Logger.Warning($"OpenGlOffscreenContext disposed while {_scopeDepth} context scope(s) are still active.");
-            }
             _disposed = true;
-            _platform.Dispose();
+            if (_activeScope == null) _platform.Dispose();
         }
     }
 
@@ -376,16 +376,27 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
     {
         private OpenGlOffscreenContext? _owner;
 
-        internal ContextScope(OpenGlOffscreenContext owner) => _owner = owner;
+        internal readonly ContextScope? Previous;
+        internal NativeBinding? Saved;
+
+        internal ContextScope(OpenGlOffscreenContext owner, ContextScope? previous)
+        {
+            _owner = owner;
+            Previous = previous;
+        }
 
         public void Dispose()
         {
-            var owner = Interlocked.Exchange(ref _owner, null);
-            owner?.ExitScope();
+            var owner = Volatile.Read(ref _owner);
+            if (owner == null) return;
+            if (!Monitor.IsEntered(owner._sync) || owner._activeScope != this || !owner._platform.IsCurrent)
+                throw new InvalidOperationException("Release OpenGL scopes in reverse order on the owning thread.");
+            Volatile.Write(ref _owner, null);
+            owner.ExitScope(this);
         }
     }
 
-    private static OpenGlContextCapabilities ProbeCapabilities(GlDispatchTable gl, string apiName)
+    internal static OpenGlContextCapabilities ProbeCapabilities(GlDispatchTable gl, string apiName, Func<string, nint> resolve)
     {
         gl.DrainErrors();
         int major = gl.GetInteger(GlDispatchTable.GL_MAJOR_VERSION);
@@ -413,11 +424,12 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         // DxbcToGlslTranslator emits `#extension GL_ARB_shader_viewport_layer_array : require` when true;
         // do not accept AMD/NV-only extensions here so drivers without the ARB extension fall back to the synthesized GS.
         bool supportsVertexLayerSelect = extensions.Contains("GL_ARB_shader_viewport_layer_array");
-        bool supportsCompute = gl.DispatchCompute != null && gl.BindImageTexture != null && gl.MemoryBarrier != null &&
-            (isVersionAtLeast(4, 3) || extensions.Contains("GL_ARB_compute_shader"));
         bool supportsImageLoadStore = gl.BindImageTexture != null && gl.MemoryBarrier != null &&
             (isVersionAtLeast(4, 2) || extensions.Contains("GL_ARB_shader_image_load_store"));
-        bool supportsSsbo = isVersionAtLeast(4, 3) || extensions.Contains("GL_ARB_shader_storage_buffer_object");
+        bool supportsSsbo = gl.SupportsStorageBlockBindings &&
+            (isVersionAtLeast(4, 3) || extensions.Contains("GL_ARB_shader_storage_buffer_object"));
+        bool supportsCompute = gl.DispatchCompute != null && gl.SupportsIndexedQueries && supportsImageLoadStore && supportsSsbo &&
+            (isVersionAtLeast(4, 3) || extensions.Contains("GL_ARB_compute_shader"));
         bool supportsTessellation = gl.PatchParameteri != null &&
             (isVersionAtLeast(4, 0) || extensions.Contains("GL_ARB_tessellation_shader"));
         bool supportsTextureArrays = isVersionAtLeast(3, 0);
@@ -478,6 +490,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             : 0;
 
         bool isSoftware = renderer.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("SwiftShader", StringComparison.OrdinalIgnoreCase) ||
             renderer.Contains("softpipe", StringComparison.OrdinalIgnoreCase) ||
             renderer.Contains("swrast", StringComparison.OrdinalIgnoreCase) ||
             renderer.Contains("Microsoft Basic", StringComparison.OrdinalIgnoreCase) ||
@@ -489,7 +502,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
 
         gl.DrainErrors();
 
-        return new OpenGlContextCapabilities(
+        var caps = new OpenGlContextCapabilities(
             MajorVersion: major,
             MinorVersion: minor,
             Vendor: vendor,
@@ -525,7 +538,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             SupportsAtiMeminfo = supportsAtiMeminfo,
             MemoryArchitecture = memoryArchitecture
         };
-
+        return caps with { Profile = OpenGlDesktopProfile.Capture(gl, caps, extensions, resolve) };
     }
 
     internal static GpuMemoryArchitecture ClassifyMemoryArchitecture(string vendor, string renderer, bool isSoftware)
@@ -677,12 +690,15 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             !value.Equals("false", StringComparison.OrdinalIgnoreCase);
     }
 
+    internal readonly record struct NativeBinding(nint Context, nint Display = 0, nint Draw = 0, nint Read = 0, uint Api = 0);
+
     private interface IPlatformContext : IDisposable
     {
         string ApiName { get; }
         nint NativeDisplayHandle => 0;
-        void MakeCurrent();
-        void ReleaseCurrent();
+        bool IsCurrent { get; }
+        NativeBinding MakeCurrent();
+        void ReleaseCurrent(NativeBinding previous);
         nint GetProcAddress(string name);
     }
 
@@ -739,7 +755,6 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         private const uint EGL_PLATFORM_DEVICE_EXT = 0x313F;
         private const uint EGL_PLATFORM_SURFACELESS_MESA = 0x31DD;
 
-        private readonly record struct SavedEglState(uint Api, nint Display, nint Draw, nint Read, nint Context);
 
         // EGL displays returned by eglGetPlatformDisplay / eglGetDisplay are process-global singletons.
         // Calling eglTerminate or dlclosing libEGL/libGL while other contexts or driver threads exist
@@ -754,7 +769,6 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         private readonly nint _display;
         private readonly nint _surface;
         private readonly nint _context;
-        private SavedEglState _savedState;
         private bool _disposed;
 
         private readonly delegate* unmanaged<uint, int> _eglBindAPI;
@@ -798,7 +812,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             _eglGetProcAddress = eglGetProcAddress;
         }
 
-        private static SavedEglState CaptureEglState(
+        private static NativeBinding CaptureEglState(
             delegate* unmanaged<uint> eglQueryAPI,
             delegate* unmanaged<nint> eglGetCurrentDisplay,
             delegate* unmanaged<int, nint> eglGetCurrentSurface,
@@ -808,29 +822,24 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             nint ctx = eglGetCurrentContext();
             if (ctx == 0)
             {
-                return new SavedEglState(api, 0, 0, 0, 0);
+                return new NativeBinding(0, Api: api);
             }
-            return new SavedEglState(
-                api,
+            return new NativeBinding(
+                ctx,
                 eglGetCurrentDisplay(),
                 eglGetCurrentSurface(EGL_DRAW),
                 eglGetCurrentSurface(EGL_READ),
-                ctx);
+                api);
         }
 
-        private static void RestoreEglState(
-            SavedEglState saved,
+        private static bool RestoreEglState(
+            NativeBinding saved,
             delegate* unmanaged<uint, int> eglBindAPI,
             delegate* unmanaged<nint, nint, nint, nint, int> eglMakeCurrent)
         {
-            if (saved.Api != 0 && saved.Api != EGL_NONE)
-            {
-                eglBindAPI(saved.Api);
-            }
-            if (saved.Display != 0 && saved.Context != 0)
-            {
-                eglMakeCurrent(saved.Display, saved.Draw, saved.Read, saved.Context);
-            }
+            if (saved.Api != 0 && saved.Api != EGL_NONE && eglBindAPI(saved.Api) == EGL_FALSE)
+                return false;
+            return saved.Context == 0 || eglMakeCurrent(saved.Display, saved.Draw, saved.Read, saved.Context) != EGL_FALSE;
         }
 
         internal static LinuxEglContext Create(bool preferSoftware, nint sharedDisplay = 0, nint share = 0)
@@ -885,7 +894,8 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 var eglQueryDeviceStringExt =
                     (delegate* unmanaged<nint, int, byte*>)GetEglProc(eglGetProcAddress, "eglQueryDeviceStringEXT");
 
-                SavedEglState saved = CaptureEglState(eglQueryAPI, eglGetCurrentDisplay, eglGetCurrentSurface, eglGetCurrentContext);
+                var saved = CaptureEglState(eglQueryAPI, eglGetCurrentDisplay, eglGetCurrentSurface, eglGetCurrentContext);
+                bool restored = false;
                 try
                 {
                     string clientExts = ReadUtf8(eglQueryString(0, EGL_EXTENSIONS));
@@ -987,13 +997,16 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                                 continue;
                             }
 
-                            // Unbind the newly probed OpenGL context before finally restores the caller's EGL API & context.
-                            eglMakeCurrent(display, 0, 0, 0);
-                            cleanupOnFailure = false; // ownership transferred
-                            return new LinuxEglContext(
+                            if (eglMakeCurrent(display, 0, 0, 0) == EGL_FALSE ||
+                                !RestoreEglState(saved, eglBindAPI, eglMakeCurrent))
+                                throw new InvalidOperationException($"Could not restore the EGL context after probing (0x{eglGetError():X}).");
+                            restored = true;
+                            var result = new LinuxEglContext(
                                 glLib, display, surface, context, label,
                                 eglBindAPI, eglQueryAPI, eglDestroySurface, eglDestroyContext,
                                 eglMakeCurrent, eglGetCurrentDisplay, eglGetCurrentSurface, eglGetCurrentContext, eglGetProcAddress);
+                            cleanupOnFailure = false;
+                            return result;
                         }
                         finally
                         {
@@ -1015,7 +1028,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 }
                 finally
                 {
-                    RestoreEglState(saved, eglBindAPI, eglMakeCurrent);
+                    if (!restored) RestoreEglState(saved, eglBindAPI, eglMakeCurrent);
                 }
             }
         }
@@ -1156,29 +1169,26 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         private static string ReadUtf8(byte* ptr) =>
             ptr == null ? string.Empty : Marshal.PtrToStringUTF8((nint)ptr) ?? string.Empty;
 
-        public void MakeCurrent()
+        public bool IsCurrent => _eglQueryAPI() == EGL_OPENGL_API && _eglGetCurrentContext() == _context;
+
+        public NativeBinding MakeCurrent()
         {
-            _savedState = CaptureEglState(_eglQueryAPI, _eglGetCurrentDisplay, _eglGetCurrentSurface, _eglGetCurrentContext);
+            var saved = CaptureEglState(_eglQueryAPI, _eglGetCurrentDisplay, _eglGetCurrentSurface, _eglGetCurrentContext);
             if (_eglBindAPI(EGL_OPENGL_API) == EGL_FALSE ||
                 _eglMakeCurrent(_display, _surface, _surface, _context) == EGL_FALSE)
             {
-                var saved = _savedState;
-                _savedState = default;
                 RestoreEglState(saved, _eglBindAPI, _eglMakeCurrent);
                 throw new InvalidOperationException("eglMakeCurrent failed for offscreen OpenGL context.");
             }
+            return saved;
         }
 
-        public void ReleaseCurrent()
+        public void ReleaseCurrent(NativeBinding saved)
         {
-            var saved = _savedState;
-            _savedState = default;
-            _eglBindAPI(EGL_OPENGL_API);
-            if (_eglGetCurrentContext() == _context)
-            {
-                _eglMakeCurrent(_display, 0, 0, 0);
-            }
-            RestoreEglState(saved, _eglBindAPI, _eglMakeCurrent);
+            bool released = _eglBindAPI(EGL_OPENGL_API) != EGL_FALSE &&
+                (_eglGetCurrentContext() != _context || _eglMakeCurrent(_display, 0, 0, 0) != EGL_FALSE);
+            if (!RestoreEglState(saved, _eglBindAPI, _eglMakeCurrent) || !released)
+                throw new InvalidOperationException("Could not restore the previous EGL context.");
         }
 
         public nint GetProcAddress(string name)
@@ -1202,8 +1212,6 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             lock (s_eglLock)
             {
                 bool wasCurrent = _eglGetCurrentContext() == _context;
-                var saved = _savedState;
-                _savedState = default;
                 uint prevApi = _eglQueryAPI();
                 _eglBindAPI(EGL_OPENGL_API);
                 if (wasCurrent)
@@ -1212,11 +1220,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 }
                 if (_context != 0) _eglDestroyContext(_display, _context);
                 if (_surface != 0) _eglDestroySurface(_display, _surface);
-                if (wasCurrent && saved.Context != 0 && saved.Context != _context)
-                {
-                    RestoreEglState(saved, _eglBindAPI, _eglMakeCurrent);
-                }
-                else if (prevApi != 0 && prevApi != EGL_NONE && prevApi != EGL_OPENGL_API)
+                if (prevApi != 0 && prevApi != EGL_NONE && prevApi != EGL_OPENGL_API)
                 {
                     _eglBindAPI(prevApi);
                 }
@@ -1242,7 +1246,6 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         private const int GLX_CONTEXT_PROFILE_MASK_ARB = 0x9126;
         private const int GLX_CONTEXT_CORE_PROFILE_BIT_ARB = 0x00000001;
 
-        private readonly record struct SavedGlxState(nint Display, nuint Draw, nuint Read, nint Context);
 
         private static readonly object s_glxLock = new();
         private static nint s_x11Lib;
@@ -1260,7 +1263,6 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         private readonly nint _display;
         private readonly nuint _pbuffer;
         private readonly nint _context;
-        private SavedGlxState _savedState;
         private bool _disposed;
 
         private readonly delegate* unmanaged<nint, int> _xCloseDisplay;
@@ -1302,7 +1304,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             _glXGetProcAddress = glXGetProcAddress;
         }
 
-        private static SavedGlxState CaptureGlxState(
+        private static NativeBinding CaptureGlxState(
             delegate* unmanaged<nint> glXGetCurrentDisplay,
             delegate* unmanaged<nuint> glXGetCurrentDrawable,
             delegate* unmanaged<nuint> glXGetCurrentReadDrawable,
@@ -1313,20 +1315,18 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             {
                 return default;
             }
-            return new SavedGlxState(
-                glXGetCurrentDisplay(),
-                glXGetCurrentDrawable(),
-                glXGetCurrentReadDrawable(),
-                ctx);
+            return new NativeBinding(ctx, glXGetCurrentDisplay(),
+                (nint)glXGetCurrentDrawable(), (nint)glXGetCurrentReadDrawable());
         }
 
         private static void RestoreGlxState(
-            SavedGlxState saved,
+            NativeBinding saved,
             delegate* unmanaged<nint, nuint, nuint, nint, int> glXMakeContextCurrent)
         {
             if (saved.Display != 0 && saved.Context != 0)
             {
-                glXMakeContextCurrent(saved.Display, saved.Draw, saved.Read, saved.Context);
+                if (glXMakeContextCurrent(saved.Display, (nuint)saved.Draw, (nuint)saved.Read, saved.Context) == 0)
+                    throw new InvalidOperationException("Could not restore the previous GLX context.");
             }
         }
 
@@ -1477,14 +1477,15 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                     throw new InvalidOperationException("glXCreatePbuffer failed.");
                 }
 
-                SavedGlxState saved = CaptureGlxState(glXGetCurrentDisplay, glXGetCurrentDrawable, glXGetCurrentReadDrawable, glXGetCurrentContext);
+                var saved = CaptureGlxState(glXGetCurrentDisplay, glXGetCurrentDrawable, glXGetCurrentReadDrawable, glXGetCurrentContext);
                 try
                 {
                     if (glXMakeContextCurrent(display, pbuffer, pbuffer, context) == 0)
                     {
                         throw new InvalidOperationException("glXMakeContextCurrent failed.");
                     }
-                    glXMakeContextCurrent(display, 0, 0, 0);
+                    if (glXMakeContextCurrent(display, 0, 0, 0) == 0)
+                        throw new InvalidOperationException("Could not release the GLX probe context.");
                 }
                 finally
                 {
@@ -1525,26 +1526,23 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             }
         }
 
-        public void MakeCurrent()
+        public bool IsCurrent => _glXGetCurrentContext() == _context;
+
+        public NativeBinding MakeCurrent()
         {
-            _savedState = CaptureGlxState(_glXGetCurrentDisplay, _glXGetCurrentDrawable, _glXGetCurrentReadDrawable, _glXGetCurrentContext);
+            var saved = CaptureGlxState(_glXGetCurrentDisplay, _glXGetCurrentDrawable, _glXGetCurrentReadDrawable, _glXGetCurrentContext);
             if (_glXMakeContextCurrent(_display, _pbuffer, _pbuffer, _context) == 0)
             {
-                var saved = _savedState;
-                _savedState = default;
                 RestoreGlxState(saved, _glXMakeContextCurrent);
                 throw new InvalidOperationException("glXMakeContextCurrent failed.");
             }
+            return saved;
         }
 
-        public void ReleaseCurrent()
+        public void ReleaseCurrent(NativeBinding saved)
         {
-            var saved = _savedState;
-            _savedState = default;
-            if (_glXGetCurrentContext() == _context)
-            {
-                _glXMakeContextCurrent(_display, 0, 0, 0);
-            }
+            if (saved.Context == 0 && _glXGetCurrentContext() == _context && _glXMakeContextCurrent(_display, 0, 0, 0) == 0)
+                throw new InvalidOperationException("Could not release the GLX context.");
             RestoreGlxState(saved, _glXMakeContextCurrent);
         }
 
@@ -1567,18 +1565,12 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             _disposed = true;
 
             bool wasCurrent = _glXGetCurrentContext() == _context;
-            var saved = _savedState;
-            _savedState = default;
             if (wasCurrent)
             {
                 _glXMakeContextCurrent(_display, 0, 0, 0);
             }
             if (_context != 0) _glXDestroyContext(_display, _context);
             if (_pbuffer != 0) _glXDestroyPbuffer(_display, _pbuffer);
-            if (wasCurrent && saved.Context != 0 && saved.Context != _context)
-            {
-                RestoreGlxState(saved, _glXMakeContextCurrent);
-            }
             if (_display != 0 && _xCloseDisplay != null) _xCloseDisplay(_display);
         }
     }
@@ -1622,7 +1614,6 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         private readonly nint _glFrameworkLib;
         private readonly nint _glDylib;
         private readonly nint _context;
-        private nint _savedContext;
         private bool _disposed;
         private readonly delegate* unmanaged<nint, int> _cglSetCurrentContext;
         private readonly delegate* unmanaged<nint> _cglGetCurrentContext;
@@ -1852,14 +1843,14 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 cglSetCurrentContext, cglGetCurrentContext, cglDestroyContext, cglErrorString);
         }
 
-        public void MakeCurrent()
+        public bool IsCurrent => _cglGetCurrentContext() == _context;
+
+        public NativeBinding MakeCurrent()
         {
-            _savedContext = _cglGetCurrentContext();
+            var saved = _cglGetCurrentContext();
             int err = _cglSetCurrentContext(_context);
             if (err != 0)
             {
-                nint saved = _savedContext;
-                _savedContext = 0;
                 if (saved != 0)
                 {
                     _cglSetCurrentContext(saved);
@@ -1867,15 +1858,15 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 throw new InvalidOperationException(
                     $"CGLSetCurrentContext failed (error {FormatCglError(_cglErrorString, err)}).");
             }
+            return new NativeBinding(saved);
         }
 
-        public void ReleaseCurrent()
+        public void ReleaseCurrent(NativeBinding saved)
         {
-            nint saved = _savedContext;
-            _savedContext = 0;
             if (_cglGetCurrentContext() == _context)
             {
-                _cglSetCurrentContext(saved);
+                if (_cglSetCurrentContext(saved.Context) != 0)
+                    throw new InvalidOperationException("Could not restore the previous CGL context.");
             }
         }
 
@@ -1902,9 +1893,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
 
             if (_cglGetCurrentContext() == _context)
             {
-                nint restore = _savedContext != _context ? _savedContext : 0;
-                _savedContext = 0;
-                _cglSetCurrentContext(restore);
+                _cglSetCurrentContext(0);
             }
             if (_context != 0)
             {
@@ -1939,7 +1928,6 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         private readonly nint _hwnd;
         private readonly nint _hdc;
         private readonly nint _hglrc;
-        private SavedWglState _savedState;
         private bool _disposed;
 
         public string ApiName => "WGL Core";
@@ -2240,28 +2228,15 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 if (share != 0 && coreRc == 0)
                     throw new PlatformNotSupportedException("WGL could not create a shared OpenGL 4.1+ context.");
 
-                nint finalRc;
+                if (!WglMakeCurrent(saved.Hdc, saved.Hglrc))
+                    throw new InvalidOperationException($"Could not restore the WGL context after probing (win32={Marshal.GetLastWin32Error()}).");
                 if (coreRc != 0)
                 {
-                    WglMakeCurrent(0, 0);
-                    WglDeleteContext(bootstrapRc);
-                    bootstrapRc = 0;
-                    finalRc = coreRc;
-                    coreRc = 0;
-                }
-                else
-                {
-                    WglMakeCurrent(0, 0);
-                    finalRc = bootstrapRc;
+                    if (!WglDeleteContext(bootstrapRc))
+                        throw new InvalidOperationException($"Could not delete the WGL probe context (win32={Marshal.GetLastWin32Error()}).");
                     bootstrapRc = 0;
                 }
-
-                if (saved.Hdc != 0 && saved.Hglrc != 0)
-                {
-                    WglMakeCurrent(saved.Hdc, saved.Hglrc);
-                }
-
-                return new WindowsWglContext(opengl32Lib, hwnd, hdc, finalRc);
+                return new WindowsWglContext(opengl32Lib, hwnd, hdc, coreRc != 0 ? coreRc : bootstrapRc);
             }
             catch
             {
@@ -2315,33 +2290,26 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             }
         }
 
-        public void MakeCurrent()
+        public bool IsCurrent => WglGetCurrentContext() == _hglrc && WglGetCurrentDC() == _hdc;
+
+        public NativeBinding MakeCurrent()
         {
-            _savedState = new SavedWglState(WglGetCurrentDC(), WglGetCurrentContext());
+            var saved = new NativeBinding(WglGetCurrentContext(), WglGetCurrentDC());
             if (!WglMakeCurrent(_hdc, _hglrc))
             {
-                var saved = _savedState;
-                _savedState = default;
-                if (saved.Hdc != 0 && saved.Hglrc != 0)
+                if (saved.Display != 0 && saved.Context != 0)
                 {
-                    WglMakeCurrent(saved.Hdc, saved.Hglrc);
+                    WglMakeCurrent(saved.Display, saved.Context);
                 }
                 throw new InvalidOperationException("wglMakeCurrent failed for offscreen WGL context.");
             }
+            return saved;
         }
 
-        public void ReleaseCurrent()
+        public void ReleaseCurrent(NativeBinding saved)
         {
-            var saved = _savedState;
-            _savedState = default;
-            if (WglGetCurrentContext() == _hglrc)
-            {
-                WglMakeCurrent(0, 0);
-            }
-            if (saved.Hdc != 0 && saved.Hglrc != 0)
-            {
-                WglMakeCurrent(saved.Hdc, saved.Hglrc);
-            }
+            if (!WglMakeCurrent(saved.Display, saved.Context))
+                throw new InvalidOperationException($"Could not restore the previous WGL context (win32={Marshal.GetLastWin32Error()}).");
         }
 
         public nint GetProcAddress(string name)
@@ -2362,8 +2330,6 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             }
             _disposed = true;
             bool wasCurrent = WglGetCurrentContext() == _hglrc;
-            var saved = _savedState;
-            _savedState = default;
             if (wasCurrent)
             {
                 WglMakeCurrent(0, 0);
@@ -2379,10 +2345,6 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             if (_hwnd != 0)
             {
                 DestroyHiddenWindow(_hwnd);
-            }
-            if (wasCurrent && saved.Hdc != 0 && saved.Hglrc != 0 && saved.Hglrc != _hglrc)
-            {
-                WglMakeCurrent(saved.Hdc, saved.Hglrc);
             }
         }
 

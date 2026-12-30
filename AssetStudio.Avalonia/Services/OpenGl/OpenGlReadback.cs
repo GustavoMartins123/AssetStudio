@@ -1,7 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 
 namespace AssetStudio.Avalonia.Services.OpenGl;
+
+internal readonly record struct OpenGlTransferMetrics(
+    long Queued, long Completed, long Discarded, long DirectReads, long CopiedBytes, int Pending, int PeakPending,
+    long ReservedBytes, double ReadMilliseconds, double PollMilliseconds, double CopyMilliseconds, double PeakAgeMilliseconds);
+
+internal readonly record struct OpenGlReadbackId(int Generation, long Sequence, int Width, int Height);
 
 internal sealed unsafe class OpenGlReadback(
     GlDispatchTable _gl, uint _readFbo, OpenGlResourceTable resources, OpenGlTextureUploader textures) : IDisposable
@@ -13,7 +20,74 @@ internal sealed unsafe class OpenGlReadback(
     internal const uint GL_ALREADY_SIGNALED = GlDispatchTable.GL_ALREADY_SIGNALED;
     internal const uint GL_TIMEOUT_EXPIRED = GlDispatchTable.GL_TIMEOUT_EXPIRED;
     internal const uint GL_CONDITION_SATISFIED = GlDispatchTable.GL_CONDITION_SATISFIED;
-    private const int PackRingSlotCount = 3;
+    private const uint PackBufferBinding = 0x88ED;
+    private const uint ReadFramebufferBinding = 0x8CAA;
+    private const uint PackSwapBytes = 0x0D00;
+    private const uint PackRowLength = 0x0D02;
+    private const uint PackSkipRows = 0x0D03;
+    private const uint PackSkipPixels = 0x0D04;
+    private const uint PackSkipImages = 0x806B;
+    private const uint PackImageHeight = 0x806C;
+
+    // glReadPixels interprets the pointer as a PBO offset whenever a pack buffer
+    // is bound. Inherited skips or pitch can also write beyond a managed span.
+    internal readonly ref struct PixelPackScope
+    {
+        private readonly GlDispatchTable _api;
+        private readonly int _buffer, _fbo, _alignment, _rowLength, _rows, _pixels, _swap, _images, _imageHeight;
+
+        internal PixelPackScope(GlDispatchTable api, bool layered = false)
+        {
+            _api = api;
+            _buffer = api.GetInteger(PackBufferBinding);
+            _fbo = api.GetInteger(ReadFramebufferBinding);
+            _alignment = api.GetInteger(GlDispatchTable.GL_PACK_ALIGNMENT);
+            _rowLength = api.GetInteger(PackRowLength);
+            _rows = api.GetInteger(PackSkipRows);
+            _pixels = api.GetInteger(PackSkipPixels);
+            _swap = api.GetInteger(PackSwapBytes);
+            _images = layered ? api.GetInteger(PackSkipImages) : 0;
+            _imageHeight = layered ? api.GetInteger(PackImageHeight) : 0;
+            if (_images != 0) api.PixelStorei(PackSkipImages, 0);
+            if (_imageHeight != 0) api.PixelStorei(PackImageHeight, 0);
+            if (_alignment != 1) api.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
+            if (_rowLength != 0) api.PixelStorei(PackRowLength, 0);
+            if (_rows != 0) api.PixelStorei(PackSkipRows, 0);
+            if (_pixels != 0) api.PixelStorei(PackSkipPixels, 0);
+            if (_swap != 0) api.PixelStorei(PackSwapBytes, 0);
+            if (_buffer != 0) api.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        }
+
+        public void Dispose()
+        {
+            _api.BindBuffer(GL_PIXEL_PACK_BUFFER, unchecked((uint)_buffer));
+            _api.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, unchecked((uint)_fbo));
+            if (_alignment != 1) _api.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, _alignment);
+            if (_rowLength != 0) _api.PixelStorei(PackRowLength, _rowLength);
+            if (_rows != 0) _api.PixelStorei(PackSkipRows, _rows);
+            if (_pixels != 0) _api.PixelStorei(PackSkipPixels, _pixels);
+            if (_swap != 0) _api.PixelStorei(PackSwapBytes, _swap);
+            if (_images != 0) _api.PixelStorei(PackSkipImages, _images);
+            if (_imageHeight != 0) _api.PixelStorei(PackImageHeight, _imageHeight);
+        }
+    }
+
+    private long _queued, _completed, _dropped, _syncReads, _transferredBytes, _readTicks, _pollTicks, _copyTicks, _ageTicks;
+    private int _highWater;
+    internal OpenGlTransferMetrics Metrics => new(
+        _queued, _completed, _dropped, _syncReads, _transferredBytes, _pendingQueue.Count, _highWater,
+        ReservedBytes, Milliseconds(_readTicks), Milliseconds(_pollTicks), Milliseconds(_copyTicks), Milliseconds(_ageTicks));
+
+    private static double Milliseconds(long ticks) => ticks * 1000d / Stopwatch.Frequency;
+
+    private void RequireCompleteFramebuffer()
+    {
+        uint status = _gl.CheckFramebufferStatus(GlDispatchTable.GL_READ_FRAMEBUFFER);
+        if (status != GlDispatchTable.GL_FRAMEBUFFER_COMPLETE)
+            throw new InvalidOperationException($"OpenGL read framebuffer {_readFbo} is incomplete (0x{status:X}).");
+    }
+
+    internal const int PackRingSlotCount = 3;
 
     private struct PackSlot
     {
@@ -21,6 +95,8 @@ internal sealed unsafe class OpenGlReadback(
         public nint Fence;
         public long Bytes;
         public long CapacityBytes;
+        public long QueuedAt;
+        public OpenGlReadbackId Id;
     }
 
     private readonly PackSlot[] _slots = new PackSlot[PackRingSlotCount];
@@ -61,8 +137,12 @@ internal sealed unsafe class OpenGlReadback(
         }
     }
 
-    internal bool TryQueuePresentationReadback(GpuTextureHandle source, int width, int height)
+    internal bool TryQueuePresentationReadback(GpuTextureHandle source, int width, int height) =>
+        TryQueuePresentationReadback(source, new(0, 0, width, height));
+
+    internal bool TryQueuePresentationReadback(GpuTextureHandle source, OpenGlReadbackId id)
     {
+        int width = id.Width, height = id.Height;
         if (_pendingQueue.Count >= PackRingSlotCount)
         {
             return false;
@@ -78,6 +158,9 @@ internal sealed unsafe class OpenGlReadback(
             throw new NotSupportedException(
                 $"Presentation readback requires an 8-bit 4-channel UNORM texture (got {tex.Desc.Format}).");
         }
+        if (width > tex.Desc.Width || height > tex.Desc.Height)
+            throw new ArgumentOutOfRangeException(nameof(id), "Readback exceeds the source texture.");
+        using var saved = new PixelPackScope(_gl);
         long bytes = checked((long)width * height * 4L);
         if (bytes > nint.MaxValue)
         {
@@ -132,7 +215,6 @@ internal sealed unsafe class OpenGlReadback(
         ref var slot = ref _slots[slotIndex];
         slot.Bytes = bytes;
 
-        int savedPackAlignment = _gl.GetInteger(GlDispatchTable.GL_PACK_ALIGNMENT);
         _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, slot.Buffer);
         _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, _readFbo);
         try
@@ -141,15 +223,29 @@ internal sealed unsafe class OpenGlReadback(
             _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
             AttachReadColorOrDepth(GlDispatchTable.GL_COLOR_ATTACHMENT0, tex);
             _gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
-            _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
+            RequireCompleteFramebuffer();
+            var profiler = resources.Profiler is { IsFinalCopy: true } current ? current : null;
+            profiler?.BeginTransfer(checked((int)bytes));
+            long start = Stopwatch.GetTimestamp();
             _gl.ReadPixels(0, 0, width, height, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_UNSIGNED_BYTE, null);
+            _readTicks += Stopwatch.GetTimestamp() - start;
+            profiler?.EndTransfer();
             _gl.CheckError("Queue scene pixels into PBO", bytes);
             nint fence = _gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             if (fence == 0)
             {
-                return false;
+                // The copy may still be queued. Retire the buffer name instead of
+                // letting another request overwrite storage without a fence.
+                _gl.DeleteBuffer(slot.Buffer);
+                slot = default;
+                _gl.CheckError("Create presentation PBO fence", bytes);
+                throw new InvalidOperationException("OpenGL could not fence the requested frame.");
             }
+            slot.Id = id;
+            slot.QueuedAt = Stopwatch.GetTimestamp();
             slot.Fence = fence;
+            _queued++;
+            _highWater = Math.Max(_highWater, _pendingQueue.Count + 1);
             _pendingQueue.Enqueue(slotIndex);
             _nextWriteSlot = (slotIndex + 1) % PackRingSlotCount;
             _gl.Flush();
@@ -157,10 +253,7 @@ internal sealed unsafe class OpenGlReadback(
         }
         finally
         {
-            _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, savedPackAlignment);
             _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
-            _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-            _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, 0);
         }
     }
 
@@ -187,74 +280,64 @@ internal sealed unsafe class OpenGlReadback(
         return -1;
     }
 
-    internal bool TryCompletePresentationReadbackInto(Span<byte> destination, ulong timeoutNanoseconds = 0)
+    internal bool TryCompletePresentationReadbackInto(Span<byte> destination, ulong timeoutNanoseconds = 0) =>
+        TryCollect(null, destination, false, timeoutNanoseconds, false, out _);
+
+    internal byte[]? TryCompletePresentationReadback(ulong timeoutNanoseconds = 0)
     {
-        if (_pendingQueue.Count == 0)
+        TryCollect(null, default, false, timeoutNanoseconds, true, out var pixels);
+        return pixels;
+    }
+
+    internal bool TryCollect(OpenGlReadbackId? expected, Span<byte> destination, bool discard, ulong timeoutNanoseconds,
+        bool allocate, out byte[]? pixels)
+    {
+        pixels = null;
+        if (!_pendingQueue.TryPeek(out int index)) return false;
+        ref var slot = ref _slots[index];
+        if (expected.HasValue && slot.Id != expected.Value)
+            throw new InvalidOperationException("OpenGL readback does not belong to the pending scene frame.");
+        if (discard)
         {
-            return false;
+            DiscardHead();
+            return true;
         }
-        int slotIndex = _pendingQueue.Peek();
-        ref var slot = ref _slots[slotIndex];
-        if (destination.Length < slot.Bytes)
-        {
+        if (!allocate && destination.Length < slot.Bytes)
             throw new ArgumentException($"Presentation readback requires {slot.Bytes} bytes.", nameof(destination));
-        }
-        uint flags = timeoutNanoseconds > 0 ? GL_SYNC_FLUSH_COMMANDS_BIT : 0u;
-        uint result = _gl.ClientWaitSync(slot.Fence, flags, timeoutNanoseconds);
-        if (result == GL_TIMEOUT_EXPIRED)
+
+        long start = Stopwatch.GetTimestamp();
+        uint result = _gl.ClientWaitSync(slot.Fence, timeoutNanoseconds > 0 ? GL_SYNC_FLUSH_COMMANDS_BIT : 0, timeoutNanoseconds);
+        long now = Stopwatch.GetTimestamp();
+        _pollTicks += now - start;
+        if (result == GL_TIMEOUT_EXPIRED) return false;
+        if (result != GL_ALREADY_SIGNALED && result != GL_CONDITION_SATISFIED)
         {
-            return false;
+            _gl.CheckError("Wait for scene PBO", slot.Bytes);
+            throw new InvalidOperationException($"OpenGL presentation fence failed (0x{result:X}).");
         }
+
         _pendingQueue.Dequeue();
+        _ageTicks = Math.Max(_ageTicks, now - slot.QueuedAt);
         try
         {
-            if (result != GL_ALREADY_SIGNALED && result != GL_CONDITION_SATISFIED)
+            if (allocate)
+                destination = pixels = GC.AllocateUninitializedArray<byte>(checked((int)slot.Bytes));
+            uint saved = unchecked((uint)_gl.GetInteger(PackBufferBinding));
+            try
             {
-                return false;
+                ReadBoundPresentPboInto(slot.Buffer, slot.Bytes, destination);
             }
-            ReadBoundPresentPboInto(slot.Buffer, slot.Bytes, destination);
+            finally
+            {
+                _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, saved);
+            }
+            _copyTicks += Stopwatch.GetTimestamp() - now;
+            _completed++;
+            _transferredBytes += slot.Bytes;
             return true;
         }
         finally
         {
-            _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-            _gl.DeleteSync(slot.Fence);
-            slot.Fence = 0;
-        }
-    }
-
-    internal byte[]? TryCompletePresentationReadback(ulong timeoutNanoseconds = 0)
-    {
-        if (_pendingQueue.Count == 0)
-        {
-            return null;
-        }
-        int slotIndex = _pendingQueue.Peek();
-        ref var slot = ref _slots[slotIndex];
-        uint flags = timeoutNanoseconds > 0 ? GL_SYNC_FLUSH_COMMANDS_BIT : 0u;
-        uint result = _gl.ClientWaitSync(slot.Fence, flags, timeoutNanoseconds);
-        if (result == GL_TIMEOUT_EXPIRED)
-        {
-            return null;
-        }
-        _pendingQueue.Dequeue();
-        try
-        {
-            if (result != GL_ALREADY_SIGNALED && result != GL_CONDITION_SATISFIED)
-            {
-                return null;
-            }
-            if (slot.Bytes > Array.MaxLength)
-            {
-                throw new OverflowException($"Presentation readback payload {slot.Bytes} exceeds supported array size.");
-            }
-            var pixels = GC.AllocateUninitializedArray<byte>((int)slot.Bytes);
-            ReadBoundPresentPboInto(slot.Buffer, slot.Bytes, pixels);
-            return pixels;
-        }
-        finally
-        {
-            _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
             _gl.DeleteSync(slot.Fence);
             slot.Fence = 0;
         }
@@ -272,16 +355,19 @@ internal sealed unsafe class OpenGlReadback(
 
     internal void CancelPendingPresentationReadback()
     {
-        while (_pendingQueue.Count > 0)
-        {
-            int idx = _pendingQueue.Dequeue();
-            nint fence = _slots[idx].Fence;
-            if (fence != 0)
-            {
-                _gl.DeleteSync(fence);
-                _slots[idx].Fence = 0;
-            }
-        }
+        while (_pendingQueue.Count > 0) DiscardHead();
+    }
+
+    private void DiscardHead()
+    {
+        // GL keeps the old storage alive for commands already issued. Retire
+        // the name instead of waiting on a canceled frame or reusing its PBO.
+        int index = _pendingQueue.Dequeue();
+        ref var slot = ref _slots[index];
+        _gl.DeleteSync(slot.Fence);
+        _gl.DeleteBuffer(slot.Buffer);
+        slot = default;
+        _dropped++;
     }
 
     internal long TrimReadback()
@@ -363,7 +449,7 @@ internal sealed unsafe class OpenGlReadback(
             _ => GlDispatchTable.GL_COLOR_ATTACHMENT0
         };
 
-        int savedPackAlignment = _gl.GetInteger(GlDispatchTable.GL_PACK_ALIGNMENT);
+        using var saved = new PixelPackScope(_gl);
         _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, _readFbo);
         try
         {
@@ -376,7 +462,8 @@ internal sealed unsafe class OpenGlReadback(
             }
             AttachReadColorOrDepth(attachment, tex);
             _gl.ReadBuffer(depth ? GlDispatchTable.GL_NONE : GlDispatchTable.GL_COLOR_ATTACHMENT0);
-            _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
+            RequireCompleteFramebuffer();
+            _syncReads++;
             var profiler = resources.Profiler is { IsFinalCopy: true } current ? current : null;
             long readStart = 0;
             if (profiler != null)
@@ -398,14 +485,12 @@ internal sealed unsafe class OpenGlReadback(
         }
         finally
         {
-            _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, savedPackAlignment);
             _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, attachment, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
             _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
             if (depth)
             {
                 _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
             }
-            _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, 0);
         }
     }
 

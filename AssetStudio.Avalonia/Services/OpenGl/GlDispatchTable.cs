@@ -75,7 +75,13 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal const uint GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT = 0x8A34;
 
     // Pixel store
+    internal const uint GL_PIXEL_UNPACK_BUFFER = 0x88EC;
+    internal const uint GL_PIXEL_UNPACK_BUFFER_BINDING = 0x88EF;
+    internal const uint GL_UNPACK_SWAP_BYTES = 0x0CF0;
     internal const uint GL_UNPACK_ROW_LENGTH = 0x0CF2;
+    internal const uint GL_UNPACK_SKIP_ROWS = 0x0CF3;
+    internal const uint GL_UNPACK_SKIP_PIXELS = 0x0CF4;
+    internal const uint GL_UNPACK_SKIP_IMAGES = 0x806D;
     internal const uint GL_UNPACK_ALIGNMENT = 0x0CF5;
     internal const uint GL_PACK_ALIGNMENT = 0x0D05;
     internal const uint GL_UNPACK_IMAGE_HEIGHT = 0x806E;
@@ -330,6 +336,9 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal readonly delegate* unmanaged<uint, byte*> GetString;
     internal readonly delegate* unmanaged<uint, uint, byte*> GetStringi;
     internal readonly delegate* unmanaged<uint, int*, void> GetIntegerv;
+    private readonly delegate* unmanaged<uint, uint, int*, void> _getIntegeri;
+    internal bool SupportsIndexedQueries => _getIntegeri != null;
+    internal bool SupportsStorageBlockBindings => _getProgramResourceIndex != null && _shaderStorageBlockBinding != null;
     internal readonly delegate* unmanaged<uint, uint, uint, int, int*, void> GetInternalformativ;
     internal readonly delegate* unmanaged<uint, void> Enable;
     internal readonly delegate* unmanaged<uint, void> Disable;
@@ -500,6 +509,7 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
         GetString = (delegate* unmanaged<uint, byte*>)LoadRequired("glGetString");
         GetStringi = (delegate* unmanaged<uint, uint, byte*>)LoadRequired("glGetStringi");
         GetIntegerv = (delegate* unmanaged<uint, int*, void>)LoadRequired("glGetIntegerv");
+        _getIntegeri = (delegate* unmanaged<uint, uint, int*, void>)LoadOptional("glGetIntegeri_v");
         GetInternalformativ = (delegate* unmanaged<uint, uint, uint, int, int*, void>)LoadOptional("glGetInternalformativ");
         Enable = (delegate* unmanaged<uint, void>)LoadRequired("glEnable");
         Disable = (delegate* unmanaged<uint, void>)LoadRequired("glDisable");
@@ -680,6 +690,14 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     {
         byte* ptr = GetStringi(GL_EXTENSIONS, index);
         return ptr == null ? string.Empty : Marshal.PtrToStringUTF8((nint)ptr) ?? string.Empty;
+    }
+
+    internal int GetIndexedInteger(uint name, uint index)
+    {
+        if (_getIntegeri == null) throw new NotSupportedException("glGetIntegeri_v is unavailable.");
+        int value = 0;
+        _getIntegeri(name, index, &value);
+        return value;
     }
 
     internal int GetInteger(uint pname)

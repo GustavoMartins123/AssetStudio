@@ -12,12 +12,12 @@ internal sealed partial class ShaderPreviewRendererFactory
     {
         using var context = OpenGlOffscreenContext.Create();
         var caps = context.Capabilities;
-        if (!caps.SupportsGl41)
+        if (!caps.SupportsGl41 || caps.Profile?.Desktop != true)
             return ShaderPreviewBackendSupport.Unavailable;
         return caps.IsSoftwareRenderer
             ? ShaderPreviewBackendSupport.Software
             : ShaderPreviewBackendSupport.HardwarePresentation;
-    });
+    }, System.Threading.LazyThreadSafetyMode.PublicationOnly);
 
     static partial void RegisterBuiltInBackends()
     {
