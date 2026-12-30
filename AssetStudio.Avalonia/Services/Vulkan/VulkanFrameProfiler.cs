@@ -7,12 +7,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
 {
     internal VulkanContext ProfilingContext => _context;
     internal float TimestampPeriod => _limits.TimestampPeriod;
+    internal bool IsInRenderPass => _inRenderPass;
 
-    internal nint GetTimestampCommandBuffer()
-    {
-        EndActiveRenderPass();
-        return EnsureBatchRecording();
-    }
+    internal nint GetTimestampCommandBuffer() => EnsureBatchRecording();
+
+    internal void EndRenderPassForLegacyQueryReset() => EndActiveRenderPass();
 }
 
 internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
@@ -20,6 +19,8 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
     private const int TimestampCount = 5;
     private readonly VulkanPreviewDevice _device;
     private readonly VulkanContext _context;
+    private readonly bool _useHostQueryReset;
+    private readonly bool _useWriteTimestamp2;
     private readonly ulong _timestampMask;
     private readonly double _millisecondsPerTick;
     private readonly ulong[] _pools = new ulong[VulkanContext.CommandRingSlots];
@@ -48,6 +49,8 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
     {
         _device = device;
         _context = device.ProfilingContext;
+        _useHostQueryReset = _context.Capabilities.SupportsHostQueryReset && _context.Api.ResetQueryPool != null;
+        _useWriteTimestamp2 = _context.Capabilities.SupportsSynchronization2 && _context.Api.CmdWriteTimestamp2 != null;
         uint bits = _context.TimestampValidBits;
         float period = device.TimestampPeriod;
         if (bits is 0 or > 64 || !float.IsFinite(period) || period <= 0)
@@ -86,25 +89,60 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
         if (index == 0)
         {
             int slot = _context.ActiveCommandSlot;
+            ulong currentBatchSeq = _device.CurrentBatchSequence;
             if (_slotPending[slot])
             {
-                _ = TryReadSlot(slot, _lastValidMilliseconds, out bool readOk);
-                if (readOk)
+                if (_slotBatchSeq[slot] == currentBatchSeq)
                 {
-                    _hasLastValid = true;
+                    _device.FlushPendingCommands();
+                    cmd = _device.GetTimestampCommandBuffer();
+                    slot = _context.ActiveCommandSlot;
+                    currentBatchSeq = _device.CurrentBatchSequence;
+                }
+                if (_slotPending[slot] && _slotBatchSeq[slot] != 0 && _slotBatchSeq[slot] != currentBatchSeq)
+                {
+                    _context.WaitForBatchSequence(_slotBatchSeq[slot]);
+                }
+                if (_slotPending[slot])
+                {
+                    _ = TryReadSlot(slot, _lastValidMilliseconds, out bool readOk);
+                    if (readOk)
+                    {
+                        _hasLastValid = true;
+                    }
                 }
             }
-            _context.Api.CmdResetQueryPool(cmd, _pools[slot], 0, TimestampCount);
+            if (_useHostQueryReset)
+            {
+                _context.Api.ResetQueryPool(_context.Device, _pools[slot], 0, TimestampCount);
+            }
+            else
+            {
+                if (_device.IsInRenderPass)
+                {
+                    _device.EndRenderPassForLegacyQueryReset();
+                }
+                _context.Api.CmdResetQueryPool(cmd, _pools[slot], 0, TimestampCount);
+            }
             _activeSlot = slot;
             _slotPending[slot] = true;
-            _slotBatchSeq[slot] = _device.CurrentBatchSequence;
+            _slotBatchSeq[slot] = currentBatchSeq;
             _pending = true;
         }
         if ((uint)_activeSlot >= (uint)_pools.Length || _pools[_activeSlot] == 0)
         {
             throw new InvalidOperationException("GPU timestamp query pool slot is not active.");
         }
-        _context.Api.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, _pools[_activeSlot], (uint)index);
+        if (_useWriteTimestamp2)
+        {
+            ulong stage = index == 0 ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+            _context.Api.CmdWriteTimestamp2(cmd, stage, _pools[_activeSlot], (uint)index);
+        }
+        else
+        {
+            uint stage = index == 0 ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+            _context.Api.CmdWriteTimestamp(cmd, stage, _pools[_activeSlot], (uint)index);
+        }
     }
 
     protected override void ReadTimestamps(Span<double> milliseconds)

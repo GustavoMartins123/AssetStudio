@@ -307,7 +307,10 @@ internal sealed record PreviewNativeShaderStage(
     byte[] Bytecode,
     string EntryPoint = "main",
     int RuntimeTextureCount = 0,
-    IReadOnlyList<PreviewSpecializationConstantOverride>? SpecializationConstants = null);
+    IReadOnlyList<PreviewSpecializationConstantOverride>? SpecializationConstants = null)
+{
+    public bool IsEngineInternal { get; init; }
+}
 
 internal enum PreviewVertexAttributeFormat
 {
@@ -645,6 +648,16 @@ internal sealed record PreviewDeviceCapabilities(
 {
     public bool SupportsMultiDrawIndirect => MaxMultiDrawIndirectCount > 1;
     public bool SupportsBindlessTextures => MaxBindlessTextures > 0;
+    public bool SupportsDrawIndirectFirstInstance { get; init; }
+    public bool SupportsNativeTexelBuffers { get; init; }
+    public bool SupportsPushConstants { get; init; }
+    public bool SupportsGlobalBindlessHeap { get; init; }
+    public bool SupportsDynamicRendering { get; init; }
+    public bool SupportsSynchronization2 { get; init; }
+    public bool SupportsTimelineSemaphore { get; init; }
+    public bool SupportsDedicatedAsyncCompute { get; init; }
+    public bool SupportsDedicatedTransferQueue { get; init; }
+    public bool SupportsExtendedDynamicState { get; init; }
 }
 
 internal readonly record struct GpuBufferHandle(int Id)
@@ -1105,6 +1118,111 @@ internal interface IShaderPreviewDevice : IDisposable
     void TagTextureCategory(GpuTextureHandle texture, GpuMemoryCategory category) { }
     void RegisterOomEvictionCallback(Func<long, long>? callback) { }
     void PollDeferredDestructions() { }
+    void SubmitOffscreenFrame() { }
+    void ReleaseReadback() { }
+    long QueryAllocatedDeviceBytes() => CaptureDetailedMemoryMetrics().TotalTrackedDeviceBytes;
+    void UpdateIndirectArgumentsBufferRange(GpuIndirectBufferHandle argsBuffer, int commandOffset, ReadOnlySpan<uint> data, bool noOverwrite) =>
+        throw new NotSupportedException($"{BackendName} does not support indirect argument range updates.");
+    void MarkIndirectArgumentsWritten(GpuIndirectBufferHandle argsBuffer, int commandCount) { }
+    GpuGraphicsPipelineHandle CreatePretranslatedGraphicsPipeline(
+        PreviewGraphicsPipelineDesc desc,
+        byte[] vertexSpirV,
+        byte[] pixelSpirV,
+        int runtimeTextureCount = 0) =>
+        throw new NotSupportedException($"{BackendName} does not support pretranslated SPIR-V pipelines.");
+    void SetPushConstants(ReadOnlySpan<byte> data, int byteOffset = 0) { }
+}
+
+internal interface IZeroCopyPresentDevice
+{
+    GpuTextureHandle CreateExportablePresentTexture(
+        int width,
+        int height,
+        PreviewTextureFormat format = PreviewTextureFormat.Rgba8Unorm,
+        PreviewZeroCopyHandleType? handleTypeOverride = null);
+    void SetSharedTextureExternalSemaphoreSync(GpuTextureHandle handle, bool enabled);
+    void WaitForSharedTextureConsumer(GpuTextureHandle handle);
+}
+
+internal readonly record struct PreviewComputeQueueTopology(
+    uint GraphicsQueueFamilyIndex,
+    uint? DedicatedComputeQueueFamilyIndex,
+    bool HasAsyncComputeQueueOnDevice,
+    uint TotalQueueFamilies,
+    uint ComputeCapableQueueCount)
+{
+    internal bool HasIndependentComputeFamily => DedicatedComputeQueueFamilyIndex.HasValue;
+    internal bool HasDedicatedComputeQueue => HasIndependentComputeFamily || HasAsyncComputeQueueOnDevice;
+    internal bool CanUseAsyncComputeSubmission => HasAsyncComputeQueueOnDevice;
+    internal uint EffectiveComputeQueueFamilyIndex => DedicatedComputeQueueFamilyIndex ?? GraphicsQueueFamilyIndex;
+    internal bool RequiresQueueFamilyOwnershipTransfer =>
+        HasIndependentComputeFamily
+        && DedicatedComputeQueueFamilyIndex!.Value != GraphicsQueueFamilyIndex
+        && CanUseAsyncComputeSubmission;
+}
+
+internal readonly record struct PreviewPlannedQueueBarrier(
+    int ProducerPassIndex,
+    int ConsumerPassIndex,
+    bool IsBuffer,
+    int ResourceIndex,
+    int MipLevel,
+    uint SrcStageMask,
+    uint DstStageMask,
+    uint SrcAccessMask,
+    uint DstAccessMask,
+    uint OldLayout,
+    uint NewLayout,
+    uint SrcQueueFamilyIndex,
+    uint DstQueueFamilyIndex,
+    bool IsExecutionOnly,
+    bool IsQueueOwnershipRelease,
+    bool IsQueueOwnershipAcquire);
+
+internal readonly record struct PreviewPlannedSemaphoreHandoff(
+    int SignalPassIndex,
+    int WaitPassIndex,
+    Scene3DGraphSyncPointKind Kind,
+    uint SignalQueueFamily,
+    uint WaitQueueFamily,
+    uint WaitDstStageMask,
+    int SemaphoreId);
+
+internal readonly record struct PreviewPlannedSemaphoreWait(
+    int SemaphoreId,
+    uint WaitDstStageMask);
+
+internal readonly record struct PreviewPlannedQueueBatch(
+    int BatchIndex,
+    bool IsAsyncComputeQueue,
+    uint QueueFamilyIndex,
+    int FirstPassIndex,
+    int LastPassIndex,
+    int PassCount,
+    int WaitSemaphoreId,
+    uint WaitDstStageMask,
+    int SignalSemaphoreId,
+    int WaitSemaphoreStart = 0,
+    int WaitSemaphoreCount = 0,
+    int SignalSemaphoreStart = 0,
+    int SignalSemaphoreCount = 0);
+
+internal sealed record PreviewAsyncComputeSubmissionPlan(
+    PreviewComputeQueueTopology Topology,
+    bool UsesAsyncComputeQueue,
+    bool UsesQueueFamilyOwnershipTransfer,
+    bool FellBackToSingleQueue,
+    IReadOnlyList<PreviewPlannedQueueBarrier> Barriers,
+    IReadOnlyList<PreviewPlannedSemaphoreHandoff> SemaphoreHandoffs,
+    IReadOnlyList<PreviewPlannedQueueBatch> QueueBatches,
+    IReadOnlyList<PreviewPlannedSemaphoreWait> BatchWaitSemaphores,
+    IReadOnlyList<int> BatchSignalSemaphores);
+
+internal interface IAsyncComputePlanDevice
+{
+    PreviewComputeQueueTopology QueryComputeQueueTopology();
+    void SubmitComputePlan(PreviewAsyncComputeSubmissionPlan plan) =>
+        throw new NotSupportedException("Planned async compute submission is not supported by this backend.");
 }
 
 internal static class ShaderPreviewDeviceExtensions

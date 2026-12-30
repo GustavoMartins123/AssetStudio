@@ -19,8 +19,6 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
     internal sealed class VulkanPresentDeferredTimeoutException(string message, Exception innerException)
         : TimeoutException(message, innerException);
 
-    private static readonly TimeSpan CompositorOperationTimeout = TimeSpan.FromSeconds(2);
-
     private readonly Control? _owner;
     private readonly Func<(double Width, double Height)>? _boundsProvider;
     private readonly Func<double>? _renderScalingProvider;
@@ -28,7 +26,6 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
     private readonly VulkanCompositionImports _imports = new();
     private readonly SemaphoreSlim _presentGate = new(1, 1);
     private readonly object _gateSync = new();
-    private readonly Dictionary<int, Task> _timedOutSlotImports = new();
     private int _gateUsers;
     private bool _gateDisposed;
     private Task? _disposal;
@@ -218,19 +215,17 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
     {
         long startEpoch = _visibilityEpoch;
         bool signaled = false;
-        bool deferCompletion = false;
         bool entered = false;
         bool gateAcquired = false;
         List<VulkanCompositionImports.SlotImportCache>? detachedStale = null;
         try
         {
             if (IsStale(startEpoch, isCurrent, isSuperseded)) return false;
-            if (HasTimedOutSlotImport(packet.SlotIndex)) return false;
             if (!TryAcquireGateUser()) return false;
             gateAcquired = true;
             await _presentGate.WaitAsync().ConfigureAwait(true);
             entered = true;
-            if (IsStale(startEpoch, isCurrent, isSuperseded) || HasTimedOutSlotImport(packet.SlotIndex)) return false;
+            if (IsStale(startEpoch, isCurrent, isSuperseded)) return false;
 
             if (!IsReady || packet is not { IsZeroCopy: true, UsesExternalSemaphores: true } || packet.GenerationId == 0)
                 throw new InvalidOperationException("The Vulkan composition surface is unavailable.");
@@ -240,30 +235,7 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
             if (!entry.Matches(packet.GenerationId, packet.Width, packet.Height))
             {
                 detachedStale = _imports.DetachStale(packet);
-                var importValueTask = _imports.ImportAsync(backend, packet, source);
-                if (importValueTask.IsCompletedSuccessfully)
-                {
-                    entry = importValueTask.Result;
-                }
-                else
-                {
-                    var importTask = importValueTask.AsTask();
-                    try
-                    {
-                        entry = await importTask.WaitAsync(CompositorOperationTimeout).ConfigureAwait(true);
-                    }
-                    catch (TimeoutException ex)
-                    {
-                        deferCompletion = true;
-                        SetTimedOutSlotImport(packet.SlotIndex, importTask);
-                        AsyncTaskObserver.Observe(
-                            RetireTimedOutImportAsync(importTask, packet, source),
-                            "RetireTimedOutVulkanImport");
-                        string msg = $"VulkanCompositionSurface import timed out after {CompositorOperationTimeout.TotalSeconds:F1}s: {ex.Message}";
-                        Logger.Warning(msg);
-                        throw new VulkanPresentDeferredTimeoutException(msg, ex);
-                    }
-                }
+                entry = await _imports.ImportAsync(backend, packet, source).ConfigureAwait(true);
                 if (IsStale(startEpoch, isCurrent, isSuperseded)) return false;
             }
 
@@ -276,35 +248,14 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
             }
             _presentedRenderScaling = GetCurrentRenderScaling();
             Resize();
-            Task updateTask = Task.CompletedTask;
             try
             {
-                updateTask = backend.UpdateWithSemaphoresAsync(entry.Image!, entry.Ready!, entry.Complete!);
-                await updateTask.WaitAsync(CompositorOperationTimeout).ConfigureAwait(true);
+                await backend.UpdateWithSemaphoresAsync(entry.Image!, entry.Ready!, entry.Complete!).ConfigureAwait(true);
                 signaled = true;
-            }
-            catch (TimeoutException ex)
-            {
-                deferCompletion = true;
-                var detachedTimedOut = DetachMatchingSlot(packet, entry, ref detachedStale);
-                AsyncTaskObserver.Observe(
-                    RetireTimedOutUpdateAsync(updateTask, detachedTimedOut, packet, source),
-                    "RetireTimedOutVulkanUpdate");
-                string msg = $"VulkanCompositionSurface semaphore update timed out after {CompositorOperationTimeout.TotalSeconds:F1}s: {ex.Message}";
-                Logger.Warning(msg);
-                throw new VulkanPresentDeferredTimeoutException(msg, ex);
             }
             catch
             {
-                var releaseTask = _imports.ReleaseSlotAsync(packet.SlotIndex);
-                try
-                {
-                    await releaseTask.WaitAsync(CompositorOperationTimeout).ConfigureAwait(true);
-                }
-                catch (TimeoutException)
-                {
-                    AsyncTaskObserver.Observe(releaseTask, "TimedOutVulkanReleaseSlot");
-                }
+                await _imports.ReleaseSlotAsync(packet.SlotIndex).ConfigureAwait(true);
                 throw;
             }
 
@@ -318,10 +269,7 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
         {
             try
             {
-                if (!deferCompletion)
-                {
-                    await source.CompleteAsync(packet, signaled).ConfigureAwait(true);
-                }
+                await source.CompleteAsync(packet, signaled).ConfigureAwait(true);
             }
             finally
             {
@@ -335,164 +283,6 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
                     if (entered) _presentGate.Release();
                     if (gateAcquired) ReleaseGateUser();
                 }
-            }
-        }
-    }
-
-    private List<VulkanCompositionImports.SlotImportCache>? DetachMatchingSlot(
-        in VulkanZeroCopyFramePacket packet,
-        in VulkanCompositionImports.SlotImportCache entry,
-        ref List<VulkanCompositionImports.SlotImportCache>? otherStale)
-    {
-        var detached = _imports.DetachStale(packet);
-        if (detached == null)
-        {
-            return null;
-        }
-
-        List<VulkanCompositionImports.SlotImportCache>? matching = null;
-        for (int i = 0; i < detached.Count; i++)
-        {
-            var slot = detached[i];
-            if (slot.GenerationId == entry.GenerationId && slot.Width == entry.Width && slot.Height == entry.Height)
-            {
-                matching ??= new List<VulkanCompositionImports.SlotImportCache>(1);
-                matching.Add(slot);
-            }
-            else
-            {
-                otherStale ??= new List<VulkanCompositionImports.SlotImportCache>(2);
-                otherStale.Add(slot);
-            }
-        }
-        return matching;
-    }
-
-    private async Task RetireTimedOutUpdateAsync(
-        Task updateTask,
-        List<VulkanCompositionImports.SlotImportCache>? timedOutEntries,
-        VulkanZeroCopyFramePacket packet,
-        VulkanPresentationSource source)
-    {
-        bool completedSuccessfully = false;
-        try
-        {
-            await updateTask.ConfigureAwait(true);
-            completedSuccessfully = true;
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            Logger.Warning($"Timed-out VulkanCompositionSurface semaphore update later faulted: {ex.Message}");
-        }
-        finally
-        {
-            try
-            {
-                if (timedOutEntries is { Count: > 0 })
-                {
-                    _imports.ScheduleStaleDisposals(timedOutEntries);
-                }
-            }
-            finally
-            {
-                await source.CompleteAsync(packet, completedSuccessfully).ConfigureAwait(true);
-            }
-        }
-    }
-
-    private async Task RetireTimedOutImportAsync(
-        Task<VulkanCompositionImports.SlotImportCache> importTask,
-        VulkanZeroCopyFramePacket packet,
-        VulkanPresentationSource source)
-    {
-        VulkanCompositionImports.SlotImportCache orphaned = default;
-        bool importSucceeded = false;
-        try
-        {
-            orphaned = await importTask.ConfigureAwait(true);
-            importSucceeded = true;
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            Logger.Warning($"Timed-out VulkanCompositionSurface import later faulted: {ex.Message}");
-        }
-        finally
-        {
-            try
-            {
-                if (importSucceeded && orphaned.HasAny)
-                {
-                    if (TryAcquireGateUser(allowDisposed: true))
-                    {
-                        bool entered = false;
-                        try
-                        {
-                            await _presentGate.WaitAsync().ConfigureAwait(true);
-                            entered = true;
-                            var current = _imports.Lookup(packet);
-                            if (current.Matches(orphaned.GenerationId, orphaned.Width, orphaned.Height))
-                            {
-                                List<VulkanCompositionImports.SlotImportCache>? otherStale = null;
-                                var matching = DetachMatchingSlot(packet, orphaned, ref otherStale);
-                                if (matching is { Count: > 0 }) _imports.ScheduleStaleDisposals(matching);
-                                if (otherStale is { Count: > 0 }) _imports.ScheduleStaleDisposals(otherStale);
-                            }
-                        }
-                        finally
-                        {
-                            if (entered) _presentGate.Release();
-                            ReleaseGateUser();
-                        }
-                    }
-                    else
-                    {
-                        _imports.ScheduleStaleDisposals([orphaned]);
-                    }
-                }
-            }
-            finally
-            {
-                try
-                {
-                    await source.CompleteAsync(packet, signaled: false).ConfigureAwait(true);
-                }
-                finally
-                {
-                    RemoveTimedOutSlotImport(packet.SlotIndex, importTask);
-                }
-            }
-        }
-    }
-
-    private bool HasTimedOutSlotImport(int slotIndex)
-    {
-        lock (_gateSync)
-        {
-            return _timedOutSlotImports.ContainsKey(slotIndex);
-        }
-    }
-
-    private void SetTimedOutSlotImport(int slotIndex, Task importTask)
-    {
-        lock (_gateSync)
-        {
-            _timedOutSlotImports[slotIndex] = importTask;
-        }
-    }
-
-    private void RemoveTimedOutSlotImport(int slotIndex, Task importTask)
-    {
-        lock (_gateSync)
-        {
-            if (_timedOutSlotImports.TryGetValue(slotIndex, out var active) && ReferenceEquals(active, importTask))
-            {
-                _timedOutSlotImports.Remove(slotIndex);
             }
         }
     }

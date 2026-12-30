@@ -79,7 +79,7 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
     {
         Enqueued++;
         bool inUse = (batch.IsOpen && entry.LastUsedBatchSeq == batch.Sequence)
-            || context.IsBatchSeqInFlight(entry.LastUsedBatchSeq);
+            || context.IsTimelineSequenceInFlight(entry.LastUsedBatchSeq);
         if (!inUse)
         {
             ExecuteDeferredDestroy(in entry);
@@ -96,13 +96,14 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
         {
             return;
         }
+        ulong completedSeq = forceAll ? ulong.MaxValue : context.CompletedGraphicsSequence;
         int write = 0;
         for (int i = 0; i < _deferredDestroys.Count; i++)
         {
             var entry = _deferredDestroys[i];
             bool inUse = !forceAll && (
                 (batch.IsOpen && entry.LastUsedBatchSeq == batch.Sequence) ||
-                context.IsBatchSeqInFlight(entry.LastUsedBatchSeq));
+                (entry.LastUsedBatchSeq > completedSeq && context.IsBatchSeqInFlight(entry.LastUsedBatchSeq)));
             if (inUse)
             {
                 _deferredDestroys[write++] = entry;

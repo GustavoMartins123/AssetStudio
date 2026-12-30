@@ -152,6 +152,86 @@ internal sealed class VulkanAsyncComputeSubmissionPlan
         }
         _batchSignalSemaphores.Add(semaphoreId);
     }
+
+    internal static VulkanAsyncComputeSubmissionPlan FromPreviewPlan(PreviewAsyncComputeSubmissionPlan preview)
+    {
+        ArgumentNullException.ThrowIfNull(preview);
+        var topo = new VulkanComputeQueueTopology(
+            preview.Topology.GraphicsQueueFamilyIndex,
+            preview.Topology.DedicatedComputeQueueFamilyIndex,
+            preview.Topology.HasAsyncComputeQueueOnDevice,
+            preview.Topology.TotalQueueFamilies,
+            preview.Topology.ComputeCapableQueueCount);
+        var plan = new VulkanAsyncComputeSubmissionPlan();
+        plan.Reset(topo, preview.UsesAsyncComputeQueue, preview.UsesQueueFamilyOwnershipTransfer, preview.FellBackToSingleQueue);
+
+        for (int i = 0; i < preview.Barriers.Count; i++)
+        {
+            var b = preview.Barriers[i];
+            plan.AddBarrier(new VulkanPlannedPipelineBarrier(
+                b.ProducerPassIndex,
+                b.ConsumerPassIndex,
+                b.IsBuffer,
+                b.ResourceIndex,
+                b.MipLevel,
+                b.SrcStageMask,
+                b.DstStageMask,
+                b.SrcAccessMask,
+                b.DstAccessMask,
+                b.OldLayout,
+                b.NewLayout,
+                b.SrcQueueFamilyIndex,
+                b.DstQueueFamilyIndex,
+                b.IsExecutionOnly,
+                b.IsQueueOwnershipRelease,
+                b.IsQueueOwnershipAcquire));
+        }
+
+        for (int i = 0; i < preview.SemaphoreHandoffs.Count; i++)
+        {
+            var s = preview.SemaphoreHandoffs[i];
+            plan.AddSemaphoreHandoff(new VulkanPlannedSemaphoreHandoff(
+                s.SignalPassIndex,
+                s.WaitPassIndex,
+                s.Kind,
+                s.SignalQueueFamily,
+                s.WaitQueueFamily,
+                s.WaitDstStageMask,
+                s.SemaphoreId));
+        }
+
+        for (int i = 0; i < preview.BatchWaitSemaphores.Count; i++)
+        {
+            var w = preview.BatchWaitSemaphores[i];
+            plan._batchWaitSemaphores.Add(new VulkanPlannedSemaphoreWait(w.SemaphoreId, w.WaitDstStageMask));
+        }
+
+        for (int i = 0; i < preview.BatchSignalSemaphores.Count; i++)
+        {
+            plan._batchSignalSemaphores.Add(preview.BatchSignalSemaphores[i]);
+        }
+
+        for (int i = 0; i < preview.QueueBatches.Count; i++)
+        {
+            var qb = preview.QueueBatches[i];
+            plan.AddQueueBatch(new VulkanPlannedQueueBatch(
+                qb.BatchIndex,
+                qb.IsAsyncComputeQueue,
+                qb.QueueFamilyIndex,
+                qb.FirstPassIndex,
+                qb.LastPassIndex,
+                qb.PassCount,
+                qb.WaitSemaphoreId,
+                qb.WaitDstStageMask,
+                qb.SignalSemaphoreId,
+                qb.WaitSemaphoreStart,
+                qb.WaitSemaphoreCount,
+                qb.SignalSemaphoreStart,
+                qb.SignalSemaphoreCount));
+        }
+
+        return plan;
+    }
 }
 
 internal static unsafe class VulkanComputeBarrierPlanner
@@ -572,12 +652,19 @@ internal static unsafe class VulkanComputeBarrierPlanner
         uint imageAspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
         uint baseMipLevel = 0u,
         uint levelCount = 1u,
-        uint layerCount = 1u)
+        uint layerCount = 1u,
+        bool useSync2 = false)
     {
         ArgumentNullException.ThrowIfNull(api);
         if (commandBuffer == 0)
         {
             throw new ArgumentException("Command buffer handle must be non-zero.", nameof(commandBuffer));
+        }
+
+        if (useSync2 && api.CmdPipelineBarrier2 != null)
+        {
+            EmitBarrier2ToCommandBuffer(api, commandBuffer, in barrier, bufferOrImageHandle, imageAspectMask, baseMipLevel, levelCount, layerCount);
+            return;
         }
 
         if (barrier.IsExecutionOnly)
@@ -644,6 +731,102 @@ internal static unsafe class VulkanComputeBarrierPlanner
             0u, null,
             0u, null,
             1u, &imgBarrier);
+    }
+
+    internal static void EmitBarrier2ToCommandBuffer(
+        DeviceDispatch api,
+        nint commandBuffer,
+        in VulkanPlannedPipelineBarrier barrier,
+        ulong bufferOrImageHandle,
+        uint imageAspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+        uint baseMipLevel = 0u,
+        uint levelCount = 1u,
+        uint layerCount = 1u)
+    {
+        ArgumentNullException.ThrowIfNull(api);
+        if (commandBuffer == 0)
+        {
+            throw new ArgumentException("Command buffer handle must be non-zero.", nameof(commandBuffer));
+        }
+
+        ulong srcStage2 = barrier.IsQueueOwnershipAcquire ? VK_PIPELINE_STAGE_2_NONE : (ulong)barrier.SrcStageMask;
+        ulong dstStage2 = barrier.IsQueueOwnershipRelease ? VK_PIPELINE_STAGE_2_NONE : (ulong)barrier.DstStageMask;
+        ulong srcAccess2 = barrier.IsQueueOwnershipAcquire ? VK_ACCESS_2_NONE : (ulong)barrier.SrcAccessMask;
+        ulong dstAccess2 = barrier.IsQueueOwnershipRelease ? VK_ACCESS_2_NONE : (ulong)barrier.DstAccessMask;
+
+        if (barrier.IsExecutionOnly)
+        {
+            var memBarrier = new VkMemoryBarrier2
+            {
+                SType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                SrcStageMask = srcStage2,
+                SrcAccessMask = VK_ACCESS_2_NONE,
+                DstStageMask = dstStage2,
+                DstAccessMask = VK_ACCESS_2_NONE
+            };
+            var depInfo = new VkDependencyInfo
+            {
+                SType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                MemoryBarrierCount = 1u,
+                PMemoryBarriers = &memBarrier
+            };
+            api.CmdPipelineBarrier2(commandBuffer, &depInfo);
+            return;
+        }
+
+        if (barrier.IsBuffer)
+        {
+            var bufBarrier = new VkBufferMemoryBarrier2
+            {
+                SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                SrcStageMask = srcStage2,
+                SrcAccessMask = srcAccess2,
+                DstStageMask = dstStage2,
+                DstAccessMask = dstAccess2,
+                SrcQueueFamilyIndex = barrier.SrcQueueFamilyIndex,
+                DstQueueFamilyIndex = barrier.DstQueueFamilyIndex,
+                Buffer = bufferOrImageHandle,
+                Offset = 0UL,
+                Size = VK_WHOLE_SIZE
+            };
+            var depInfo = new VkDependencyInfo
+            {
+                SType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                BufferMemoryBarrierCount = 1u,
+                PBufferMemoryBarriers = &bufBarrier
+            };
+            api.CmdPipelineBarrier2(commandBuffer, &depInfo);
+            return;
+        }
+
+        var imgBarrier = new VkImageMemoryBarrier2
+        {
+            SType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            SrcStageMask = srcStage2,
+            SrcAccessMask = srcAccess2,
+            DstStageMask = dstStage2,
+            DstAccessMask = dstAccess2,
+            OldLayout = barrier.OldLayout,
+            NewLayout = barrier.NewLayout,
+            SrcQueueFamilyIndex = barrier.SrcQueueFamilyIndex,
+            DstQueueFamilyIndex = barrier.DstQueueFamilyIndex,
+            Image = bufferOrImageHandle,
+            SubresourceRange = new VkImageSubresourceRange
+            {
+                AspectMask = imageAspectMask,
+                BaseMipLevel = barrier.MipLevel >= 0 ? (uint)barrier.MipLevel : baseMipLevel,
+                LevelCount = barrier.MipLevel >= 0 ? 1u : levelCount,
+                BaseArrayLayer = 0u,
+                LayerCount = layerCount
+            }
+        };
+        var imgDep = new VkDependencyInfo
+        {
+            SType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            ImageMemoryBarrierCount = 1u,
+            PImageMemoryBarriers = &imgBarrier
+        };
+        api.CmdPipelineBarrier2(commandBuffer, &imgDep);
     }
 
     private static uint ResolveConsumerWaitStageMask(Scene3DRenderGraph graph, int consumerPassIndex)

@@ -286,15 +286,48 @@ internal sealed unsafe class VulkanRenderTargetCache(VulkanContext context, Vulk
             PDepthStencilAttachment = hasDepth ? &depthRef : null
         };
 
+        uint srcStage = 0u;
+        uint dstStage = 0u;
+        uint srcAccess = 0u;
+        uint dstAccess = 0u;
+        if (colorCount > 0)
+        {
+            srcStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            if (!key.ClearColorOnLoad)
+            {
+                srcAccess |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                dstAccess |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            }
+            else
+            {
+                dstAccess |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            }
+        }
+        if (hasDepth)
+        {
+            srcStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            if (!key.ClearDepthOnLoad || (key.DepthFormat is VK_FORMAT_D24_UNORM_S8_UINT or VK_FORMAT_D32_SFLOAT_S8_UINT && !key.ClearStencilOnLoad))
+            {
+                srcAccess |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                dstAccess |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            }
+            else
+            {
+                dstAccess |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            }
+        }
+
+        bool emitDependency = srcAccess != 0u;
         var dependency = new VkSubpassDependency
         {
             SrcSubpass = VK_SUBPASS_EXTERNAL,
             DstSubpass = 0,
-            SrcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-            DstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-            SrcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-            DstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+            SrcStageMask = srcStage,
+            DstStageMask = dstStage,
+            SrcAccessMask = srcAccess,
+            DstAccessMask = dstAccess
         };
 
         var rpInfo = new VkRenderPassCreateInfo
@@ -304,8 +337,8 @@ internal sealed unsafe class VulkanRenderTargetCache(VulkanContext context, Vulk
             PAttachments = totalAttachments > 0 ? attachments : null,
             SubpassCount = 1,
             PSubpasses = &subpass,
-            DependencyCount = 1,
-            PDependencies = &dependency
+            DependencyCount = emitDependency ? 1u : 0u,
+            PDependencies = emitDependency ? &dependency : null
         };
 
         ulong rp = 0;

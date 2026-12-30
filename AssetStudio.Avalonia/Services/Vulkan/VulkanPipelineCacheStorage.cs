@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
@@ -14,25 +15,111 @@ internal static class VulkanPipelineCacheStorage
 
     // Only detached byte snapshots cross the worker boundary. Do not capture a disposed
     // context, GPU handles, compositor callbacks, or the caller's execution context.
-    internal static void QueueWrite(byte[] snapshot, string path)
+    internal static void QueueWrite(byte[] snapshot, string path, Action<bool>? onCompleted = null)
+    {
+        QueueDetachedAction(
+            (Snapshot: snapshot, Path: path, OnCompleted: onCompleted),
+            static state =>
+            {
+                bool succeeded = false;
+                try
+                {
+                    succeeded = WriteAtomically(state.Snapshot, state.Path);
+                }
+                finally
+                {
+                    state.OnCompleted?.Invoke(succeeded);
+                }
+            });
+    }
+
+    internal static void QueueDiskCacheWrite(
+        byte[] snapshot,
+        PersistentShaderDiskCache diskCache,
+        string blobName,
+        ShaderContentDigest stampDigest,
+        Action<bool>? onCompleted = null)
+    {
+        QueueDetachedAction(
+            (Snapshot: snapshot, DiskCache: diskCache, BlobName: blobName, StampDigest: stampDigest, OnCompleted: onCompleted),
+            static state =>
+            {
+                bool succeeded = false;
+                try
+                {
+                    succeeded = state.DiskCache.WriteNamedBlobSynchronous(
+                        state.BlobName,
+                        state.StampDigest,
+                        state.Snapshot,
+                        ShaderDiskArtifactKind.VulkanPipelineCache);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Failed to persist Vulkan pipeline cache blob '{state.BlobName}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                }
+                finally
+                {
+                    state.OnCompleted?.Invoke(succeeded);
+                }
+            });
+    }
+
+    internal static void QueueDiskHubWrite(
+        byte[] snapshot,
+        IShaderArtifactShareHub diskHub,
+        string blobName,
+        ShaderContentDigest stampDigest,
+        Action<bool>? onCompleted = null)
+    {
+        QueueDetachedAction(
+            (Snapshot: snapshot, DiskHub: diskHub, BlobName: blobName, StampDigest: stampDigest, OnCompleted: onCompleted),
+            static state =>
+            {
+                bool succeeded = false;
+                try
+                {
+                    state.DiskHub.WriteNamedDiskBlobSynchronous(
+                        state.BlobName,
+                        state.StampDigest,
+                        state.Snapshot);
+                    succeeded = true;
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Failed to persist Vulkan pipeline cache hub blob '{state.BlobName}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                }
+                finally
+                {
+                    state.OnCompleted?.Invoke(succeeded);
+                }
+            });
+    }
+
+    private static void QueueDetachedAction<TState>(TState state, Action<TState> work)
     {
         long id = Interlocked.Increment(ref s_nextWriteId);
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         InFlightWrites[id] = completion.Task;
         ThreadPool.UnsafeQueueUserWorkItem(
-            static state =>
+            static payload =>
             {
                 try
                 {
-                    WriteAtomically(state.Snapshot, state.Path);
+                    payload.Work(payload.State);
                 }
                 finally
                 {
-                    InFlightWrites.TryRemove(state.Id, out _);
-                    state.Completion.TrySetResult();
+                    InFlightWrites.TryRemove(payload.Id, out _);
+                    payload.Completion.TrySetResult();
                 }
             },
-            (Id: id, Snapshot: snapshot, Path: path, Completion: completion),
+            (Id: id, State: state, Work: work, Completion: completion),
             preferLocal: false);
     }
 

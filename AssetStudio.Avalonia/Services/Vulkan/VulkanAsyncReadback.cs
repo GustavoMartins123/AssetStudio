@@ -57,14 +57,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
             ImageExtent = new VkExtent3D { Width = (uint)width, Height = (uint)height, Depth = 1 }
         };
         _dev.CmdCopyImageToBuffer(cmd, src.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot.Staging.Buffer, 1, &region);
-        var barrier = new VkMemoryBarrier
-        {
-            SType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            DstAccessMask = VK_ACCESS_HOST_READ_BIT
-        };
-        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-            0, 1, &barrier, 0, null, 0, null);
+        _context.EmitMemoryBarrier2(
+            cmd,
+            VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_HOST_BIT,
+            VK_ACCESS_2_HOST_READ_BIT);
         src.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         src.LastUsedInBatchSeq = _batch.Sequence;
 
@@ -97,6 +95,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             throw new ArgumentException("The destination is too small for this readback.", nameof(destination));
         if (!_context.TryCompleteSubmit(slot.CommandSlot, slot.Batch)) return false;
 
+        slot.Staging.InvalidateAfterGpuWrite(_context);
         new ReadOnlySpan<byte>(slot.Staging.Mapped, ticket.ByteCount).CopyTo(destination);
         ReleaseTemporaryTextures(slot);
         slot.Staging.RecordCompletedUse(_context, ticket.ByteCount, "vkMapMemory(AsyncReadbackShrink)");

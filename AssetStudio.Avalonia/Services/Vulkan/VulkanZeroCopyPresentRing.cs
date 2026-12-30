@@ -49,9 +49,9 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
     internal VulkanZeroCopyPresentRing(VulkanPreviewDevice device, int slotCount = DefaultSlotCount)
     {
         ArgumentNullException.ThrowIfNull(device);
-        if (slotCount < 1 || slotCount > 4)
+        if (slotCount < 1)
         {
-            throw new ArgumentOutOfRangeException(nameof(slotCount), slotCount, "Slot count must be between 1 and 4.");
+            throw new ArgumentOutOfRangeException(nameof(slotCount), slotCount, "Slot count must be at least 1.");
         }
         _device = device;
         _slotCount = slotCount;

@@ -49,7 +49,11 @@ internal sealed unsafe class VulkanCommandBatch(VulkanContext context)
 
     internal nint Begin()
     {
-        if (!IsOpen) Command = context.BeginOneShot();
+        if (!IsOpen)
+        {
+            context.EnableTimelineSync();
+            Command = context.BeginOneShot();
+        }
         return Command;
     }
 
@@ -82,6 +86,7 @@ internal sealed unsafe class VulkanCommandBatch(VulkanContext context)
 
     internal void Abandon()
     {
+        context.AbandonPrePassTransferCommandBuffer();
         if (!IsOpen) return;
         _ = context.Api.EndCommandBuffer(Command);
         Close();

@@ -215,6 +215,21 @@ internal static class VulkanPipelineState
         _ => throw new ArgumentOutOfRangeException(nameof(topology))
     };
 
+    internal static uint MapTopologyClass(uint vkTopology) => vkTopology switch
+    {
+        VK_PRIMITIVE_TOPOLOGY_POINT_LIST => 0u,
+        VK_PRIMITIVE_TOPOLOGY_LINE_LIST or VK_PRIMITIVE_TOPOLOGY_LINE_STRIP => 1u,
+        VK_PRIMITIVE_TOPOLOGY_PATCH_LIST => 3u,
+        _ => 2u
+    };
+
+    internal static uint MapCullMode(ShaderPreviewCull cull) => cull switch
+    {
+        ShaderPreviewCull.Off => VK_CULL_MODE_NONE,
+        ShaderPreviewCull.Front => VK_CULL_MODE_FRONT_BIT,
+        _ => VK_CULL_MODE_BACK_BIT
+    };
+
     internal static uint MapCompareOp(ShaderPreviewDepth depth) => depth switch
     {
         ShaderPreviewDepth.Never => VK_COMPARE_OP_NEVER,
@@ -228,7 +243,7 @@ internal static class VulkanPipelineState
         _ => VK_COMPARE_OP_LESS_OR_EQUAL
     };
 
-    private static uint MapStencilOp(ShaderPreviewStencilOp op) => op switch
+    internal static uint MapStencilOp(ShaderPreviewStencilOp op) => op switch
     {
         ShaderPreviewStencilOp.Keep => VK_STENCIL_OP_KEEP,
         ShaderPreviewStencilOp.Zero => VK_STENCIL_OP_ZERO,
@@ -271,6 +286,16 @@ internal static class VulkanPipelineState
             AlphaBlendOp = MapBlendOp(alphaOp),
             ColorWriteMask = (uint)(colorMask & 0x0F)
         };
+
+    internal static VkColorBlendEquationEXT BuildColorBlendEquation(in VkPipelineColorBlendAttachmentState att) => new()
+    {
+        SrcColorBlendFactor = att.SrcColorBlendFactor,
+        DstColorBlendFactor = att.DstColorBlendFactor,
+        ColorBlendOp = att.ColorBlendOp,
+        SrcAlphaBlendFactor = att.SrcAlphaBlendFactor,
+        DstAlphaBlendFactor = att.DstAlphaBlendFactor,
+        AlphaBlendOp = att.AlphaBlendOp
+    };
 
     private static uint MapBlendFactor(ShaderPreviewBlend factor, bool alpha) => factor switch
     {

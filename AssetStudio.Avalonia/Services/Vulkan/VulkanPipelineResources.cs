@@ -16,7 +16,9 @@ internal sealed record CompiledSpirVStage(
     bool FromDxbc,
     VulkanPackedSpecialization Specialization,
     ShaderContentDigest SpirVDigest = default,
-    ulong SharedModule = 0)
+    ulong SharedModule = 0,
+    VulkanShaderOrigin Origin = VulkanShaderOrigin.EngineSpirV,
+    int SpirVByteLength = 0)
 {
     internal ulong EffectiveModule => SharedModule != 0 ? SharedModule : Module;
     internal global::AssetStudio.Shaders.SpirV.ShaderInterface? SelectedInterface { get; init; }

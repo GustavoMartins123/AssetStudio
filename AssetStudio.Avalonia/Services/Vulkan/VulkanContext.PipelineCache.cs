@@ -133,6 +133,32 @@ internal sealed unsafe partial class VulkanContext
             builder.AppendInt32(caps.MaxMsaaSamples);
             builder.AppendInt32(caps.MaxBindlessTextures);
             builder.AppendInt32(caps.MaxColorAttachments);
+            builder.AppendUInt32(caps.EffectiveApiVersion);
+            builder.AppendUInt32(caps.MaxSpirVVersion);
+            builder.AppendBool(caps.SupportsDynamicRendering);
+            builder.AppendBool(caps.SupportsDynamicRenderingUnusedAttachments);
+            builder.AppendBool(caps.SupportsSynchronization2);
+            builder.AppendBool(caps.SupportsTimelineSemaphore);
+            builder.AppendBool(caps.SupportsBufferDeviceAddress);
+            builder.AppendBool(caps.SupportsScalarBlockLayout);
+            builder.AppendBool(caps.SupportsDemoteToHelperInvocation);
+            builder.AppendBool(caps.SupportsHostQueryReset);
+            builder.AppendBool(caps.SupportsPipelineCreationCacheControl);
+            builder.AppendBool(caps.SupportsPushDescriptor);
+            builder.AppendUInt32(caps.MaxPushDescriptors);
+            builder.AppendUInt32(caps.MaxPushConstantsSize);
+            builder.AppendBool(caps.SupportsExtendedDynamicState);
+            builder.AppendBool(caps.SupportsExtendedDynamicState2);
+            builder.AppendBool(caps.SupportsExtendedDynamicState3);
+            builder.AppendBool(caps.SupportsExtendedDynamicState3PolygonMode);
+            builder.AppendBool(caps.SupportsExtendedDynamicState3DepthClampEnable);
+            builder.AppendBool(caps.SupportsExtendedDynamicState3ColorBlendEnable);
+            builder.AppendBool(caps.SupportsExtendedDynamicState3ColorBlendEquation);
+            builder.AppendBool(caps.SupportsExtendedDynamicState3ColorWriteMask);
+            builder.AppendBool(caps.SupportsExtendedDynamicState3AlphaToCoverageEnable);
+            builder.AppendBool(caps.SupportsRobustness2NullDescriptor);
+            builder.AppendBool(caps.SupportsCustomBorderColor);
+            builder.AppendBool(caps.SupportsStorageBufferUpdateAfterBind);
             configurationDigest = builder.Finish();
         }
 
@@ -232,7 +258,90 @@ internal sealed unsafe partial class VulkanContext
         }
     }
 
+    private sealed class BackgroundSaveGate
+    {
+        internal int InFlight;
+        internal int DirtyVersion;
+        internal int SavedVersion;
+        internal long SavedBytes;
+
+        internal void MarkPersisted(int snapshotDirtyVersion, long persistedBytes)
+        {
+            if (persistedBytes > 0L)
+            {
+                long curBytes = Volatile.Read(ref SavedBytes);
+                while (persistedBytes > curBytes)
+                {
+                    long prev = Interlocked.CompareExchange(ref SavedBytes, persistedBytes, curBytes);
+                    if (prev == curBytes) break;
+                    curBytes = prev;
+                }
+            }
+
+            int curVer = Volatile.Read(ref SavedVersion);
+            while (snapshotDirtyVersion - curVer > 0)
+            {
+                int prev = Interlocked.CompareExchange(ref SavedVersion, snapshotDirtyVersion, curVer);
+                if (prev == curVer) break;
+                curVer = prev;
+            }
+        }
+
+        internal void Complete(bool succeeded, int snapshotDirtyVersion, long persistedBytes)
+        {
+            if (succeeded)
+            {
+                MarkPersisted(snapshotDirtyVersion, persistedBytes);
+            }
+            Volatile.Write(ref InFlight, 0);
+        }
+
+        internal void Release() => Volatile.Write(ref InFlight, 0);
+    }
+
     private nuint _observedPipelineCacheSize;
+    private readonly BackgroundSaveGate _pipelineCacheSaveGate = new();
+
+    private nuint EffectiveLoadedPipelineCacheSize
+    {
+        get
+        {
+            long persisted = Volatile.Read(ref _pipelineCacheSaveGate.SavedBytes);
+            nuint persistedSize = persisted > 0L ? (nuint)persisted : 0;
+            return persistedSize > _loadedPipelineCacheSize ? persistedSize : _loadedPipelineCacheSize;
+        }
+    }
+
+    private bool IsPipelineCacheDirtyCore() =>
+        Volatile.Read(ref _pipelineCacheDirty) != 0 &&
+        Volatile.Read(ref _pipelineCacheSaveGate.DirtyVersion) != Volatile.Read(ref _pipelineCacheSaveGate.SavedVersion);
+
+    private void MarkPipelineCacheDirtyCore()
+    {
+        Interlocked.Increment(ref _pipelineCacheSaveGate.DirtyVersion);
+        Volatile.Write(ref _pipelineCacheDirty, 1);
+    }
+
+    private int SnapshotPipelineCacheDirtyVersion() =>
+        Volatile.Read(ref _pipelineCacheSaveGate.DirtyVersion);
+
+    private void RecordPipelineCachePersisted(int snapshotDirtyVersion, long persistedBytes)
+    {
+        _pipelineCacheSaveGate.MarkPersisted(snapshotDirtyVersion, persistedBytes);
+        nuint size = persistedBytes > 0L ? (nuint)persistedBytes : 0;
+        if (size > _loadedPipelineCacheSize)
+        {
+            _loadedPipelineCacheSize = size;
+        }
+        if (size > _observedPipelineCacheSize)
+        {
+            _observedPipelineCacheSize = size;
+        }
+        if (Volatile.Read(ref _pipelineCacheSaveGate.DirtyVersion) == snapshotDirtyVersion)
+        {
+            Interlocked.Exchange(ref _pipelineCacheDirty, 0);
+        }
+    }
 
     internal long QueryPipelineCacheSizeBytes()
     {
@@ -240,9 +349,26 @@ internal sealed unsafe partial class VulkanContext
         {
             return 0L;
         }
-        if (Volatile.Read(ref _pipelineCacheDirty) == 0 && _observedPipelineCacheSize > 0)
+        if (!IsPipelineCacheDirty)
         {
-            return (long)Math.Min((ulong)_observedPipelineCacheSize, (ulong)long.MaxValue);
+            nuint known = EffectiveLoadedPipelineCacheSize;
+            if (_observedPipelineCacheSize > known)
+            {
+                known = _observedPipelineCacheSize;
+            }
+            if (known > 0)
+            {
+                return (long)Math.Min((ulong)known, (ulong)long.MaxValue);
+            }
+        }
+        return QueryPipelineCacheSizeBytesFresh();
+    }
+
+    internal long QueryPipelineCacheSizeBytesFresh()
+    {
+        if (_device == 0 || _pipelineCache == 0 || _dev.GetPipelineCacheData == null)
+        {
+            return 0L;
         }
         nuint dataSize = 0;
         if (_dev.GetPipelineCacheData(_device, _pipelineCache, &dataSize, null) == VK_SUCCESS)
@@ -250,7 +376,7 @@ internal sealed unsafe partial class VulkanContext
             _observedPipelineCacheSize = dataSize;
             return (long)Math.Min((ulong)dataSize, (ulong)long.MaxValue);
         }
-        return (long)Math.Min((ulong)_loadedPipelineCacheSize, (ulong)long.MaxValue);
+        return (long)Math.Min((ulong)EffectiveLoadedPipelineCacheSize, (ulong)long.MaxValue);
     }
 
     private byte[]? ExtractPipelineCacheData(bool onlyIfDirtyOrGrown)
@@ -266,7 +392,7 @@ internal sealed unsafe partial class VulkanContext
             {
                 return null;
             }
-            if (onlyIfDirtyOrGrown && Volatile.Read(ref _pipelineCacheDirty) == 0 && dataSize <= _loadedPipelineCacheSize)
+            if (onlyIfDirtyOrGrown && !IsPipelineCacheDirty && dataSize <= EffectiveLoadedPipelineCacheSize)
             {
                 return null;
             }
@@ -299,10 +425,78 @@ internal sealed unsafe partial class VulkanContext
         SaveSnapshot(cachePathOverride, onlyIfDirtyOrGrown: false);
 
     internal bool TrySavePipelineCacheIfDirty(string? cachePathOverride = null) =>
-        SaveSnapshot(cachePathOverride, onlyIfDirtyOrGrown: true);
+        string.IsNullOrWhiteSpace(cachePathOverride)
+            ? TryQueuePipelineCacheSaveIfDirty()
+            : SaveSnapshot(cachePathOverride, onlyIfDirtyOrGrown: true);
+
+    internal bool TryQueuePipelineCacheSaveIfDirty()
+    {
+        if (_disposed || _submissionFailed)
+        {
+            return false;
+        }
+        var gate = _pipelineCacheSaveGate;
+        if (Interlocked.CompareExchange(ref gate.InFlight, 1, 0) != 0)
+        {
+            return false;
+        }
+
+        int snapshotVersion = Volatile.Read(ref gate.DirtyVersion);
+        byte[]? data;
+        try
+        {
+            data = ExtractPipelineCacheData(onlyIfDirtyOrGrown: true);
+        }
+        catch
+        {
+            gate.Release();
+            throw;
+        }
+
+        if (data == null)
+        {
+            gate.Release();
+            return false;
+        }
+
+        long snapshotLength = data.Length;
+        Action<bool> onCompleted = succeeded => gate.Complete(succeeded, snapshotVersion, snapshotLength);
+        try
+        {
+            if (_pipelineDiskCache != null && !string.IsNullOrEmpty(_pipelineCacheBlobName))
+            {
+                VulkanPipelineCacheStorage.QueueDiskCacheWrite(
+                    data,
+                    _pipelineDiskCache,
+                    _pipelineCacheBlobName,
+                    _pipelineCacheStampDigest,
+                    onCompleted);
+            }
+            else if (_pipelineDiskHub != null && !string.IsNullOrEmpty(_pipelineCacheBlobName))
+            {
+                VulkanPipelineCacheStorage.QueueDiskHubWrite(
+                    data,
+                    _pipelineDiskHub,
+                    _pipelineCacheBlobName,
+                    _pipelineCacheStampDigest,
+                    onCompleted);
+            }
+            else
+            {
+                VulkanPipelineCacheStorage.QueueWrite(data, GetDefaultPipelineCachePath(), onCompleted);
+            }
+            return true;
+        }
+        catch
+        {
+            gate.Release();
+            throw;
+        }
+    }
 
     private bool SaveSnapshot(string? cachePathOverride, bool onlyIfDirtyOrGrown)
     {
+        int snapshotVersion = SnapshotPipelineCacheDirtyVersion();
         byte[]? data = ExtractPipelineCacheData(onlyIfDirtyOrGrown);
         if (data == null)
         {
@@ -335,9 +529,7 @@ internal sealed unsafe partial class VulkanContext
         }
         if (saved)
         {
-            Interlocked.Exchange(ref _pipelineCacheDirty, 0);
-            _loadedPipelineCacheSize = (nuint)data.Length;
-            _observedPipelineCacheSize = (nuint)data.Length;
+            RecordPipelineCachePersisted(snapshotVersion, data.Length);
         }
         return saved;
     }

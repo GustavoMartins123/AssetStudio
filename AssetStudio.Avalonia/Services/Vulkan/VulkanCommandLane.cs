@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -18,6 +19,13 @@ internal readonly record struct VulkanComputeQueueTopology(
         HasIndependentComputeFamily
         && DedicatedComputeQueueFamilyIndex!.Value != GraphicsQueueFamilyIndex
         && CanUseAsyncComputeSubmission;
+
+    internal PreviewComputeQueueTopology ToPreviewTopology() => new(
+        GraphicsQueueFamilyIndex,
+        DedicatedComputeQueueFamilyIndex,
+        HasAsyncComputeQueueOnDevice,
+        TotalQueueFamilies,
+        ComputeCapableQueueCount);
 
     internal static unsafe VulkanComputeQueueTopology Discover(VulkanContext context)
     {
@@ -72,6 +80,22 @@ internal readonly record struct VulkanComputeQueueTopology(
 // A command pool must be externally synchronized. Give each recording worker its own pool.
 internal sealed unsafe class VulkanCommandLane : IDisposable
 {
+    private const uint VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO = 1000044004u;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VkCommandBufferInheritanceRenderingInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint Flags;
+        public uint ViewMask;
+        public uint ColorAttachmentCount;
+        public uint* PColorAttachmentFormats;
+        public uint DepthAttachmentFormat;
+        public uint StencilAttachmentFormat;
+        public uint RasterizationSamples;
+    }
+
     private readonly VulkanContext _context;
     private readonly DeviceDispatch _api;
     private readonly nint _device;
@@ -79,11 +103,15 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
     private readonly nint _computeQueue;
     private readonly bool _secondary;
     private readonly bool _usesAsyncComputeQueue;
+    private readonly bool _isDedicatedComputeFamily;
     private bool _pending;
+    private ulong _pendingTimelineValue;
     private bool _disposed;
     internal nint Command { get; }
     internal bool IsSecondary => _secondary;
     internal bool UsesAsyncComputeQueue => _usesAsyncComputeQueue;
+    internal bool IsDedicatedComputeFamily => _isDedicatedComputeFamily;
+    internal ulong PendingTimelineValue => _pendingTimelineValue;
     internal uint QueueFamilyIndex { get; }
 
     internal VulkanCommandLane(VulkanContext context, bool secondary)
@@ -92,7 +120,33 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
         _api = context.Api;
         _device = context.Device;
         _secondary = secondary;
-        QueueFamilyIndex = context.QueueFamilyIndex;
+
+        if (!secondary && context.Capabilities.AsyncCompute)
+        {
+            if (context.AsyncComputeQueue != 0)
+            {
+                _computeQueue = context.AsyncComputeQueue;
+                QueueFamilyIndex = context.AsyncComputeQueueFamilyIndex;
+                _usesAsyncComputeQueue = true;
+                _isDedicatedComputeFamily = QueueFamilyIndex != context.QueueFamilyIndex;
+            }
+            else
+            {
+                nint queue = 0;
+                _api.GetDeviceQueue(_device, context.QueueFamilyIndex, 1, &queue);
+                _computeQueue = queue != 0 ? queue : context.Queue;
+                QueueFamilyIndex = context.QueueFamilyIndex;
+                _usesAsyncComputeQueue = queue != 0;
+                _isDedicatedComputeFamily = false;
+            }
+        }
+        else
+        {
+            _computeQueue = context.Queue;
+            QueueFamilyIndex = context.QueueFamilyIndex;
+            _usesAsyncComputeQueue = false;
+            _isDedicatedComputeFamily = false;
+        }
 
         var pool = new VkCommandPoolCreateInfo
         {
@@ -116,27 +170,21 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
             Command = command;
             if (secondary) return;
 
-            var fence = new VkFenceCreateInfo { SType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-            CheckResult(_api.CreateFence(_device, &fence, null, &handle), "vkCreateFence(compute)");
-            _fence = handle;
+            context.EnableTimelineSync();
+            if (!context.UsesTimelineSync || !_usesAsyncComputeQueue)
+            {
+                var fence = new VkFenceCreateInfo { SType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+                CheckResult(_api.CreateFence(_device, &fence, null, &handle), "vkCreateFence(compute)");
+                _fence = handle;
 
-            if (context.Capabilities.AsyncCompute)
-            {
-                nint queue = 0;
-                _api.GetDeviceQueue(_device, context.QueueFamilyIndex, 1, &queue);
-                _computeQueue = queue;
-                _usesAsyncComputeQueue = queue != 0;
-                var semaphore = new VkSemaphoreCreateInfo { SType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-                CheckResult(_api.CreateSemaphore(_device, &semaphore, null, &handle), "vkCreateSemaphore(ready)");
-                _ready = handle;
-                CheckResult(_api.CreateSemaphore(_device, &semaphore, null, &handle), "vkCreateSemaphore(done)");
-                _done = handle;
-            }
-            else
-            {
-                // Preserve clean single-queue compute execution when no independent compute queue is available.
-                _computeQueue = context.Queue;
-                _usesAsyncComputeQueue = false;
+                if (_usesAsyncComputeQueue)
+                {
+                    var semaphore = new VkSemaphoreCreateInfo { SType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+                    CheckResult(_api.CreateSemaphore(_device, &semaphore, null, &handle), "vkCreateSemaphore(ready)");
+                    _ready = handle;
+                    CheckResult(_api.CreateSemaphore(_device, &semaphore, null, &handle), "vkCreateSemaphore(done)");
+                    _done = handle;
+                }
             }
         }
         catch
@@ -171,12 +219,96 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
         CheckResult(_api.BeginCommandBuffer(Command, &begin), "vkBeginCommandBuffer(worker)");
     }
 
+    internal void BeginDynamicRendering(
+        ReadOnlySpan<uint> colorFormats,
+        uint depthFormat,
+        uint stencilFormat,
+        uint rasterizationSamples)
+    {
+        if (!_secondary) throw new InvalidOperationException("Dynamic rendering inheritance is only valid for secondary command buffers.");
+        CheckResult(_api.ResetCommandPool(_device, _pool, 0), "vkResetCommandPool(worker)");
+
+        fixed (uint* pColorFmts = colorFormats)
+        {
+            var renderingInheritance = new VkCommandBufferInheritanceRenderingInfo
+            {
+                SType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+                Flags = 0u,
+                ViewMask = 0u,
+                ColorAttachmentCount = (uint)colorFormats.Length,
+                PColorAttachmentFormats = colorFormats.Length > 0 ? pColorFmts : null,
+                DepthAttachmentFormat = depthFormat,
+                StencilAttachmentFormat = stencilFormat,
+                RasterizationSamples = rasterizationSamples
+            };
+            var inheritance = new VkCommandBufferInheritanceInfo
+            {
+                SType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+                PNext = &renderingInheritance,
+                RenderPass = 0UL,
+                Subpass = 0u,
+                Framebuffer = 0UL
+            };
+            var begin = new VkCommandBufferBeginInfo
+            {
+                SType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                Flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
+                PInheritanceInfo = &inheritance
+            };
+            CheckResult(_api.BeginCommandBuffer(Command, &begin), "vkBeginCommandBuffer(worker-dynamic)");
+        }
+    }
+
     internal void End() => CheckResult(_api.EndCommandBuffer(Command), "vkEndCommandBuffer(worker)");
 
-    internal void SubmitCompute()
+    internal void SubmitCompute(ulong waitGraphicsTimelineOverride = 0)
     {
-        ulong fence = _fence;
         nint command = Command;
+
+        if (_usesAsyncComputeQueue && _context.UsesTimelineSync && _context.ComputeTimelineSemaphore != 0)
+        {
+            ulong waitGraphicsVal = waitGraphicsTimelineOverride != 0
+                ? waitGraphicsTimelineOverride
+                : _context.CurrentGraphicsTimelineSubmitted;
+            ulong signalComputeVal = _context.AllocateComputeTimelineSignalValue();
+
+            var waitInfo = new VkSemaphoreSubmitInfo
+            {
+                SType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                Semaphore = _context.GraphicsTimelineSemaphore,
+                Value = waitGraphicsVal,
+                StageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+            };
+            var cmdInfo = new VkCommandBufferSubmitInfo
+            {
+                SType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                CommandBuffer = command
+            };
+            var signalInfo = new VkSemaphoreSubmitInfo
+            {
+                SType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                Semaphore = _context.ComputeTimelineSemaphore,
+                Value = signalComputeVal,
+                StageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+            };
+            var submit2 = new VkSubmitInfo2
+            {
+                SType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                WaitSemaphoreInfoCount = waitGraphicsVal > 0 ? 1u : 0u,
+                PWaitSemaphoreInfos = waitGraphicsVal > 0 ? &waitInfo : null,
+                CommandBufferInfoCount = 1u,
+                PCommandBufferInfos = &cmdInfo,
+                SignalSemaphoreInfoCount = 1u,
+                PSignalSemaphoreInfos = &signalInfo
+            };
+
+            _context.CheckSubmissionResult(_api.QueueSubmit2(_computeQueue, 1, &submit2, 0UL), "vkQueueSubmit2(async-compute)");
+            _pendingTimelineValue = signalComputeVal;
+            _pending = true;
+            return;
+        }
+
+        ulong fence = _fence;
         CheckResult(_api.ResetFences(_device, 1, &fence), "vkResetFences(compute)");
 
         if (!_usesAsyncComputeQueue)
@@ -188,19 +320,21 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
                 PCommandBuffers = &command
             };
             _context.CheckSubmissionResult(_api.QueueSubmit(_context.Queue, 1, &direct, fence), "vkQueueSubmit(compute-single-queue)");
+            _pendingTimelineValue = 0;
             _pending = true;
             return;
         }
 
         ulong ready = _ready, done = _done;
-        uint stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        uint computeWaitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        uint graphicsWaitStage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
         var release = new VkSubmitInfo { SType = VK_STRUCTURE_TYPE_SUBMIT_INFO, SignalSemaphoreCount = 1, PSignalSemaphores = &ready };
         var dispatch = new VkSubmitInfo
         {
             SType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             WaitSemaphoreCount = 1,
             PWaitSemaphores = &ready,
-            PWaitDstStageMask = &stages,
+            PWaitDstStageMask = &computeWaitStage,
             CommandBufferCount = 1,
             PCommandBuffers = &command,
             SignalSemaphoreCount = 1,
@@ -211,13 +345,14 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
             SType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             WaitSemaphoreCount = 1,
             PWaitSemaphores = &done,
-            PWaitDstStageMask = &stages
+            PWaitDstStageMask = &graphicsWaitStage
         };
         _context.CheckSubmissionResult(_api.QueueSubmit(_context.Queue, 1, &release, 0), "vkQueueSubmit(release)");
         try
         {
             _context.CheckSubmissionResult(_api.QueueSubmit(_computeQueue, 1, &dispatch, 0), "vkQueueSubmit(compute)");
             _context.CheckSubmissionResult(_api.QueueSubmit(_context.Queue, 1, &acquire, fence), "vkQueueSubmit(acquire)");
+            _pendingTimelineValue = 0;
             _pending = true;
         }
         catch
@@ -227,9 +362,41 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
         }
     }
 
+    internal bool TryPollComplete()
+    {
+        if (!_pending) return true;
+        if (_pendingTimelineValue != 0)
+        {
+            if (!_context.TryPollComputeTimelineValue(_pendingTimelineValue))
+            {
+                return false;
+            }
+            _pending = false;
+            _pendingTimelineValue = 0;
+            return true;
+        }
+        ulong fence = _fence;
+        int res = _api.WaitForFences(_device, 1, &fence, VK_TRUE, 0);
+        if (res == VK_TIMEOUT)
+        {
+            return false;
+        }
+        _context.CheckSubmissionResult(res, "vkWaitForFences(compute-poll)");
+        _pending = false;
+        return true;
+    }
+
     internal void Wait()
     {
         if (!_pending) return;
+        if (_pendingTimelineValue != 0)
+        {
+            ulong target = _pendingTimelineValue;
+            _context.WaitForComputeTimelineValue(target);
+            _pendingTimelineValue = 0;
+            _pending = false;
+            return;
+        }
         ulong fence = _fence;
         _context.CheckSubmissionResult(_api.WaitForFences(_device, 1, &fence, VK_TRUE, ulong.MaxValue), "vkWaitForFences(compute)");
         _pending = false;
@@ -253,6 +420,7 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
         if (_disposed) return;
         _disposed = true;
         _pending = false;
+        _pendingTimelineValue = 0;
         if (_fence != 0) _api.DestroyFence(_device, _fence, null);
         if (_done != 0) _api.DestroySemaphore(_device, _done, null);
         if (_ready != 0) _api.DestroySemaphore(_device, _ready, null);
