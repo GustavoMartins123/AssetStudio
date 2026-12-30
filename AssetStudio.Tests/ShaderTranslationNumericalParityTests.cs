@@ -598,7 +598,7 @@ public sealed class ShaderTranslationNumericalParityTests
             Assert.Equal(0, vk.DescriptorFallbackDiagnosticCount);
         }
 
-        Assert.Equal("spirv-reflect-v2", VulkanSpirVReflector.ReflectorVersion);
+        Assert.Equal("spirv-reflect-v3", VulkanSpirVReflector.ReflectorVersion);
         byte[] richSpv = BuildReflectorTestSpirV();
         ValidateSpirVWithRealTool(richSpv, "vulkan1.1", "ReflectorV2RichModule");
         var v2Reflector = CreateReflector(maxBoundDescriptorSets: 4u);
@@ -608,11 +608,15 @@ public sealed class ShaderTranslationNumericalParityTests
         var push = Assert.Single(richRefl.PushConstants);
         Assert.NotNull(push.Layout);
         var pushLayout = push.Layout!.Value;
+        Assert.Equal(0, push.ByteOffset);
+        Assert.Equal(192, push.ByteSize);
+        Assert.Equal(192, pushLayout.ByteSize);
         Assert.Equal(3, pushLayout.Members.Count);
-        Assert.True(pushLayout.Members[0].IsMatrix && pushLayout.Members[0].IsColMajor && pushLayout.Members[0].ByteOffset == 0 && pushLayout.Members[0].MatrixStride == 16);
-        Assert.True(pushLayout.Members[1].IsMatrix && pushLayout.Members[1].IsRowMajor && pushLayout.Members[1].ByteOffset == 64 && pushLayout.Members[1].MatrixStride == 16);
+        Assert.True(pushLayout.Members[0].IsMatrix && pushLayout.Members[0].IsColMajor && pushLayout.Members[0].ByteOffset == 0 && pushLayout.Members[0].MatrixStride == 16 && pushLayout.Members[0].ByteSize == 64);
+        Assert.True(pushLayout.Members[1].IsMatrix && pushLayout.Members[1].IsRowMajor && pushLayout.Members[1].ByteOffset == 64 && pushLayout.Members[1].MatrixStride == 16 && pushLayout.Members[1].ByteSize == 64);
         Assert.Equal(128, pushLayout.Members[2].ByteOffset);
         Assert.Equal(16, pushLayout.Members[2].ArrayStride);
+        Assert.Equal(64, pushLayout.Members[2].ByteSize);
         Assert.Contains(richRefl.DescriptorBindings, static b => b.DescriptorType == VulkanApi.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
         Assert.Contains(richRefl.DescriptorBindings, static b => b.DescriptorType == VulkanApi.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
         Assert.Contains(richRefl.DescriptorBindings, static b => b.ImageDim == SpirVDim.Dim1D);

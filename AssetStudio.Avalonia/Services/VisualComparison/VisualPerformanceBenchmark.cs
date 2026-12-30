@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -7,6 +8,11 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Scene3D;
+using AssetStudio.Avalonia.Services.Vulkan;
+using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector2 = System.Numerics.Vector2;
+using NumericsVector3 = System.Numerics.Vector3;
+using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services.VisualComparison;
 
@@ -63,6 +69,76 @@ public sealed record VisualPerformanceDelta(
     int CurrentShaderRecompilationsSteadyState,
     long CurrentVramAfterResetBytes);
 
+public sealed record VisualBackendComparisonSummary(
+    double Ssim,
+    double MaeRgb,
+    double RmseRgb,
+    int MaxAbsDiffRgb,
+    double PsnrDb,
+    bool Passed);
+
+public sealed record ShaderRouteTelemetry(
+    int NativeSpirVDrawCount,
+    int TranslatedDxbcDrawCount,
+    int TranslatedDxilDrawCount,
+    int FallbackPbrDrawCount,
+    int ExtendedFallbackDrawCount,
+    int SkippedOrFailedMaterialCount,
+    int SkippedOrFailedDrawCount,
+    int TotalRenderedDraws);
+
+public sealed record HighDrawSceneBenchmarkOptions(
+    int Width = 1280,
+    int Height = 720,
+    int DrawCount = 2000,
+    int MaterialVariants = 64,
+    bool IncludeExtendedPbr = true,
+    bool EnableShadows = true,
+    bool EnableGpuOcclusionCulling = false,
+    bool ForceSoftware = false,
+    int SteadyStateFrames = 24,
+    string? OutputImagePath = null);
+
+public sealed record UnitySceneBenchmarkOptions(
+    int Width = 1280,
+    int Height = 720,
+    VisualCameraSettings? Camera = null,
+    bool EnableShadows = true,
+    bool EnableSkybox = true,
+    bool EnableFog = true,
+    bool EnableGpuOcclusionCulling = false,
+    bool ForceSoftware = false,
+    int SteadyStateFrames = 16,
+    float AnimationTimeSeconds = 0f,
+    bool UseRealShaders = true,
+    string? ColorSpaceOverride = null,
+    string? OutputDirectory = null);
+
+public sealed record ExtendedVisualPerformanceMeasurement(
+    VisualPerformanceMeasurement Core,
+    double P99ToMedianRatio,
+    long VramLeakDeltaBytes,
+    long BudgetLocalBytes,
+    long BudgetLocalUsageBytes,
+    long BudgetNonLocalBytes,
+    long BudgetNonLocalUsageBytes,
+    long DedicatedVideoMemoryBytes,
+    int MdiCallsPerFrame,
+    int MdiDrawsPerFrame,
+    int MdiCommandsPerFrame,
+    bool BindlessActive,
+    bool IndirectCountActive,
+    int IndirectDrawsPerFrame,
+    long PipelineCacheBytes,
+    int DescriptorSetsAllocatedPerFrame,
+    int DescriptorSetsReusedPerFrame,
+    int RenderPassesBegunPerFrame,
+    int DrawTimePipelineCompilations,
+    long SubmissionsPerFrame,
+    long GpuWaitsPerFrame,
+    int SteadyStateDescriptorChurn,
+    ShaderRouteTelemetry? ShaderRoutes = null);
+
 public sealed record VisualPerformanceComparisonReport(
     DateTimeOffset GeneratedUtc,
     IReadOnlyList<VisualPerformanceMeasurement> Measurements,
@@ -107,7 +183,7 @@ public static class VisualPerformanceBenchmark
 
         using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend, forceSoftware);
         using var scope = device.EnterContextScope();
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         long prepStart = Stopwatch.GetTimestamp();
         foreach (var mesh in scene.Meshes)
@@ -121,7 +197,7 @@ public static class VisualPerformanceBenchmark
         double shaderPrepMs = Stopwatch.GetElapsedTime(prepStart).TotalMilliseconds;
 
         var (viewRh, projGl, eyeRh) = Scene3DVisualCaptureService.BuildSceneRendererCamera(scene.Camera, width, height);
-        var (viewUnity, projUnity, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        var (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
         var draws = scene.Draws
             .Select(static d => new Scene3DShaderDraw(
                 ItemIndex: d.ItemIndex,
@@ -317,6 +393,1332 @@ public static class VisualPerformanceBenchmark
             ShaderRecompilationsSteadyState: steadyRecompilations,
             GpuTimingNote: gpuNote);
     }
+
+    public static ExtendedVisualPerformanceMeasurement MeasureHighDrawCountScene(
+        ShaderPreviewBackendKind backend,
+        HighDrawSceneBenchmarkOptions? options = null,
+        CancellationToken cancellationToken = default) =>
+        MeasureHighDrawCountScene(backend, options, out _, cancellationToken);
+
+    public static ExtendedVisualPerformanceMeasurement MeasureHighDrawCountScene(
+        ShaderPreviewBackendKind backend,
+        HighDrawSceneBenchmarkOptions? options,
+        out VisualImageBuffer? capturedImage,
+        CancellationToken cancellationToken = default)
+    {
+        var opts = options ?? new HighDrawSceneBenchmarkOptions();
+        return MeasureHighDrawCountSceneCore(
+            backend,
+            opts,
+            forceCaptureImage: !string.IsNullOrWhiteSpace(opts.OutputImagePath),
+            out capturedImage,
+            cancellationToken);
+    }
+
+    public static (
+        ExtendedVisualPerformanceMeasurement Reference,
+        ExtendedVisualPerformanceMeasurement Candidate,
+        VisualBackendComparisonSummary Parity)
+        CompareHighDrawCountBackends(
+            ShaderPreviewBackendKind referenceBackend,
+            ShaderPreviewBackendKind candidateBackend,
+            HighDrawSceneBenchmarkOptions? options = null,
+            CancellationToken cancellationToken = default)
+    {
+        var opts = (options ?? new HighDrawSceneBenchmarkOptions()) with { OutputImagePath = null };
+        var refMeas = MeasureHighDrawCountSceneCore(referenceBackend, opts, forceCaptureImage: true, out var refImage, cancellationToken);
+        var candMeas = MeasureHighDrawCountSceneCore(candidateBackend, opts, forceCaptureImage: true, out var candImage, cancellationToken);
+        var parity = CompareCapturedImages(refImage, candImage);
+        return (refMeas, candMeas, parity);
+    }
+
+    public static ExtendedVisualPerformanceMeasurement MeasureUnitySceneFromPath(
+        string sourcePath,
+        ShaderPreviewBackendKind backend,
+        UnitySceneBenchmarkOptions? options = null,
+        CancellationToken cancellationToken = default) =>
+        MeasureUnitySceneFromPath(sourcePath, backend, options, out _, cancellationToken);
+
+    public static ExtendedVisualPerformanceMeasurement MeasureUnitySceneFromPath(
+        string sourcePath,
+        ShaderPreviewBackendKind backend,
+        UnitySceneBenchmarkOptions? options,
+        out VisualImageBuffer? capturedImage,
+        CancellationToken cancellationToken = default)
+    {
+        var opts = options ?? new UnitySceneBenchmarkOptions();
+        return MeasureUnitySceneFromPathCore(
+            sourcePath,
+            backend,
+            opts,
+            forceCaptureImage: !string.IsNullOrWhiteSpace(opts.OutputDirectory),
+            out capturedImage,
+            cancellationToken);
+    }
+
+    public static (
+        ExtendedVisualPerformanceMeasurement Reference,
+        ExtendedVisualPerformanceMeasurement Candidate,
+        VisualBackendComparisonSummary Parity)
+        CompareUnitySceneFromPath(
+            string sourcePath,
+            ShaderPreviewBackendKind referenceBackend,
+            ShaderPreviewBackendKind candidateBackend,
+            UnitySceneBenchmarkOptions? options = null,
+            CancellationToken cancellationToken = default)
+    {
+        var opts = options ?? new UnitySceneBenchmarkOptions();
+        var refMeas = MeasureUnitySceneFromPathCore(sourcePath, referenceBackend, opts, forceCaptureImage: true, out var refImage, cancellationToken);
+        var candMeas = MeasureUnitySceneFromPathCore(sourcePath, candidateBackend, opts, forceCaptureImage: true, out var candImage, cancellationToken);
+        var parity = CompareCapturedImages(refImage, candImage);
+        return (refMeas, candMeas, parity);
+    }
+
+    private static ExtendedVisualPerformanceMeasurement MeasureHighDrawCountSceneCore(
+        ShaderPreviewBackendKind backend,
+        HighDrawSceneBenchmarkOptions opts,
+        bool forceCaptureImage,
+        out VisualImageBuffer? capturedImage,
+        CancellationToken cancellationToken)
+    {
+        if (opts.Width <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.Width, "Width must be positive.");
+        if (opts.Height <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.Height, "Height must be positive.");
+        if (opts.DrawCount <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.DrawCount, "Draw count must be positive.");
+        if (opts.MaterialVariants <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.MaterialVariants, "Material variant count must be positive.");
+        if (opts.SteadyStateFrames <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.SteadyStateFrames, "Steady-state frame count must be positive.");
+
+        var (meshes, materials, draws, camera, lighting, extendedMaterialKeys) = BuildHighDrawCountScene(opts);
+        int extendedDraws = 0;
+        for (int i = 0; i < draws.Length; i++)
+        {
+            if (extendedMaterialKeys.Contains(draws[i].MaterialKey))
+            {
+                extendedDraws++;
+            }
+        }
+
+        var (viewRh, projGl, eyeRh) = Scene3DVisualCaptureService.BuildSceneRendererCamera(camera, opts.Width, opts.Height);
+        var (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        var renderOpts = Scene3DShaderRenderOptions.UnifiedDefault with
+        {
+            EnableShadows = opts.EnableShadows,
+            EnableSkybox = true,
+            EnableFog = false,
+            EnableGpuOcclusionCulling = opts.EnableGpuOcclusionCulling,
+            RequireCpuReadback = true,
+            UseSharedPresent = false,
+            MeasureGpuTime = true
+        };
+
+        var result = ExecuteExtendedBenchmark(
+            sceneName: $"HighDrawCount_{opts.DrawCount}d_{opts.MaterialVariants}m_{opts.Width}x{opts.Height}",
+            backend: backend,
+            forceSoftware: opts.ForceSoftware,
+            width: opts.Width,
+            height: opts.Height,
+            steadyStateFrames: opts.SteadyStateFrames,
+            animationTime: 0f,
+            draws: draws,
+            viewUnity: viewUnity,
+            projUnity: projUnity,
+            eyeUnity: eyeUnity,
+            lighting: lighting,
+            cameraNear: camera.NearClip,
+            cameraFar: camera.FarClip,
+            renderOpts: renderOpts,
+            uploadScene: renderer =>
+            {
+                for (int i = 0; i < meshes.Count; i++)
+                {
+                    var m = meshes[i];
+                    renderer.AddMesh(m.MeshKey, m.Vertices, m.Indices);
+                }
+                for (int i = 0; i < materials.Count; i++)
+                {
+                    var mat = materials[i];
+                    renderer.SetFallbackMaterial(mat.MaterialKey, mat.Data);
+                }
+            },
+            buildRouteTelemetry: renderedCount => new ShaderRouteTelemetry(
+                NativeSpirVDrawCount: 0,
+                TranslatedDxbcDrawCount: 0,
+                TranslatedDxilDrawCount: 0,
+                FallbackPbrDrawCount: renderedCount,
+                ExtendedFallbackDrawCount: Math.Min(extendedDraws, renderedCount),
+                SkippedOrFailedMaterialCount: 0,
+                SkippedOrFailedDrawCount: Math.Max(0, draws.Length - renderedCount),
+                TotalRenderedDraws: renderedCount),
+            captureFinalImage: forceCaptureImage,
+            capturedImage: out capturedImage,
+            cancellationToken: cancellationToken);
+
+        if (!string.IsNullOrWhiteSpace(opts.OutputImagePath) && capturedImage != null)
+        {
+            VisualPngCodec.SaveRgba8(opts.OutputImagePath, capturedImage);
+        }
+
+        return result;
+    }
+
+    private static ExtendedVisualPerformanceMeasurement MeasureUnitySceneFromPathCore(
+        string sourcePath,
+        ShaderPreviewBackendKind backend,
+        UnitySceneBenchmarkOptions opts,
+        bool forceCaptureImage,
+        out VisualImageBuffer? capturedImage,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
+        if (!File.Exists(sourcePath) && !Directory.Exists(sourcePath))
+        {
+            throw new FileNotFoundException($"Unity scene bundle or folder not found: '{sourcePath}'.", sourcePath);
+        }
+
+        if (opts.Width <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.Width, "Width must be positive.");
+        if (opts.Height <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.Height, "Height must be positive.");
+        if (opts.SteadyStateFrames <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.SteadyStateFrames, "Steady-state frame count must be positive.");
+
+        using var manager = new AssetsManager { LazyLoading = false, InstanceLogger = new DummyLogger() };
+        if (Directory.Exists(sourcePath))
+        {
+            manager.LoadFolder(sourcePath, cancellationToken);
+        }
+        else
+        {
+            manager.LoadFiles([sourcePath], cancellationToken);
+        }
+
+        string title = Path.GetFileName(sourcePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        var snapshot = Scene3DSceneBuilder.BuildFromSerializedFiles(manager.assetsFileList, title);
+        var cameraSettings = opts.Camera ?? ResolveDefaultBenchmarkCamera(snapshot);
+        var activeCamera = opts.Camera != null
+            ? Scene3DVisualCaptureService.ResolveCaptureCamera(opts.Camera, opts.Width, opts.Height, snapshot.Environment?.Cameras)
+            : (FindActiveBenchmarkCamera(snapshot) ?? Scene3DVisualCaptureService.ResolveCaptureCamera(cameraSettings, opts.Width, opts.Height, snapshot.Environment?.Cameras));
+        var (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(
+            activeCamera.View,
+            activeCamera.Projection(opts.Width, opts.Height),
+            activeCamera.PositionRH);
+        var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
+            snapshot.SceneLights,
+            useSceneLights: snapshot.SceneLights.Count > 0,
+            snapshot.Environment,
+            activeCamera.PositionRH) with
+        {
+            Camera = activeCamera
+        };
+
+        bool? explicitLinear = ParseColorSpaceOverride(opts.ColorSpaceOverride);
+        bool effectiveLinear = explicitLinear ?? Scene3DEnvironmentCoordinator.ResolveEffectiveLinearColorSpace(snapshot.Environment);
+        var diskPathsByName = BuildDiskPathLookup(manager.assetsFileList);
+        var serializedFilesByName = BuildSerializedFileLookup(manager.assetsFileList);
+        using var session = new Scene3DShaderAssetSession(
+            manager,
+            fileName => diskPathsByName.TryGetValue(fileName, out var diskPath) ? diskPath : null);
+        var cache = ShaderPreviewSceneCache.Shared;
+        var variants = new SceneMaterialVariants();
+        var (variantFogMode, variantEnableShadows, variantEnableAdditionalLights, _) =
+            SceneMaterialVariants.ResolveVariantKeyOptions(snapshot, backendKind: backend);
+        var declaredLightmaps = snapshot.Lightmaps
+            .Where(static lm => lm != null && lm.Index >= 0)
+            .GroupBy(static lm => lm.Index)
+            .ToDictionary(static g => g.Key, static g => g.First());
+        var declaredLightmapsFrozen = declaredLightmaps.ToFrozenDictionary();
+        var pipelineOptions = SceneMaterialVariants.ResolveEffectivePipelineOptions(snapshot, activeCamera);
+
+        var uploadedMeshKeys = new Dictionary<int, int>();
+        var preparedRealMaterials = new Dictionary<int, (bool Ready, PreviewShaderIrFormat? PrimaryIr)>();
+        var preparedFallbackMaterials = new HashSet<int>();
+        var uploadedTextures = new HashSet<(int TextureIndex, bool Srgb)>();
+        var textureMeta = new Dictionary<int, Scene3DFallbackTextureMetadata>();
+        var draws = new List<Scene3DShaderDraw>(snapshot.Items.Count);
+        var drawIrFormats = new Dictionary<int, PreviewShaderIrFormat?>();
+        var drawIsExtendedFallback = new HashSet<int>();
+        int skippedMaterials = 0;
+        int skippedDraws = 0;
+        var forwardUnity = NumericsVector3.Normalize(new NumericsVector3(-activeCamera.ForwardRH.X, activeCamera.ForwardRH.Y, activeCamera.ForwardRH.Z));
+
+        var renderOpts = Scene3DShaderRenderOptions.UnifiedDefault with
+        {
+            EnableShadows = opts.EnableShadows && activeCamera.RenderShadows,
+            EnableSkybox = opts.EnableSkybox && activeCamera.ClearFlags == Scene3DCameraInfo.ClearFlagsSkybox,
+            EnableFog = opts.EnableFog,
+            EnableGpuOcclusionCulling = opts.EnableGpuOcclusionCulling,
+            RequireCpuReadback = true,
+            UseSharedPresent = false,
+            MeasureGpuTime = true
+        };
+
+        var result = ExecuteExtendedBenchmark(
+            sceneName: title,
+            backend: backend,
+            forceSoftware: opts.ForceSoftware,
+            width: opts.Width,
+            height: opts.Height,
+            steadyStateFrames: opts.SteadyStateFrames,
+            animationTime: opts.AnimationTimeSeconds,
+            draws: draws,
+            viewUnity: viewUnity,
+            projUnity: projUnity,
+            eyeUnity: eyeUnity,
+            lighting: lighting,
+            cameraNear: activeCamera.NearClip,
+            cameraFar: activeCamera.FarClip,
+            renderOpts: renderOpts,
+            uploadScene: renderer =>
+            {
+                if (opts.EnableSkybox && snapshot.Environment is { SkyboxMaterial.IsValid: true } env)
+                {
+                    try
+                    {
+                        var sky = session.TryPrepareSkyboxMaterial(env, cancellationToken, cache);
+                        if (sky != null)
+                        {
+                            renderer.SetSkyboxMaterial(sky);
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+                    {
+                        Logger.Warning($"Benchmark skybox preparation skipped for '{title}': {ex.Message}");
+                    }
+                }
+
+                for (int i = 0; i < snapshot.Items.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var item = snapshot.Items[i];
+                    if (item == null || item.IsCollider || !item.IsActive)
+                    {
+                        continue;
+                    }
+                    if (item.Layer is >= 0 and < 32 && (activeCamera.CullingMask & (1u << item.Layer)) == 0)
+                    {
+                        continue;
+                    }
+
+                    if (!TryUploadBenchmarkMesh(renderer, session, snapshot, item.MeshIndex, uploadedMeshKeys, cancellationToken, out int meshKey))
+                    {
+                        skippedDraws++;
+                        continue;
+                    }
+
+                    bool usedRealShader = false;
+                    int materialKey = 0;
+                    PreviewShaderIrFormat? primaryIr = null;
+                    bool isLightmapped = false;
+                    bool hasDirLm = false;
+                    bool hasShadowMask = false;
+                    bool enableCamShadows = opts.EnableShadows && activeCamera.RenderShadows && variantEnableShadows;
+
+                    if (opts.UseRealShaders
+                        && !SceneMaterialVariants.IsSpriteFallbackRenderItem(item)
+                        && (item.MaterialPathId != 0 || item.GameObjectPathId != 0)
+                        && variants.TryGetRealMaterialKey(
+                            item,
+                            declaredLightmapsFrozen,
+                            uses2DRenderer: false,
+                            variantFogMode,
+                            enableCamShadows,
+                            variantEnableAdditionalLights,
+                            backend,
+                            pipelineOptions,
+                            out int realMatKey,
+                            out isLightmapped,
+                            out hasDirLm,
+                            out hasShadowMask))
+                    {
+                        if (!preparedRealMaterials.TryGetValue(realMatKey, out var cachedMat))
+                        {
+                            bool ok = false;
+                            var basePrepOpts = new Scene3DShaderPrepareOptions(
+                                EnableShadows: enableCamShadows,
+                                EnableAdditionalLights: variantEnableAdditionalLights,
+                                EnableLightmap: isLightmapped,
+                                EnableDirLightmap: hasDirLm,
+                                EnableShadowmask: hasShadowMask,
+                                FogMode: variantFogMode)
+                            {
+                                ProjectLinearColorSpace = effectiveLinear
+                            };
+                            var prepOpts = Scene3DShaderPrepareOptions.ForEnvironment(basePrepOpts, snapshot.Environment, activeCamera) ?? basePrepOpts;
+                            try
+                            {
+                                var prepared = session.TryPrepareMaterial(snapshot, item, cache, cancellationToken, prepOpts);
+                                if (prepared != null && ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out _))
+                                {
+                                    primaryIr = DetectPrimaryShaderIrFormat(prepared.Scene);
+                                    renderer.AddMaterial(realMatKey, prepared.Scene);
+                                    ok = true;
+                                }
+                                else
+                                {
+                                    skippedMaterials++;
+                                }
+                            }
+                            catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+                            {
+                                skippedMaterials++;
+                                Logger.Warning($"Benchmark material '{item.MaterialName}' skipped on {backend}: {ex.Message}");
+                            }
+
+                            cachedMat = (ok, ok ? primaryIr : null);
+                            preparedRealMaterials[realMatKey] = cachedMat;
+                        }
+
+                        if (cachedMat.Ready)
+                        {
+                            materialKey = realMatKey;
+                            primaryIr = cachedMat.PrimaryIr;
+                            usedRealShader = true;
+                        }
+                    }
+
+                    if (!usedRealShader)
+                    {
+                        materialKey = Scene3DShaderKeyCodec.LiveOverrideFallbackMaterialKey(item.Index);
+                        if (preparedFallbackMaterials.Add(materialKey))
+                        {
+                            TryUploadBenchmarkFallbackTextures(renderer, snapshot, serializedFilesByName, item, cache, uploadedTextures, textureMeta);
+                            var fallbackData = ScenePbrMaterials.BuildFallbackPbrMaterialData(item, liveOverride: null, textureMeta, sessionTextureOverrides: null);
+                            if (fallbackData.HdrpLit != null && fallbackData.HdrpMaps.Any(static m => m.Texture == null && m.TextureIndex < 0))
+                            {
+                                fallbackData = fallbackData with { HdrpLit = null, HdrpMaps = [] };
+                            }
+                            renderer.SetFallbackMaterial(materialKey, fallbackData);
+                            if (IsExtendedFallbackMaterial(fallbackData))
+                            {
+                                drawIsExtendedFallback.Add(item.Index);
+                            }
+                        }
+                    }
+
+                    var worldUnity = Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(item.WorldMatrix);
+                    var centerRh = (item.WorldMin + item.WorldMax) * 0.5f;
+                    var worldCenterUnity = new NumericsVector3(-centerRh.X, centerRh.Y, centerRh.Z);
+                    var worldBoundsExtentUnity = NumericsVector3.Abs(item.WorldMax - item.WorldMin) * 0.5f;
+                    float viewDepth = NumericsVector3.Dot(worldCenterUnity - eyeUnity, forwardUnity);
+                    int lightmapIndex = declaredLightmaps.ContainsKey(item.LightmapIndex) ? item.LightmapIndex : -1;
+
+                    drawIrFormats[item.Index] = usedRealShader ? primaryIr : null;
+                    draws.Add(new Scene3DShaderDraw(
+                        ItemIndex: item.Index,
+                        MaterialKey: materialKey,
+                        MeshKey: meshKey,
+                        WorldUnity: worldUnity,
+                        ViewDepth: viewDepth,
+                        IsFallbackPbr: !usedRealShader,
+                        CastShadows: item.CastShadows,
+                        ReceiveShadows: item.ReceiveShadows,
+                        LightmapIndex: lightmapIndex,
+                        LightmapScaleOffset: item.LightmapScaleOffset,
+                        ReflectionProbeIndex: -1,
+                        WorldCenterUnity: worldCenterUnity,
+                        WorldBoundsExtentUnity: worldBoundsExtentUnity,
+                        ShadowPassOnly: item.IsShadowsOnly,
+                        RenderingLayerMask: item.RenderingLayerMask));
+                }
+            },
+            buildRouteTelemetry: renderedCount =>
+            {
+                int nativeSpirv = 0;
+                int dxbc = 0;
+                int dxil = 0;
+                int fallback = 0;
+                int extFallback = 0;
+                foreach (var kv in drawIrFormats)
+                {
+                    if (!kv.Value.HasValue)
+                    {
+                        fallback++;
+                        if (drawIsExtendedFallback.Contains(kv.Key))
+                        {
+                            extFallback++;
+                        }
+                    }
+                    else
+                    {
+                        switch (kv.Value.Value)
+                        {
+                            case PreviewShaderIrFormat.SpirV:
+                                nativeSpirv++;
+                                break;
+                            case PreviewShaderIrFormat.Dxil:
+                                dxil++;
+                                break;
+                            case PreviewShaderIrFormat.Dxbc:
+                                dxbc++;
+                                break;
+                            default:
+                                fallback++;
+                                break;
+                        }
+                    }
+                }
+                return new ShaderRouteTelemetry(
+                    NativeSpirVDrawCount: nativeSpirv,
+                    TranslatedDxbcDrawCount: dxbc,
+                    TranslatedDxilDrawCount: dxil,
+                    FallbackPbrDrawCount: fallback,
+                    ExtendedFallbackDrawCount: extFallback,
+                    SkippedOrFailedMaterialCount: skippedMaterials,
+                    SkippedOrFailedDrawCount: skippedDraws,
+                    TotalRenderedDraws: renderedCount);
+            },
+            captureFinalImage: forceCaptureImage,
+            capturedImage: out capturedImage,
+            cancellationToken: cancellationToken);
+
+        if (!string.IsNullOrWhiteSpace(opts.OutputDirectory) && capturedImage != null)
+        {
+            Directory.CreateDirectory(opts.OutputDirectory);
+            VisualPngCodec.SaveRgba8(Path.Combine(opts.OutputDirectory, $"{title}-{backend}.png"), capturedImage);
+        }
+
+        return result;
+    }
+
+    private static ExtendedVisualPerformanceMeasurement ExecuteExtendedBenchmark(
+        string sceneName,
+        ShaderPreviewBackendKind backend,
+        bool forceSoftware,
+        int width,
+        int height,
+        int steadyStateFrames,
+        float animationTime,
+        IReadOnlyList<Scene3DShaderDraw> draws,
+        NumericsMatrix4x4 viewUnity,
+        NumericsMatrix4x4 projUnity,
+        NumericsVector3 eyeUnity,
+        Scene3DEffectiveLighting lighting,
+        float cameraNear,
+        float cameraFar,
+        Scene3DShaderRenderOptions renderOpts,
+        Action<ShaderPreviewRenderer.SceneRenderer> uploadScene,
+        Func<int, ShaderRouteTelemetry>? buildRouteTelemetry,
+        bool captureFinalImage,
+        out VisualImageBuffer? capturedImage,
+        CancellationToken cancellationToken)
+    {
+        capturedImage = null;
+        long ramBefore = Process.GetCurrentProcess().WorkingSet64;
+        long managedBefore = GC.GetTotalMemory(forceFullCollection: false);
+        long ttffStart = Stopwatch.GetTimestamp();
+
+        using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend, forceSoftware);
+        using var scope = device.EnterContextScope();
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
+
+        long vramBaselineEmpty = PreviewMemoryMetrics.Capture(device).DeviceResourceBytes;
+        long prepStart = Stopwatch.GetTimestamp();
+        uploadScene(renderer);
+        double shaderPrepMs = Stopwatch.GetElapsedTime(prepStart).TotalMilliseconds;
+
+        var firstFrameOpts = renderOpts;
+        bool gpuTimersSupported = true;
+        string? gpuNote = null;
+        Scene3DShaderFrame firstFrame;
+        try
+        {
+            firstFrame = renderer.Render(
+                draws, viewUnity, projUnity, eyeUnity, width, height,
+                animationTime, cancellationToken, firstFrameOpts,
+                sceneLighting: lighting,
+                cameraNear: cameraNear,
+                cameraFar: cameraFar,
+                drawListRevision: 1);
+        }
+        catch (NotSupportedException ex)
+        {
+            gpuTimersSupported = false;
+            gpuNote = ex.Message;
+            firstFrameOpts = firstFrameOpts with { MeasureGpuTime = false };
+            firstFrame = renderer.Render(
+                draws, viewUnity, projUnity, eyeUnity, width, height,
+                animationTime, cancellationToken, firstFrameOpts,
+                sceneLighting: lighting,
+                cameraNear: cameraNear,
+                cameraFar: cameraFar,
+                drawListRevision: 1);
+        }
+
+        double ttffMs = Stopwatch.GetElapsedTime(ttffStart).TotalMilliseconds;
+        int pipelinesAfterWarmup = renderer.CompiledPipelineCount;
+        int renderedDrawCount = firstFrame.RenderedItemIndices.Count;
+        shaderPrepMs += renderer.LastFramePreparationMilliseconds;
+
+        var zeroReadbackOpts = firstFrameOpts with
+        {
+            RequireCpuReadback = false,
+            MeasureGpuTime = false
+        };
+        var zrFrame = renderer.Render(
+            draws, viewUnity, projUnity, eyeUnity, width, height,
+            animationTime + 0.016f, cancellationToken, zeroReadbackOpts,
+            sceneLighting: lighting,
+            cameraNear: cameraNear,
+            cameraFar: cameraFar,
+            drawListRevision: 1);
+        int zeroReadbackCount = zrFrame.RgbaPixels.Length > 0 ? 1 : 0;
+
+        var vkDevice = device as VulkanPreviewDevice;
+        var vkStatsBefore = vkDevice?.Stats;
+
+        var cpuSamples = new List<double>(steadyStateFrames);
+        var gpuSamples = new List<double>(steadyStateFrames);
+        long ramPeak = Process.GetCurrentProcess().WorkingSet64;
+        long vramTotalPeak = 0;
+        long vramBuffersPeak = 0;
+        long vramTexturesPeak = 0;
+        int steadyDrawCalls = 0;
+        int steadyInstancedDraws = 0;
+        int steadyCbMaps = 0;
+        int steadyMdiCalls = 0;
+        int steadyMdiDraws = 0;
+        int steadyMdiCommands = 0;
+        bool bindlessActive = false;
+        bool indirectCountActive = false;
+        int indirectDraws = 0;
+        long steadyUploadBytes = 0;
+        long steadyReadbackBytes = 0;
+
+        var measuredOpts = firstFrameOpts with
+        {
+            ReuseReadbackBuffer = true,
+            MeasureGpuTime = gpuTimersSupported
+        };
+
+        byte[]? finalPixels = null;
+        for (int i = 0; i < steadyStateFrames; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var frame = renderer.Render(
+                draws, viewUnity, projUnity, eyeUnity, width, height,
+                animationTime + (i + 2) * 0.016f, cancellationToken, measuredOpts,
+                sceneLighting: lighting,
+                cameraNear: cameraNear,
+                cameraFar: cameraFar,
+                drawListRevision: 1);
+
+            cpuSamples.Add(renderer.LastFrameCpuMilliseconds);
+            if (renderer.LastFrameGpuMetrics is { } gm)
+            {
+                gpuSamples.Add(gm.DrawMilliseconds + gm.PostProcessingMilliseconds + gm.OutputMilliseconds);
+                steadyUploadBytes += gm.UploadBytes;
+                steadyReadbackBytes += gm.ReadbackBytes;
+            }
+            steadyDrawCalls = renderer.LastFrameDrawCallCount;
+            steadyInstancedDraws = renderer.LastFrameInstancedDrawCallCount;
+            steadyCbMaps = renderer.LastFrameCbRingMapCount;
+            steadyMdiCalls = renderer.LastFrameMdiCallCount;
+            steadyMdiDraws = renderer.LastFrameMdiDrawCount;
+            steadyMdiCommands = renderer.LastFrameMdiCommandCount;
+            bindlessActive |= renderer.LastFrameBindlessActive;
+            indirectCountActive |= renderer.LastFrameMdiCountActive;
+            indirectDraws = renderer.LastIndirectDrawCount;
+
+            if (i == steadyStateFrames - 1)
+            {
+                long ws = Process.GetCurrentProcess().WorkingSet64;
+                if (ws > ramPeak) ramPeak = ws;
+                var vram = PreviewMemoryMetrics.Capture(device);
+                if (vram.DeviceResourceBytes > vramTotalPeak) vramTotalPeak = vram.DeviceResourceBytes;
+                if (vram.BufferBytes > vramBuffersPeak) vramBuffersPeak = vram.BufferBytes;
+                if (vram.TextureBytes > vramTexturesPeak) vramTexturesPeak = vram.TextureBytes;
+                if (captureFinalImage && frame.RgbaPixels.Length == checked(width * height * 4))
+                {
+                    finalPixels = (byte[])frame.RgbaPixels.Clone();
+                }
+            }
+        }
+
+        if (captureFinalImage && finalPixels != null)
+        {
+            capturedImage = new VisualImageBuffer(width, height, finalPixels);
+        }
+
+        var vkStatsAfter = vkDevice?.Stats;
+        var budget = device.QueryMemoryBudget();
+        int pipelinesAfterSteady = renderer.CompiledPipelineCount;
+        int steadyRecompilations = Math.Max(0, pipelinesAfterSteady - pipelinesAfterWarmup);
+
+        int descAllocPerFrame = 0;
+        int descReusePerFrame = 0;
+        int renderPassesPerFrame = 0;
+        int drawTimePsoCompiles = 0;
+        long submissionsPerFrame = 0;
+        long gpuWaitsPerFrame = 0;
+        long pipelineCacheBytes = 0;
+        if (vkStatsBefore.HasValue && vkStatsAfter.HasValue)
+        {
+            var before = vkStatsBefore.Value;
+            var after = vkStatsAfter.Value;
+            descAllocPerFrame = (int)Math.Max(0L, (after.DescriptorSetsAllocated - before.DescriptorSetsAllocated) / steadyStateFrames);
+            descReusePerFrame = (int)Math.Max(0L, (after.DescriptorSetsReused - before.DescriptorSetsReused) / steadyStateFrames);
+            renderPassesPerFrame = (int)Math.Max(0L, (after.RenderPassesBegun - before.RenderPassesBegun) / steadyStateFrames);
+            drawTimePsoCompiles = (int)Math.Max(0L, after.PipelinesCreatedDuringDraw - before.PipelinesCreatedDuringDraw);
+            submissionsPerFrame = Math.Max(0L, (after.Submissions - before.Submissions) / steadyStateFrames);
+            gpuWaitsPerFrame = Math.Max(0L, (after.GpuWaits - before.GpuWaits) / steadyStateFrames);
+            pipelineCacheBytes = after.PipelineCacheBytes;
+        }
+
+        renderer.ResetScene();
+        device.Flush();
+        var vramAfterReset = PreviewMemoryMetrics.Capture(device);
+        long ramAfterReset = Process.GetCurrentProcess().WorkingSet64;
+        long managedAfter = GC.GetTotalMemory(forceFullCollection: false);
+        long vramLeakDelta = Math.Max(0L, vramAfterReset.DeviceResourceBytes - vramBaselineEmpty);
+
+        cpuSamples.Sort();
+        double cpuMean = cpuSamples.Average();
+        double cpuMedian = ComputePercentileSorted(cpuSamples, 0.50);
+        double? cpuP95 = cpuSamples.Count >= 20 ? ComputePercentileSorted(cpuSamples, 0.95) : null;
+        double? cpuP99 = cpuSamples.Count >= 20 ? ComputePercentileSorted(cpuSamples, 0.99) : null;
+        double p99ToMedian = cpuMedian > 1e-6 ? ComputePercentileSorted(cpuSamples, 0.99) / cpuMedian : 0.0;
+
+        double? gpuMean = null;
+        double? gpuP95 = null;
+        double? gpuP99 = null;
+        if (gpuSamples.Count > 0)
+        {
+            gpuSamples.Sort();
+            gpuMean = gpuSamples.Average();
+            if (gpuSamples.Count >= 20)
+            {
+                gpuP95 = ComputePercentileSorted(gpuSamples, 0.95);
+                gpuP99 = ComputePercentileSorted(gpuSamples, 0.99);
+            }
+        }
+
+        double fps = cpuMean > 1e-6 ? 1000.0 / cpuMean : 0.0;
+        var core = new VisualPerformanceMeasurement(
+            SceneName: sceneName,
+            BackendName: device.BackendName,
+            BackendKind: device.BackendKind,
+            IsSoftwareBackend: device.Capabilities.IsSoftwareRenderer,
+            Width: width,
+            Height: height,
+            SampleCount: cpuSamples.Count,
+            TimeToFirstFrameMs: ttffMs,
+            ShaderPreparationMs: shaderPrepMs,
+            CpuFrameMeanMs: cpuMean,
+            CpuFrameMedianMs: cpuMedian,
+            CpuFrameP95Ms: cpuP95,
+            CpuFrameP99Ms: cpuP99,
+            GpuFrameMeanMs: gpuMean,
+            GpuFrameP95Ms: gpuP95,
+            GpuFrameP99Ms: gpuP99,
+            SteadyStateFps: fps,
+            RamWorkingSetBeforeBytes: ramBefore,
+            RamWorkingSetPeakBytes: ramPeak,
+            RamWorkingSetAfterResetBytes: ramAfterReset,
+            ManagedHeapDeltaBytes: managedAfter - managedBefore,
+            VramTotalPeakBytes: vramTotalPeak,
+            VramBuffersPeakBytes: vramBuffersPeak,
+            VramTexturesPeakBytes: vramTexturesPeak,
+            VramAfterResetBytes: vramAfterReset.DeviceResourceBytes,
+            DrawCallsPerFrame: steadyDrawCalls,
+            InstancedDrawCallsPerFrame: steadyInstancedDraws,
+            CbRingMapsPerFrame: steadyCbMaps,
+            GpuUploadBytesPerFrame: steadyStateFrames > 0 ? steadyUploadBytes / steadyStateFrames : 0,
+            ReadbacksPerFrameSteadyState: zeroReadbackCount,
+            ReadbacksPerFrameMeasuredCapture: 1,
+            ReadbackBytesPerMeasuredFrame: steadyStateFrames > 0 ? steadyReadbackBytes / steadyStateFrames : 0,
+            PipelineCompilationsWarmup: pipelinesAfterWarmup,
+            ShaderRecompilationsSteadyState: steadyRecompilations,
+            GpuTimingNote: gpuNote);
+
+        return new ExtendedVisualPerformanceMeasurement(
+            Core: core,
+            P99ToMedianRatio: p99ToMedian,
+            VramLeakDeltaBytes: vramLeakDelta,
+            BudgetLocalBytes: budget.LocalBudgetBytes,
+            BudgetLocalUsageBytes: budget.LocalUsageBytes,
+            BudgetNonLocalBytes: budget.NonLocalBudgetBytes,
+            BudgetNonLocalUsageBytes: budget.NonLocalUsageBytes,
+            DedicatedVideoMemoryBytes: budget.DedicatedVideoMemoryBytes,
+            MdiCallsPerFrame: steadyMdiCalls,
+            MdiDrawsPerFrame: steadyMdiDraws,
+            MdiCommandsPerFrame: steadyMdiCommands,
+            BindlessActive: bindlessActive,
+            IndirectCountActive: indirectCountActive,
+            IndirectDrawsPerFrame: indirectDraws,
+            PipelineCacheBytes: pipelineCacheBytes,
+            DescriptorSetsAllocatedPerFrame: descAllocPerFrame,
+            DescriptorSetsReusedPerFrame: descReusePerFrame,
+            RenderPassesBegunPerFrame: renderPassesPerFrame,
+            DrawTimePipelineCompilations: drawTimePsoCompiles,
+            SubmissionsPerFrame: submissionsPerFrame,
+            GpuWaitsPerFrame: gpuWaitsPerFrame,
+            SteadyStateDescriptorChurn: descAllocPerFrame,
+            ShaderRoutes: buildRouteTelemetry?.Invoke(renderedDrawCount));
+    }
+
+    private static VisualBackendComparisonSummary CompareCapturedImages(VisualImageBuffer? reference, VisualImageBuffer? candidate)
+    {
+        if (reference == null || candidate == null)
+        {
+            return new VisualBackendComparisonSummary(0.0, double.NaN, double.NaN, int.MaxValue, 0.0, false);
+        }
+
+        var (metrics, _, passed, _) = VisualImageMetrics.Compare(reference, candidate);
+        return new VisualBackendComparisonSummary(
+            Ssim: metrics.Ssim,
+            MaeRgb: metrics.MaeRgb,
+            RmseRgb: metrics.RmseRgb,
+            MaxAbsDiffRgb: metrics.MaxAbsDiffRgb,
+            PsnrDb: metrics.PsnrDb,
+            Passed: passed);
+    }
+
+    private static (
+        List<SyntheticMeshAsset> Meshes,
+        List<SyntheticMaterialAsset> Materials,
+        Scene3DShaderDraw[] Draws,
+        VisualCameraSettings Camera,
+        Scene3DEffectiveLighting Lighting,
+        HashSet<int> ExtendedMaterialKeys)
+        BuildHighDrawCountScene(HighDrawSceneBenchmarkOptions opts)
+    {
+        var (cubeVerts, cubeIndices) = BuildUnitBoxMesh();
+        var (planeVerts, planeIndices) = BuildGroundQuadMesh();
+        var meshes = new List<SyntheticMeshAsset>(2)
+        {
+            new(1, cubeVerts, cubeIndices),
+            new(2, planeVerts, planeIndices)
+        };
+
+        var albedoTex = CreateProceduralAlbedoTexture();
+        var normalTex = CreateProceduralNormalTexture();
+        var maskTex = CreateProceduralMaskTexture();
+
+        var materials = new List<SyntheticMaterialAsset>(opts.MaterialVariants + 1);
+        var extendedKeys = new HashSet<int>();
+        materials.Add(new SyntheticMaterialAsset(
+            1,
+            new FallbackPbrMaterialData(
+                BaseColorLinear: new NumericsVector4(0.32f, 0.34f, 0.37f, 1f),
+                EmissionColorLinear: NumericsVector4.Zero,
+                UvScaleOffset: new NumericsVector4(8f, 8f, 0f, 0f),
+                Metallic: 0.05f,
+                Smoothness: 0.35f,
+                BaseMap: albedoTex)));
+
+        for (int i = 0; i < opts.MaterialVariants; i++)
+        {
+            int matKey = i + 2;
+            float t = opts.MaterialVariants > 1 ? (float)i / (opts.MaterialVariants - 1) : 0f;
+            float hue = t * MathF.PI * 2f;
+            var color = new NumericsVector4(
+                0.30f + 0.45f * (0.5f + 0.5f * MathF.Sin(hue)),
+                0.30f + 0.45f * (0.5f + 0.5f * MathF.Sin(hue + 2.094f)),
+                0.30f + 0.45f * (0.5f + 0.5f * MathF.Sin(hue + 4.188f)),
+                1f);
+            bool extended = opts.IncludeExtendedPbr && (i % 4 == 0);
+            var data = new FallbackPbrMaterialData(
+                BaseColorLinear: color,
+                EmissionColorLinear: (i % 16 == 15) ? new NumericsVector4(color.X * 0.4f, color.Y * 0.4f, color.Z * 0.4f, 1f) : NumericsVector4.Zero,
+                UvScaleOffset: new NumericsVector4(1f, 1f, 0f, 0f),
+                Metallic: (i % 2 == 0) ? 0.1f + 0.8f * t : 0.0f,
+                Smoothness: 0.2f + 0.72f * t,
+                MaskMode: FallbackMaskPackingMode.HdrpUrpMaskMap,
+                BaseMap: albedoTex,
+                NormalMap: normalTex,
+                MaskMap: maskTex)
+            {
+                ClearCoat = extended ? 0.75f : 0f,
+                ClearCoatRoughness = 0.12f,
+                Anisotropy = extended && (i % 8 == 0) ? 0.45f : 0f,
+                IsSpecularWorkflow = extended && (i % 12 == 0),
+                SpecularColorLinear = new NumericsVector3(0.45f, 0.40f, 0.35f),
+                DetailAlbedoMap = extended ? albedoTex : null,
+                DetailNormalMap = extended ? normalTex : null,
+                DetailUvScaleOffset = new NumericsVector4(2f, 2f, 0f, 0f),
+                DetailAlbedoScale = 0.5f,
+                DetailNormalScale = 0.5f
+            };
+            materials.Add(new SyntheticMaterialAsset(matKey, data));
+            if (extended)
+            {
+                extendedKeys.Add(matKey);
+            }
+        }
+
+        int gridSide = Math.Max(1, (int)MathF.Ceiling(MathF.Sqrt(opts.DrawCount)));
+        float spacing = 1.6f;
+        float halfSpan = (gridSide - 1) * spacing * 0.5f;
+        float farDist = MathF.Max(220f, gridSide * spacing * 6f);
+        var eyeLh = new NumericsVector3(0f, halfSpan * 0.55f + 4.5f, -halfSpan * 1.95f - 6.0f);
+        var targetLh = new NumericsVector3(0f, 0.5f, 0f);
+        var fwdLh = NumericsVector3.Normalize(targetLh - eyeLh);
+
+        var camera = new VisualCameraSettings(
+            Name: "HighDrawBenchmarkCamera",
+            Position: [eyeLh.X, eyeLh.Y, eyeLh.Z],
+            RotationEuler: [0f, 0f, 0f],
+            Forward: [fwdLh.X, fwdLh.Y, fwdLh.Z],
+            Up: [0f, 1f, 0f],
+            FieldOfView: 48f,
+            Orthographic: false,
+            OrthographicSize: 5f,
+            NearClip: 0.1f,
+            FarClip: farDist,
+            ClearFlags: "Skybox",
+            BackgroundColor: [0.14f, 0.17f, 0.22f, 1f],
+            AllowHdr: true,
+            AllowMsaa: false);
+
+        var lighting = SyntheticVisualReferenceBuilder.BuildReferenceScene(opts.Width, opts.Height).EffectiveLighting;
+        var draws = new Scene3DShaderDraw[opts.DrawCount + 1];
+        float groundScale = MathF.Max(40f, gridSide * spacing * 1.5f);
+        draws[0] = new Scene3DShaderDraw(
+            ItemIndex: 0,
+            MaterialKey: 1,
+            MeshKey: 2,
+            WorldUnity: NumericsMatrix4x4.CreateScale(groundScale, 1f, groundScale) * NumericsMatrix4x4.CreateTranslation(0f, -0.6f, 0f),
+            ViewDepth: NumericsVector3.Distance(eyeLh, new NumericsVector3(0f, -0.6f, 0f)),
+            IsFallbackPbr: true,
+            CastShadows: Renderer.ShadowCastingModeOff,
+            ReceiveShadows: 1,
+            WorldCenterUnity: new NumericsVector3(0f, -0.6f, 0f),
+            WorldBoundsExtentUnity: new NumericsVector3(groundScale * 0.5f, 0.05f, groundScale * 0.5f));
+
+        for (int i = 0; i < opts.DrawCount; i++)
+        {
+            int xIdx = i % gridSide;
+            int zIdx = (i / gridSide) % gridSide;
+            int yIdx = i / (gridSide * gridSide);
+            float yOffset = yIdx * spacing + 0.15f * ((xIdx + zIdx) % 3);
+            var pos = new NumericsVector3(xIdx * spacing - halfSpan, yOffset, zIdx * spacing - halfSpan);
+            float yaw = (i % 16) * (MathF.PI / 8f);
+            float scale = 0.72f + 0.18f * (i % 4);
+            var world = NumericsMatrix4x4.CreateScale(scale)
+                * NumericsMatrix4x4.CreateRotationY(yaw)
+                * NumericsMatrix4x4.CreateTranslation(pos);
+            int matKey = 2 + (i % opts.MaterialVariants);
+            draws[i + 1] = new Scene3DShaderDraw(
+                ItemIndex: i + 1,
+                MaterialKey: matKey,
+                MeshKey: 1,
+                WorldUnity: world,
+                ViewDepth: NumericsVector3.Dot(pos - eyeLh, fwdLh),
+                IsFallbackPbr: true,
+                CastShadows: opts.EnableShadows && yIdx == 0 ? Renderer.ShadowCastingModeOn : Renderer.ShadowCastingModeOff,
+                ReceiveShadows: 1,
+                WorldCenterUnity: pos,
+                WorldBoundsExtentUnity: new NumericsVector3(scale * 0.5f));
+        }
+
+        return (meshes, materials, draws, camera, lighting, extendedKeys);
+    }
+
+    private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) BuildUnitBoxMesh()
+    {
+        var verts = new ShaderPreviewRenderer.Vertex[24];
+        var indices = new uint[36];
+        NumericsVector3[] normals =
+        [
+            NumericsVector3.UnitZ, -NumericsVector3.UnitZ,
+            NumericsVector3.UnitX, -NumericsVector3.UnitX,
+            NumericsVector3.UnitY, -NumericsVector3.UnitY
+        ];
+        NumericsVector3[] tangents =
+        [
+            NumericsVector3.UnitX, -NumericsVector3.UnitX,
+            -NumericsVector3.UnitZ, NumericsVector3.UnitZ,
+            NumericsVector3.UnitX, NumericsVector3.UnitX
+        ];
+        NumericsVector3[][] corners =
+        [
+            [new(-0.5f, -0.5f, 0.5f), new(0.5f, -0.5f, 0.5f), new(0.5f, 0.5f, 0.5f), new(-0.5f, 0.5f, 0.5f)],
+            [new(0.5f, -0.5f, -0.5f), new(-0.5f, -0.5f, -0.5f), new(-0.5f, 0.5f, -0.5f), new(0.5f, 0.5f, -0.5f)],
+            [new(0.5f, -0.5f, 0.5f), new(0.5f, -0.5f, -0.5f), new(0.5f, 0.5f, -0.5f), new(0.5f, 0.5f, 0.5f)],
+            [new(-0.5f, -0.5f, -0.5f), new(-0.5f, -0.5f, 0.5f), new(-0.5f, 0.5f, 0.5f), new(-0.5f, 0.5f, -0.5f)],
+            [new(-0.5f, 0.5f, 0.5f), new(0.5f, 0.5f, 0.5f), new(0.5f, 0.5f, -0.5f), new(-0.5f, 0.5f, -0.5f)],
+            [new(-0.5f, -0.5f, -0.5f), new(0.5f, -0.5f, -0.5f), new(0.5f, -0.5f, 0.5f), new(-0.5f, -0.5f, 0.5f)]
+        ];
+        NumericsVector2[] uvs = [new(0, 0), new(1, 0), new(1, 1), new(0, 1)];
+        for (int f = 0; f < 6; f++)
+        {
+            int vb = f * 4;
+            int ib = f * 6;
+            for (int c = 0; c < 4; c++)
+            {
+                verts[vb + c] = new ShaderPreviewRenderer.Vertex(
+                    Position: new NumericsVector4(corners[f][c], 1f),
+                    Normal: new NumericsVector4(normals[f], 0f),
+                    Tangent: new NumericsVector4(tangents[f], 1f),
+                    Color: NumericsVector4.One,
+                    Uv: new NumericsVector4(uvs[c], 0f, 0f),
+                    BlendWeights: NumericsVector4.UnitX);
+            }
+            indices[ib] = (uint)vb;
+            indices[ib + 1] = (uint)(vb + 1);
+            indices[ib + 2] = (uint)(vb + 2);
+            indices[ib + 3] = (uint)vb;
+            indices[ib + 4] = (uint)(vb + 2);
+            indices[ib + 5] = (uint)(vb + 3);
+        }
+        return (verts, indices);
+    }
+
+    private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) BuildGroundQuadMesh()
+    {
+        var n = new NumericsVector4(0f, 1f, 0f, 0f);
+        var t = new NumericsVector4(1f, 0f, 0f, 1f);
+        ShaderPreviewRenderer.Vertex[] verts =
+        [
+            new(new(-0.5f, 0f, 0.5f, 1f), n, t, NumericsVector4.One, new(0f, 0f, 0f, 0f), BlendWeights: NumericsVector4.UnitX),
+            new(new(0.5f, 0f, 0.5f, 1f), n, t, NumericsVector4.One, new(1f, 0f, 0f, 0f), BlendWeights: NumericsVector4.UnitX),
+            new(new(0.5f, 0f, -0.5f, 1f), n, t, NumericsVector4.One, new(1f, 1f, 0f, 0f), BlendWeights: NumericsVector4.UnitX),
+            new(new(-0.5f, 0f, -0.5f, 1f), n, t, NumericsVector4.One, new(0f, 1f, 0f, 0f), BlendWeights: NumericsVector4.UnitX)
+        ];
+        uint[] indices = [0, 1, 2, 0, 2, 3];
+        return (verts, indices);
+    }
+
+    private static ShaderPreviewTexture CreateProceduralAlbedoTexture()
+    {
+        byte[] px = new byte[4 * 4 * 4];
+        for (int y = 0; y < 4; y++)
+        {
+            for (int x = 0; x < 4; x++)
+            {
+                int o = (y * 4 + x) * 4;
+                bool checker = ((x + y) & 1) == 0;
+                px[o] = checker ? (byte)220 : (byte)176;
+                px[o + 1] = checker ? (byte)220 : (byte)182;
+                px[o + 2] = checker ? (byte)224 : (byte)190;
+                px[o + 3] = 255;
+            }
+        }
+        return new ShaderPreviewTexture(4, 4, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, px, 1, 0, 1, 0f, Srgb: true);
+    }
+
+    private static ShaderPreviewTexture CreateProceduralNormalTexture()
+    {
+        byte[] px = new byte[4 * 4 * 4];
+        for (int y = 0; y < 4; y++)
+        {
+            for (int x = 0; x < 4; x++)
+            {
+                int o = (y * 4 + x) * 4;
+                px[o] = (byte)(124 + (x & 1) * 8);
+                px[o + 1] = (byte)(124 + (y & 1) * 8);
+                px[o + 2] = 255;
+                px[o + 3] = 255;
+            }
+        }
+        return new ShaderPreviewTexture(4, 4, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, px, 1, 0, 1, 0f, Srgb: false);
+    }
+
+    private static ShaderPreviewTexture CreateProceduralMaskTexture()
+    {
+        byte[] px = new byte[4 * 4 * 4];
+        for (int i = 0; i < px.Length; i += 4)
+        {
+            px[i] = 128;
+            px[i + 1] = 235;
+            px[i + 2] = 0;
+            px[i + 3] = 180;
+        }
+        return new ShaderPreviewTexture(4, 4, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, px, 1, 0, 1, 0f, Srgb: false);
+    }
+
+    private static Scene3DCameraInfo? FindActiveBenchmarkCamera(Scene3DPreviewSnapshot snapshot) =>
+        snapshot.Environment?.Cameras.FirstOrDefault(static c => c is { IsActive: true, IsMain: true, IsOverlay: false })
+        ?? snapshot.Environment?.Cameras.FirstOrDefault(static c => c is { IsActive: true, IsOverlay: false })
+        ?? snapshot.Environment?.Cameras.FirstOrDefault(static c => c is { IsActive: true });
+
+    private static VisualCameraSettings ResolveDefaultBenchmarkCamera(Scene3DPreviewSnapshot snapshot)
+    {
+        var sceneCam = FindActiveBenchmarkCamera(snapshot);
+        if (sceneCam != null)
+        {
+            var posLh = new NumericsVector3(-sceneCam.PositionRH.X, sceneCam.PositionRH.Y, sceneCam.PositionRH.Z);
+            var fwdLh = NumericsVector3.Normalize(new NumericsVector3(-sceneCam.ForwardRH.X, sceneCam.ForwardRH.Y, sceneCam.ForwardRH.Z));
+            var upLh = NumericsVector3.Normalize(new NumericsVector3(-sceneCam.UpRH.X, sceneCam.UpRH.Y, sceneCam.UpRH.Z));
+            return new VisualCameraSettings(
+                Name: sceneCam.Name,
+                Position: [posLh.X, posLh.Y, posLh.Z],
+                RotationEuler: [0f, 0f, 0f],
+                Forward: [fwdLh.X, fwdLh.Y, fwdLh.Z],
+                Up: [upLh.X, upLh.Y, upLh.Z],
+                FieldOfView: sceneCam.FieldOfView > 0f ? sceneCam.FieldOfView : 60f,
+                Orthographic: sceneCam.OrthographicSize.HasValue,
+                OrthographicSize: sceneCam.OrthographicSize ?? 5f,
+                NearClip: sceneCam.NearClip > 0f ? sceneCam.NearClip : 0.1f,
+                FarClip: sceneCam.FarClip > sceneCam.NearClip ? sceneCam.FarClip : 1000f,
+                ClearFlags: sceneCam.ClearFlags switch
+                {
+                    Scene3DCameraInfo.ClearFlagsSolidColor => "SolidColor",
+                    Scene3DCameraInfo.ClearFlagsDepth => "Depth",
+                    Scene3DCameraInfo.ClearFlagsNothing => "Nothing",
+                    _ => "Skybox"
+                },
+                BackgroundColor: [sceneCam.BackgroundColor.X, sceneCam.BackgroundColor.Y, sceneCam.BackgroundColor.Z, sceneCam.BackgroundColor.W],
+                AllowHdr: sceneCam.AllowHdr ?? true,
+                AllowMsaa: sceneCam.AllowMsaa ?? false,
+                CullingMask: sceneCam.CullingMask);
+        }
+
+        var fMin = snapshot.FocusBoundsMin;
+        var fMax = snapshot.FocusBoundsMax;
+        if ((fMax - fMin).LengthSquared() < 1e-6f)
+        {
+            fMin = snapshot.BoundsMin;
+            fMax = snapshot.BoundsMax;
+        }
+        var centerRh = (fMin + fMax) * 0.5f;
+        var centerLh = new NumericsVector3(-centerRh.X, centerRh.Y, centerRh.Z);
+        float radius = MathF.Max(1f, (fMax - fMin).Length() * 0.5f);
+        var eyeLh = centerLh + new NumericsVector3(radius * 0.55f, radius * 0.35f, -radius * 1.9f);
+        var dirLh = NumericsVector3.Normalize(centerLh - eyeLh);
+
+        return new VisualCameraSettings(
+            Name: "AutoFramedCamera",
+            Position: [eyeLh.X, eyeLh.Y, eyeLh.Z],
+            RotationEuler: [0f, 0f, 0f],
+            Forward: [dirLh.X, dirLh.Y, dirLh.Z],
+            Up: [0f, 1f, 0f],
+            FieldOfView: 50f,
+            Orthographic: false,
+            OrthographicSize: 5f,
+            NearClip: MathF.Max(0.01f, radius * 0.005f),
+            FarClip: MathF.Max(500f, radius * 40f),
+            ClearFlags: snapshot.Environment?.SkyboxMaterial.IsValid == true ? "Skybox" : "SolidColor",
+            BackgroundColor: [0.15f, 0.17f, 0.21f, 1f],
+            AllowHdr: true,
+            AllowMsaa: false);
+    }
+
+    private static bool? ParseColorSpaceOverride(string? value) =>
+        value?.Trim().ToLowerInvariant() switch
+        {
+            "linear" => true,
+            "gamma" => false,
+            _ => null
+        };
+
+    private static Dictionary<string, string> BuildDiskPathLookup(IReadOnlyList<SerializedFile> files)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < files.Count; i++)
+        {
+            var sf = files[i];
+            if (!string.IsNullOrWhiteSpace(sf.fileName) && !string.IsNullOrWhiteSpace(sf.originalPath))
+            {
+                map.TryAdd(sf.fileName, sf.originalPath);
+                map.TryAdd(Path.GetFileName(sf.originalPath), sf.originalPath);
+            }
+        }
+        return map;
+    }
+
+    private static Dictionary<string, SerializedFile> BuildSerializedFileLookup(IReadOnlyList<SerializedFile> files)
+    {
+        var map = new Dictionary<string, SerializedFile>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < files.Count; i++)
+        {
+            var sf = files[i];
+            if (!string.IsNullOrWhiteSpace(sf.fileName))
+            {
+                map.TryAdd(sf.fileName, sf);
+            }
+            if (!string.IsNullOrWhiteSpace(sf.originalPath))
+            {
+                map.TryAdd(Path.GetFileName(sf.originalPath), sf);
+            }
+        }
+        return map;
+    }
+
+    private static bool TryUploadBenchmarkMesh(
+        ShaderPreviewRenderer.SceneRenderer renderer,
+        Scene3DShaderAssetSession session,
+        Scene3DPreviewSnapshot snapshot,
+        int meshIndex,
+        Dictionary<int, int> uploadedMeshKeys,
+        CancellationToken cancellationToken,
+        out int meshKey)
+    {
+        if (meshIndex < 0 || meshIndex >= snapshot.UniqueMeshes.Count)
+        {
+            meshKey = 0;
+            return false;
+        }
+        if (uploadedMeshKeys.TryGetValue(meshIndex, out meshKey))
+        {
+            return meshKey != 0;
+        }
+
+        int key = Scene3DShaderKeyCodec.SessionShaderMeshKey(meshIndex);
+        try
+        {
+            var unique = snapshot.UniqueMeshes[meshIndex];
+            var prepared = session.TryPrepareSplitMesh(snapshot, meshIndex, unique.PreparedGeometry, cancellationToken);
+            if (prepared != null && (prepared.PrepackedSplit != null || (prepared.Vertices.Length > 0 && prepared.Indices.Length >= 3)))
+            {
+                SceneMeshPacking.UploadPreparedMesh(renderer, key, prepared);
+                uploadedMeshKeys[meshIndex] = key;
+                meshKey = key;
+                return true;
+            }
+
+            var payload = Scene3DMeshGeometryBuilder.BuildFromUniqueMesh(unique);
+            if (payload.IsValid)
+            {
+                var converted = Scene3DShaderAssetSession.ConvertPayloadToVertices(payload);
+                renderer.AddMesh(key, converted.Vertices, converted.Indices);
+                uploadedMeshKeys[meshIndex] = key;
+                meshKey = key;
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+        {
+            Logger.Warning($"Benchmark mesh index {meshIndex} skipped: {ex.Message}");
+        }
+
+        uploadedMeshKeys[meshIndex] = 0;
+        meshKey = 0;
+        return false;
+    }
+
+    private static void TryUploadBenchmarkFallbackTextures(
+        ShaderPreviewRenderer.SceneRenderer renderer,
+        Scene3DPreviewSnapshot snapshot,
+        Dictionary<string, SerializedFile> serializedFilesByName,
+        Scene3DRenderItem item,
+        ShaderPreviewSceneCache cache,
+        HashSet<(int TextureIndex, bool Srgb)> uploaded,
+        Dictionary<int, Scene3DFallbackTextureMetadata> textureMeta)
+    {
+        TryUploadOneFallbackTexture(renderer, snapshot, serializedFilesByName, item.TextureIndex, srgb: true, preserveAlpha: item.PreserveAlpha, cache, uploaded, textureMeta);
+        TryUploadOneFallbackTexture(renderer, snapshot, serializedFilesByName, item.NormalTextureIndex, srgb: false, preserveAlpha: true, cache, uploaded, textureMeta);
+        TryUploadOneFallbackTexture(renderer, snapshot, serializedFilesByName, item.MaskTextureIndex, srgb: false, preserveAlpha: true, cache, uploaded, textureMeta);
+        TryUploadOneFallbackTexture(renderer, snapshot, serializedFilesByName, item.EmissionTextureIndex, srgb: true, preserveAlpha: false, cache, uploaded, textureMeta);
+    }
+
+    private static void TryUploadOneFallbackTexture(
+        ShaderPreviewRenderer.SceneRenderer renderer,
+        Scene3DPreviewSnapshot snapshot,
+        Dictionary<string, SerializedFile> serializedFilesByName,
+        int textureIndex,
+        bool srgb,
+        bool preserveAlpha,
+        ShaderPreviewSceneCache cache,
+        HashSet<(int TextureIndex, bool Srgb)> uploaded,
+        Dictionary<int, Scene3DFallbackTextureMetadata> textureMeta)
+    {
+        if (textureIndex < 0 || textureIndex >= snapshot.UniqueTextures.Count || uploaded.Contains((textureIndex, srgb)))
+        {
+            return;
+        }
+
+        try
+        {
+            Texture2D? sourceTex = null;
+            if (snapshot.DirectTexturesByIndex != null && snapshot.DirectTexturesByIndex.TryGetValue(textureIndex, out var directTex))
+            {
+                sourceTex = directTex;
+            }
+            else
+            {
+                var texRef = snapshot.UniqueTextures[textureIndex];
+                if (!string.IsNullOrWhiteSpace(texRef.AssetUniqueId))
+                {
+                    int hashIdx = texRef.AssetUniqueId.LastIndexOf('#');
+                    if (hashIdx > 0 && long.TryParse(texRef.AssetUniqueId.AsSpan(hashIdx + 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long pathId))
+                    {
+                        var filePart = texRef.AssetUniqueId[..hashIdx];
+                        if ((serializedFilesByName.TryGetValue(filePart, out var sf)
+                                || serializedFilesByName.TryGetValue(Path.GetFileName(filePart), out sf))
+                            && sf.TryGetObject(pathId, out var obj)
+                            && obj is Texture2D resolvedTex)
+                        {
+                            sourceTex = resolvedTex;
+                        }
+                    }
+                }
+            }
+
+            if (sourceTex != null)
+            {
+                var decoded = ShaderPreviewService.ReadTexture(sourceTex, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: srgb, cache);
+                if (decoded is { Dimension: ShaderPreviewTextureDimension.Texture2D })
+                {
+                    renderer.UploadFallbackSceneTexture(textureIndex, decoded, srgb);
+                    bool hasTransparent = decoded.Format == PreviewTextureFormat.Rgba8Unorm && ScenePbrMaterials.HasTransparentPixels(decoded.Pixels);
+                    textureMeta.TryGetValue(textureIndex, out var existing);
+                    textureMeta[textureIndex] = new Scene3DFallbackTextureMetadata(
+                        Width: decoded.Width,
+                        Height: decoded.Height,
+                        HasTransparentPixels: existing.HasTransparentPixels || hasTransparent,
+                        PreserveAlpha: existing.PreserveAlpha || preserveAlpha,
+                        HasSrgbGpu: existing.HasSrgbGpu || srgb,
+                        HasLinearGpu: existing.HasLinearGpu || !srgb,
+                        Version: existing.Version + 1);
+                }
+                uploaded.Add((textureIndex, srgb));
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+        {
+            Logger.Warning($"Benchmark fallback texture index {textureIndex} skipped: {ex.Message}");
+        }
+    }
+
+    private static PreviewShaderIrFormat? DetectPrimaryShaderIrFormat(ShaderPreviewScene scene)
+    {
+        PreviewShaderIrFormat? detected = null;
+        for (int i = 0; i < scene.Operations.Count; i++)
+        {
+            if (scene.Operations[i] is not ShaderPreviewProgramOperation progOp)
+            {
+                continue;
+            }
+            foreach (var stage in progOp.Stages)
+            {
+                if (stage.Bytecode == null || stage.Bytecode.Length == 0)
+                {
+                    continue;
+                }
+                try
+                {
+                    var fmt = VulkanShaderFormatDetector.Detect(stage.Bytecode);
+                    if (fmt == PreviewShaderIrFormat.Dxil)
+                    {
+                        return PreviewShaderIrFormat.Dxil;
+                    }
+                    if (fmt == PreviewShaderIrFormat.SpirV && detected != PreviewShaderIrFormat.Dxbc)
+                    {
+                        detected = PreviewShaderIrFormat.SpirV;
+                    }
+                    else if (fmt == PreviewShaderIrFormat.Dxbc)
+                    {
+                        detected = PreviewShaderIrFormat.Dxbc;
+                    }
+                }
+                catch (InvalidDataException)
+                {
+                }
+                catch (NotSupportedException)
+                {
+                }
+            }
+        }
+        return detected;
+    }
+
+    private static bool IsExtendedFallbackMaterial(FallbackPbrMaterialData data) =>
+        data.IsSpecularWorkflow
+        || data.DetailAlbedoMap != null
+        || data.DetailNormalMap != null
+        || data.HeightMap != null
+        || data.ClearCoat > 0f
+        || MathF.Abs(data.Anisotropy) > 1e-5f
+        || data.Transmission > 0f
+        || data.SubsurfaceMask > 0f
+        || data.Stencil != null;
 
     public static VisualPerformanceComparisonReport BuildComparisonReport(
         IReadOnlyList<VisualPerformanceMeasurement> current,

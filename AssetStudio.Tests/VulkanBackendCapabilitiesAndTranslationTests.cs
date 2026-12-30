@@ -277,7 +277,7 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
                     State: new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = true, ZTest = ShaderPreviewDepth.LEqual },
                     VertexAttributes: [new("POSITION", 0, 0, 3), new("TEXCOORD", 0, 12, 2), new("TEXCOORD", 1, 20, 1)],
                     VertexStride: 24,
-                    NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, vs),
+                    NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, vs) { IsEngineInternal = true },
                     NativeFragment: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, fsBindless, RuntimeTextureCount: 4))));
             }
 
@@ -546,7 +546,7 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
         const int size = 128;
         var view = NumericsMatrix4x4.CreateLookAt(new NumericsVector3(0, 0.4f, 3.8f), NumericsVector3.Zero, NumericsVector3.UnitY);
         var proj = NumericsMatrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.1f, 50f);
-        var (v, p, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(view, proj, new NumericsVector3(0, 0.4f, 3.8f));
+        var (v, p, eye) = ShaderPreviewRenderer.ConvertSceneCamera(view, proj, new NumericsVector3(0, 0.4f, 3.8f));
 
         var vertices = new ShaderPreviewRenderer.Vertex[]
         {
@@ -607,7 +607,7 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
                 Scene3DSceneBuilder.FinalizeSceneLights([sun], env), true, env, eye);
 
             using var vk = new VulkanPreviewDevice(forceSoftware: false);
-            using var vkScene = new D3D11ShaderPreviewRenderer.SceneRenderer(vk);
+            using var vkScene = new ShaderPreviewRenderer.SceneRenderer(vk);
             vkScene.SetFallbackMaterial(1, baseMat);
             vkScene.SetFallbackMaterial(2, emissiveMat);
             vkScene.AddMesh(1, vertices, indices);
@@ -616,7 +616,7 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
             if (D3D11Supported.Value)
             {
                 using var d3d = new D3D11PreviewDevice();
-                using var d3dScene = new D3D11ShaderPreviewRenderer.SceneRenderer(d3d);
+                using var d3dScene = new ShaderPreviewRenderer.SceneRenderer(d3d);
                 d3dScene.SetFallbackMaterial(1, baseMat);
                 d3dScene.SetFallbackMaterial(2, emissiveMat);
                 d3dScene.AddMesh(1, vertices, indices);
@@ -789,12 +789,12 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
 
             var directPipe = device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: DummyStage(), Fragment: DummyStage(), State: blendState, VertexAttributes: attrs, VertexStride: 24,
-                NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()),
+                NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()) { IsEngineInternal = true },
                 NativeFragment: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildSingleSamplerFragmentShader())));
 
             var bindlessPipe = device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: DummyStage(), Fragment: DummyStage(), State: blendState, VertexAttributes: attrs, VertexStride: 24,
-                NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()),
+                NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()) { IsEngineInternal = true },
                 NativeFragment: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildBindlessSamplerFragmentShader(), RuntimeTextureCount: 4)));
 
             // Non-optimized direct path
@@ -901,7 +901,7 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
                 State: new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = false, ZTest = ShaderPreviewDepth.Off },
                 VertexAttributes: [new("POSITION", 0, 0, 3), new("TEXCOORD", 0, 12, 2), new("TEXCOORD", 1, 20, 1)],
                 VertexStride: 24,
-                NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()),
+                NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()) { IsEngineInternal = true },
                 NativeFragment: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildSet0UboSet1BindlessFragmentShader(), RuntimeTextureCount: 2)));
 
             int set1Slot0 = VulkanPreviewDevice.PackDescriptorSlot(1, 0);
@@ -977,7 +977,7 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
             State: new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = false, ZTest = ShaderPreviewDepth.Off },
             VertexAttributes: [new("POSITION", 0, 0, 3), new("TEXCOORD", 0, 12, 2), new("TEXCOORD", 1, 20, 1)],
             VertexStride: 24,
-            NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()),
+            NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()) { IsEngineInternal = true },
             NativeFragment: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV,
                 SpirVFactory.BuildSet0UboSet1BindlessFragmentShader(), RuntimeTextureCount: 4)));
         device.SetRenderPass(new PreviewRenderPassDesc(rt, default, pipe, 0, 0, size, size));
@@ -1080,7 +1080,7 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
                 State: new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = false, ZTest = ShaderPreviewDepth.Off },
                 VertexAttributes: [new("POSITION", 0, 0, 3), new("TEXCOORD", 0, 12, 2), new("TEXCOORD", 1, 20, 1)],
                 VertexStride: 24,
-                NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()),
+                NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()) { IsEngineInternal = true },
                 NativeFragment: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, badSetFs))));
         }
     }
@@ -1118,7 +1118,7 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
             State: new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = true, ZTest = ShaderPreviewDepth.LEqual },
             VertexAttributes: [new("POSITION", 0, 0, 3), new("TEXCOORD", 0, 12, 2), new("TEXCOORD", 1, 20, 1)],
             VertexStride: 24,
-            NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()),
+            NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()) { IsEngineInternal = true },
             NativeFragment: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildBindlessSamplerFragmentShader(), RuntimeTextureCount: runtimeTextureCount)));
     }
 
@@ -1182,7 +1182,7 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
                     State: new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = true, ZTest = ShaderPreviewDepth.LEqual },
                     VertexAttributes: [new("POSITION", 0, 0, 3), new("TEXCOORD", 0, 12, 2), new("TEXCOORD", 1, 20, 1)],
                     VertexStride: 24,
-                    NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()),
+                    NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()) { IsEngineInternal = true },
                     NativeFragment: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildSingleSamplerFragmentShader())));
 
             GpuIndirectBufferHandle indBuf = default;
