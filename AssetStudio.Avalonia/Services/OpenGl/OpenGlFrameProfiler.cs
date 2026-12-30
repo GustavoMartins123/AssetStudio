@@ -148,6 +148,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice
                 if (valid)
                 {
                     sample.CopyTo(_lastCompletedTimes);
+                HasFreshTimestamps = true;
                 }
             }
         }

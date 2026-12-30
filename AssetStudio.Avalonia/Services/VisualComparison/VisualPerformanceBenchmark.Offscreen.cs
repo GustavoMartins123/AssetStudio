@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Vulkan;
+using AssetStudio.Avalonia.Services.OpenGl;
 
 namespace AssetStudio.Avalonia.Services.VisualComparison;
 
@@ -161,7 +162,7 @@ public static partial class VisualPerformanceBenchmark
                 _csv = Open("frames.csv");
                 _frames = Open("frames.jsonl");
                 _contents = Open("contents.jsonl");
-                _csv.WriteLine("phase,index,simulatedSeconds,wallMs,rendererCpuMs,gpuSampleMs,allocatedBytes,workingSet,deviceBytes,driverLocalBytes,eligible,reported,missing,coverageId,draws,pipelines,readbackBytes");
+                _csv.WriteLine("phase,index,simulatedSeconds,wallMs,rendererCpuMs,gpuSampleMs,allocatedBytes,workingSet,deviceBytes,driverLocalBytes,eligible,reported,missing,coverageId,draws,pipelines,readbackBytes,glPrograms,glFbos,glVaos,glBufferReadBytes,glNativeDispatches,glCpuDispatches,glQueued,glCompleted,glSynchronousReads");
             }
             catch
             {
@@ -233,6 +234,7 @@ public static partial class VisualPerformanceBenchmark
             {
                 D3D11PreviewDevice d3d => d3d.AdapterLuid,
                 VulkanPreviewDevice vk when vk.ZeroCopyCapabilities.DeviceLuidValid => vk.ZeroCopyCapabilities.DeviceLuid,
+                OpenGlPreviewDevice gl => gl.ContextCapabilities.AdapterLuid,
                 _ => budget.AdapterLuid
             };
             _device = new
@@ -240,6 +242,7 @@ public static partial class VisualPerformanceBenchmark
                 device.BackendKind, device.BackendName, budget.AdapterName, adapterLuid = luid,
                 device.Capabilities.IsSoftwareRenderer, budget.Architecture, budget.BudgetSource,
                 dxgiDriverVersion = (device as D3D11PreviewDevice)?.QueryDriverVersion(),
+                openGl = (device as OpenGlPreviewDevice)?.ContextCapabilities.Profile,
                 vulkan = (device as VulkanPreviewDevice)?.ContextCapabilities
             };
             Request.VerifyDevice(device.BackendKind, luid, device.Capabilities.IsSoftwareRenderer);
@@ -348,6 +351,9 @@ public static partial class VisualPerformanceBenchmark
                 _cpu.Add(cpu);
                 if (gpuMs.HasValue) _gpu.Add(gpuMs.Value);
             }
+            var gl = device as OpenGlPreviewDevice;
+            var activity = gl?.CaptureResourceActivity();
+            var transfers = gl?.TransferMetrics;
             var row = new
             {
                 session = _session, phase, index, simulatedSeconds = time, wallMs = wall, rendererCpuMs = cpu,
@@ -359,12 +365,12 @@ public static partial class VisualPerformanceBenchmark
                 renderer.LastFrameInstancedInstanceCount, renderer.LastFrameCbRingMapCount, renderer.LastFrameMdiDrawCount,
                 renderer.CompiledPipelineCount, renderer.LastUrpDepthPrepassRan, renderer.LastFrameSkippedHdrpDepthPrepass,
                 renderer.LastFrameSsrActive, renderer.LastFrameVolumetricFogActive, renderer.LastFrameAdvancedPostFxPassCount,
-                readbackBytes = frame.RgbaPixels.LongLength,
+                readbackBytes = frame.RgbaPixels.LongLength, openGlResources = activity, openGlTransfers = transfers,
                 heaps = (device as VulkanPreviewDevice)?.QueryPerHeapBudgets()
             };
             _frames.WriteLine(JsonSerializer.Serialize(row, _compact));
             _csv.WriteLine(FormattableString.Invariant(
-                $"{phase},{index},{time:R},{wall:R},{cpu:R},{gpuMs:R},{allocation},{ram},{tracked},{driver},{_expected.Count},{reported.Count},{missing},{_changes},{renderer.LastFrameDrawCallCount},{renderer.CompiledPipelineCount},{frame.RgbaPixels.LongLength}"));
+                $"{phase},{index},{time:R},{wall:R},{cpu:R},{gpuMs:R},{allocation},{ram},{tracked},{driver},{_expected.Count},{reported.Count},{missing},{_changes},{renderer.LastFrameDrawCallCount},{renderer.CompiledPipelineCount},{frame.RgbaPixels.LongLength},{activity?.ProgramsCompiled},{activity?.FboCreations},{activity?.VaoCreations},{activity?.BufferReadBytes},{activity?.NativeDispatches},{activity?.CpuDispatches},{transfers?.Queued},{transfers?.Completed},{transfers?.DirectReads}"));
             if (phase == "initial")
             {
                 Snapshot(device, "initial");
@@ -380,6 +386,8 @@ public static partial class VisualPerformanceBenchmark
             _snapshots[phase] = new
             {
                 logical = PreviewMemoryMetrics.CaptureDetailed(device), budget = device.QueryMemoryBudget(),
+                openGlResources = (device as OpenGlPreviewDevice)?.CaptureResourceActivity(),
+                openGlTransfers = (device as OpenGlPreviewDevice)?.TransferMetrics,
                 stats = vk?.Stats, heaps = vk?.QueryHeapMetrics(), events = vk?.CaptureMemoryHistory()
             };
         }

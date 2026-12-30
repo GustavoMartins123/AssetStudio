@@ -587,7 +587,7 @@ internal sealed partial class ShaderPreviewRenderer
                 var perfHub = PerformanceMetricsHub.Default;
                 if (perfHub.IsDetailedCollectionEnabled)
                 {
-                    double? gpuFrameMs = LastFrameGpuMetrics is { } gpu
+                    double? gpuFrameMs = LastFrameGpuMetrics is { HasFreshTimestamps: true } gpu
                         ? gpu.DrawMilliseconds + gpu.PostProcessingMilliseconds + gpu.OutputMilliseconds
                         : null;
                     perfHub.RecordFrameTime(

@@ -58,7 +58,7 @@ internal abstract class GpuFrameProfiler(IShaderPreviewDevice device) : IDisposa
         _uploadBytes = 0;
         WaitMilliseconds = CpuCopyMilliseconds = 0;
         SynchronousReadMilliseconds = null;
-        HasFreshTimestamps = device is not (D3D11PreviewDevice or VulkanPreviewDevice);
+        HasFreshTimestamps = device is not (D3D11PreviewDevice or VulkanPreviewDevice or OpenGlPreviewDevice);
         _active = true;
         Attach(this);
         return this;
