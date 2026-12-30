@@ -44,7 +44,11 @@ internal sealed partial class SourceWriter
             if (merge.Op is 246 or 247 && !boundaries.Add(merge[0])) return null;
             if (merge.Op == 246)
             {
-                if (exit.Op != 249) return null;
+                // ESSL 3.00 drivers can defer compilation of a dynamic switch
+                // until draw. Keep a conditional loop header as an if/break
+                // when one arm exits the loop directly, including its Phi copies.
+                bool conditional = IsEs300 && exit.Op == 250 && (exit[1] == merge[0] || exit[2] == merge[0]);
+                if (exit.Op != 249 && !conditional) return null;
                 plan.Add(new(RegionKind.Loop, block));
                 work.Push((new(RegionKind.LoopJoin, blocks[merge[0]]), scope));
                 work.Push((new(RegionKind.EndLoop, block), scope));
@@ -53,12 +57,15 @@ internal sealed partial class SourceWriter
             plan.Add(new(RegionKind.Body, block));
             if (exit.Op == 249)
                 work.Push((new(RegionKind.Visit, blocks[exit[0]], block), scope));
-            else if (exit.Op == 250 && merge.Op == 247)
+            else if (exit.Op == 250 && merge.Op is 246 or 247)
             {
                 plan.Add(new(RegionKind.If, block));
-                work.Push((new(RegionKind.Join, blocks[merge[0]]), scope));
+                if (merge.Op == 247)
+                {
+                    work.Push((new(RegionKind.Join, blocks[merge[0]]), scope));
+                    scope = scope with { Join = merge[0] };
+                }
                 work.Push((new(RegionKind.EndIf, block), scope));
-                scope = scope with { Join = merge[0] };
                 work.Push((new(RegionKind.Visit, blocks[exit[2]], block), scope));
                 work.Push((new(RegionKind.Else, block), scope));
                 work.Push((new(RegionKind.Visit, blocks[exit[1]], block), scope));

@@ -32,25 +32,29 @@ internal sealed partial class SourceWriter
     private bool IsMetal => target == ShaderTarget.Msl;
     private bool IsHlsl => target == ShaderTarget.Hlsl;
     private bool IsEs => target == ShaderTarget.GlslEs;
+    private readonly GlslEsProfile esProfile;
+    private bool IsEs300 => IsEs && esProfile == GlslEsProfile.Es300;
     private bool IsGl => target is ShaderTarget.Glsl or ShaderTarget.GlslEs;
     private SpirvStage Stage => query.Entry.Stage;
     private ShaderInterface Signature => query.Interface;
     private string EntryName => IsMetal ? "shaderMain" : "main";
     private WordInstruction Def(uint id) => query.Program.Definition(id);
 
-    private SourceWriter(ShaderQuery selection, ShaderTarget profile, CancellationToken token)
+    private SourceWriter(ShaderQuery selection, ShaderTarget profile, CancellationToken token, GlslEsProfile esProfile)
     {
         query = selection;
         target = profile;
+        this.esProfile = esProfile;
         cancellation = token;
         bindings = query.Bindings(target);
     }
 
-    internal static GeneratedShader Write(ShaderQuery query, ShaderTarget target, CancellationToken cancellation)
+    internal static GeneratedShader Write(ShaderQuery query, ShaderTarget target, CancellationToken cancellation,
+        GlslEsProfile esProfile)
     {
         cancellation.ThrowIfCancellationRequested();
         ShaderTiming.Mark("emission.begin");
-        try { return new SourceWriter(query, target, cancellation).Generate(); }
+        try { return new SourceWriter(query, target, cancellation, esProfile).Generate(); }
         finally { ShaderTiming.Mark("emission.end"); }
     }
 
@@ -83,9 +87,13 @@ internal sealed partial class SourceWriter
                     prefix.AppendLine("#extension GL_ARB_shader_viewport_layer_array : require");
                 return "GLSL 4.50";
             case ShaderTarget.GlslEs:
-                prefix.AppendLine("#version 310 es").AppendLine("precision highp float;")
+                if (esProfile is not (GlslEsProfile.Es300 or GlslEsProfile.Es310))
+                    throw Unsupported(Def(query.Entry.Function), $"GLSL ES profile {(int)esProfile}");
+                if (IsEs300 && Stage == SpirvStage.Compute)
+                    throw Unsupported(Def(query.Entry.Function), "Compute in GLSL ES 3.00 (requires 3.10)");
+                prefix.AppendLine(IsEs300 ? "#version 300 es" : "#version 310 es").AppendLine("precision highp float;")
                     .AppendLine("precision highp int;").AppendLine("precision highp sampler2D;");
-                return "GLSL ES 3.10";
+                return IsEs300 ? "GLSL ES 3.00" : "GLSL ES 3.10";
             case ShaderTarget.Hlsl:
                 return Stage switch
                 {

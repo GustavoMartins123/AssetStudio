@@ -205,7 +205,8 @@ internal sealed partial class ShaderQuery
         return [];
     }
 
-    private ShaderResult<GeneratedShader> Translate(ShaderTarget target, CancellationToken cancellation)
+    private ShaderResult<GeneratedShader> Translate(ShaderTarget target, CancellationToken cancellation,
+        GlslEsProfile esProfile = GlslEsProfile.Es310)
     {
         ShaderResult<GeneratedShader> Failure(ShaderIssue issue) =>
             new(issue with { Entry = Entry.Name, Stage = Entry.Stage, Target = target, Operation = "emission" });
@@ -213,7 +214,7 @@ internal sealed partial class ShaderQuery
         {
             cancellation.ThrowIfCancellationRequested();
             Program.CheckComplete();
-            return new(SourceWriter.Write(this, target, cancellation));
+            return new(SourceWriter.Write(this, target, cancellation, esProfile));
         }
         catch (ShaderFault fault) { return Failure(fault.Issue); }
         catch (OperationCanceledException) { return Failure(new(ShaderStatus.Cancelled, "Generation cancelled.")); }

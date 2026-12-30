@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -30,7 +30,7 @@ internal sealed partial class SourceWriter
                 case 12 when Stage == SpirvStage.Fragment:
                 case 17 or 38 when Stage == SpirvStage.Compute:
                     break;
-                case 9 when Stage == SpirvStage.Fragment && IsGl:
+                case 9 when Stage == SpirvStage.Fragment && IsGl && !IsEs300:
                     Line("layout(early_fragment_tests) in;");
                     break;
                 case 9 when Stage == SpirvStage.Fragment && IsHlsl:

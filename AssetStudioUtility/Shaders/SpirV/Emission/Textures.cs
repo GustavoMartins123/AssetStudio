@@ -24,6 +24,9 @@ internal sealed partial class SourceWriter
         }
     }
 
+    internal static string CombinedSamplerName(SpirvStage stage, uint image, uint sampler)
+        => $"{stage}_pair{image}_{sampler}";
+
     private void CombineTextures()
     {
         foreach (var slot in bindings)
@@ -31,11 +34,15 @@ internal sealed partial class SourceWriter
             if (slot.PairedImageId is not uint image) continue;
             uint sampler = slot.Id;
             var type = Def(Def(Def(image)[0])[2]);
-            string name = $"{StagePrefix}pair{image}_{sampler}";
+            string name = CombinedSamplerName(Stage, image, sampler);
             names[sampler] = name;
-            Line($"layout(binding = {slot.Slot}) uniform {(IsEs ? "highp " : "")}{GlSampler(type)} {name};");
+            Line($"{SamplerLayout(slot)}uniform {(IsEs ? "highp " : "")}{GlSampler(type)} {name};");
         }
     }
+
+    // ESSL 3.00 §4.4 has no binding qualifier. The host assigns the planned
+    // texture units and uniform block indices after linking (ES 3.0 §2.11).
+    private string SamplerLayout(ShaderBinding slot) => IsEs300 ? "" : $"layout(binding = {slot.Slot}) ";
 
     private static string GlPrefix(string scalar) => scalar switch
     {
@@ -80,7 +87,7 @@ internal sealed partial class SourceWriter
             throw Unsupported(type, "Image type, multisampling or invalid depth mode");
         if (type[5] == 1)
         {
-            if (combined || type[2] != 1 || type[3] != 0 || type[4] > 1 || type[6] != 1 ||
+            if (IsEs300 || combined || type[2] != 1 || type[3] != 0 || type[4] > 1 || type[6] != 1 ||
                 type[4] == 1 && (IsEs || IsMetal))
                 throw Unsupported(type, "Multisample texture dimension, depth or storage");
             var component = Type(type[1]);
@@ -104,7 +111,7 @@ internal sealed partial class SourceWriter
         if (IsGl)
         {
             var slot = Slot(resource, "texture");
-            Line($"layout(binding = {slot.Slot}) uniform {(IsEs ? "highp " : "")}{GlSampler(type)} {name}{suffix};");
+            Line($"{SamplerLayout(slot)}uniform {(IsEs ? "highp " : "")}{GlSampler(type)} {name}{suffix};");
             return;
         }
         if (IsMetal)
@@ -177,7 +184,7 @@ internal sealed partial class SourceWriter
         if (IsGl)
         {
             var original = query.SampledDescriptors(d);
-            sampler = $"{StagePrefix}pair{original.Image}_{original.Sampler}";
+            sampler = CombinedSamplerName(Stage, original.Image, original.Sampler);
             names[d[1]] = sampler;
         }
         aliases[d[1]] = IsGl ? sampler : image;

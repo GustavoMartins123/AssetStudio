@@ -57,6 +57,8 @@ internal sealed partial class SourceWriter
             cancellation.ThrowIfCancellationRequested();
             if (resource.Usage == ShaderUsage.Declared)
                 continue;
+            if (IsEs300 && resource.Kind is ResourceKind.StorageBuffer or ResourceKind.StorageImage or ResourceKind.Shared)
+                throw Unsupported(Def(resource.Id), $"{resource.Kind} in GLSL ES 3.00");
             string name = names[resource.Id] = $"{StagePrefix}r{resource.Id}";
             switch (resource.Kind)
             {
@@ -120,7 +122,8 @@ internal sealed partial class SourceWriter
             var slot = Slot(resource, storage ? "storage" : "uniform");
             string qualifier = storage ? "std430" : "std140";
             string access = storage && resource.Access == ShaderAccess.Read ? "readonly " : "";
-            Open($"layout({qualifier}, binding = {slot.Slot}) {access}{(storage ? "buffer" : "uniform")} {StagePrefix}Block{resource.Id}");
+            string binding = IsEs300 ? "" : $", binding = {slot.Slot}";
+            Open($"layout({qualifier}{binding}) {access}{(storage ? "buffer" : "uniform")} {StagePrefix}Block{resource.Id}");
             WriteFields(resource, layout);
             Close($" {name};");
             return;

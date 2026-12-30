@@ -7,6 +7,8 @@ internal sealed partial class SourceWriter
     // SPIR-V 1.6 §3.42, conversion, arithmetic, logical, bit and derivative instructions.
     private string Expression(WordInstruction d)
     {
+        if (IsEs300 && d.Op is >= 201 and <= 205)
+            throw Unsupported(d, "Integer bit functions in GLSL ES 3.00");
         string a = Value(d[2]);
         if (d.Op is >= 109 and <= 115)
             return Construct(d[0], a);
@@ -284,7 +286,7 @@ internal sealed partial class SourceWriter
             49 => "smoothstep",
             50 when IsHlsl && query.Program.Decoration(d[1], 42) == null => "mad",
             50 when !IsHlsl && !IsEs => "fma",
-            53 => "ldexp",
+            53 when !IsEs300 => "ldexp",
             66 => "length",
             67 => "distance",
             68 => "cross",

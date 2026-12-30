@@ -7,6 +7,7 @@ namespace AssetStudio.Shaders.SpirV;
 
 internal enum SpirvStage { Vertex, Hull, Domain, Geometry, Fragment, Compute }
 internal enum ShaderTarget { Glsl, GlslEs, Hlsl, Msl }
+internal enum GlslEsProfile { Es300 = 300, Es310 = 310 }
 internal enum ShaderStatus { Invalid, Ambiguous, Unsupported, Limit, Cancelled, Emission }
 internal enum ShaderUsage { Declared, Possible, Used }
 internal enum ShaderAccess { Read, Write, ReadWrite }
@@ -90,4 +91,6 @@ internal sealed partial class ShaderQuery
     public ImmutableArray<ShaderBinding> Bindings(ShaderTarget target) => PlanResources(target);
     public ShaderResult<GeneratedShader> Emit(ShaderTarget target, CancellationToken cancellation = default)
         => Translate(target, cancellation);
+    public ShaderResult<GeneratedShader> EmitGlslEs(GlslEsProfile profile, CancellationToken cancellation = default)
+        => Translate(ShaderTarget.GlslEs, cancellation, profile);
 }
