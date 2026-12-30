@@ -13,7 +13,9 @@ internal sealed record InspectionInput(
     string AssetName, string Variant, ShaderStageKind? Stage, ShaderIrFormat Format,
     ReadOnlyMemory<byte> Bytes, string? Entry, string? Source = null,
     ComputeShaderKernelVariantReport? Kernel = null, ExtractedShaderStageIr? Metadata = null,
-    IReadOnlySet<string>? PropertyNames = null)
+    IReadOnlySet<string>? PropertyNames = null, ExtractedMultiIrProgram? Program = null,
+    ComputeShaderInspectionReport? ComputeReport = null, string? MaterialName = null,
+    IReadOnlyList<PreviewSpecializationConstantOverride>? Overrides = null)
 {
     internal string Label => $"{Stage} · {Kernel?.BytecodeFormat.ToString() ?? Format.ToString()} · {Entry}";
 }
@@ -62,7 +64,8 @@ internal static class ShaderInspectionCatalog
             {
                 var stage = program.Stages[i];
                 stages[i] = new(program.ShaderName, $"{id}_tier{stage.HardwareTier}", stage.Stage,
-                    stage.Format, stage.Payload, stage.EntryPoint, stage.SourceText, Metadata: stage, PropertyNames: properties);
+                    stage.Format, stage.Payload, stage.EntryPoint, stage.SourceText, Metadata: stage, PropertyNames: properties,
+                    Program: program);
             }
             string label = $"#{variants.Count} · {program.PassName} {program.LightMode} · Tier {program.Stages[0].HardwareTier} · {string.Join(' ', program.Keywords)}";
             variants.Add(new(label, stages));
@@ -94,7 +97,8 @@ internal static class ShaderInspectionCatalog
         var keywords = new HashSet<string>(preview.MatchedKeywords, StringComparer.Ordinal);
         for (int i = 0; i < variants.Count; ++i)
         {
-            if (variants[i].Stages[0].Metadata is { } stage && keywords.SetEquals(stage.Keywords))
+            if (variants[i].Stages[0] is { Metadata: { } stage } input &&
+                keywords.SetEquals(input.Program?.Keywords ?? stage.Keywords))
             {
                 if (match >= 0)
                     return -1;

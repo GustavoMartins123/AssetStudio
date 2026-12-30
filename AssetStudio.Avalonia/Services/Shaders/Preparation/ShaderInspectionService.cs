@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -15,7 +15,7 @@ using AssetStudio.Shaders.SpirV;
 
 namespace AssetStudio.Avalonia.Services.Shaders.Preparation;
 
-internal enum InspectionOutput { Reflection, Original, Disassembly, Glsl, GlslEs, Hlsl, Msl, Diagnostics, ShaderLab }
+internal enum InspectionOutput { Reflection, Original, Disassembly, Glsl, GlslEs, Hlsl, Msl, Diagnostics, Report, ResourceMap, GlslEs300, ShaderLab }
 
 internal sealed record InspectionSymbol(string Label, int Offset, int Length);
 
@@ -25,12 +25,12 @@ internal sealed record InspectionDocument(string Text, string Profile, string Ex
 internal sealed record InspectionResult(
     IReadOnlyList<string> Entries, string? Entry, InspectionDocument? Document, string? Diagnostic);
 
-internal sealed class ShaderInspectionService(IShaderArtifactShareHub hub)
+internal sealed partial class ShaderInspectionService(IShaderArtifactShareHub hub)
 {
     private readonly record struct ModuleKey(ShaderContentDigest Digest, ShaderIrFormat Format, bool UnityCompute);
-    private readonly record struct TextKey(PreviewSpirv.QueryKey Query, ShaderTarget Target, string Generator);
+    private readonly record struct TextKey(PreviewSpirv.QueryKey Query, ShaderTarget Target, string Generator, GlslEsProfile EsProfile);
 
-    private const string GeneratorId = "assetstudio-source-v2";
+    internal const string GeneratorId = "assetstudio-source-v4";
     private static readonly JsonSerializerOptions Json = new()
     {
         WriteIndented = true,
@@ -62,6 +62,8 @@ internal sealed class ShaderInspectionService(IShaderArtifactShareHub hub)
             return new([], entry, Original(input), null);
         if (output == InspectionOutput.Disassembly)
             return new([], entry, Disassembly(input, token), null);
+        if (output == InspectionOutput.Report)
+            return new([], entry, ExecutionReport(input, entry, GraphicsRouting.Current, token), null);
 
         if (input.Stage is not { } stage)
             throw new NotSupportedException("No compiled stage is available.");
@@ -89,6 +91,7 @@ internal sealed class ShaderInspectionService(IShaderArtifactShareHub hub)
 
         try
         {
+            overrides ??= input.Overrides?.ToDictionary(static o => o.ConstantId, static o => o.RawBits);
             var queryKey = new PreviewSpirv.QueryKey(digest, chosen, stage, SpecializationDigest(overrides));
             var query = module.IsPartial
                 ? module.Select(chosen, stage.ToSpirv(), overrides, token).Value
@@ -98,7 +101,9 @@ internal sealed class ShaderInspectionService(IShaderArtifactShareHub hub)
             {
                 InspectionOutput.Reflection => Reflect(input, query, token),
                 InspectionOutput.Diagnostics => DiagnosticDocument(input, query),
-                _ => Generate(input, query, queryKey, Target(output), token)
+                InspectionOutput.ResourceMap => ResourceMap(input, query, token),
+                _ => Generate(input, query, queryKey, Target(output), token,
+                    output == InspectionOutput.GlslEs300 ? GlslEsProfile.Es300 : GlslEsProfile.Es310)
             };
             token.ThrowIfCancellationRequested();
             return new(entries, chosen, document, null);
@@ -241,29 +246,48 @@ internal sealed class ShaderInspectionService(IShaderArtifactShareHub hub)
         return new(text, "Reflection v1", ".json", []);
     }
 
-    internal static GeneratedShader GetGenerated(IShaderArtifactShareHub hub, PreviewSpirv.QueryKey key, ShaderQuery query, ShaderTarget target)
+    internal static GeneratedShader GetGenerated(IShaderArtifactShareHub hub, PreviewSpirv.QueryKey key, ShaderQuery query,
+        ShaderTarget target, GlslEsProfile esProfile = GlslEsProfile.Es310)
     {
         var cache = hub.GetOrCreateCache<TextKey, GeneratedShader>("inspect.sources");
-        return cache.GetOrAdd(new(key, target, GeneratorId), _ => query.Emit(target).Value,
+        return cache.GetOrAdd(new(key, target, GeneratorId, target == ShaderTarget.GlslEs ? esProfile : GlslEsProfile.Es310),
+            _ => target == ShaderTarget.GlslEs ? query.EmitGlslEs(esProfile).Value : query.Emit(target).Value,
             shader => Unsafe.SizeOf<TextKey>() + SpirvResidency.Text(query.Entry.Name) + SpirvResidency.Generated(shader));
     }
 
-    private InspectionDocument Generate(InspectionInput input, ShaderQuery query, PreviewSpirv.QueryKey key, ShaderTarget target, CancellationToken token)
+    private InspectionDocument Generate(InspectionInput input, ShaderQuery query, PreviewSpirv.QueryKey key,
+        ShaderTarget target, CancellationToken token, GlslEsProfile esProfile)
     {
-        var generated = GetGenerated(hub, key, query, target);
+        var generated = GetGenerated(hub, key, query, target, esProfile);
         token.ThrowIfCancellationRequested();
         var symbols = new List<InspectionSymbol>();
+        foreach (var binding in generated.Bindings)
+        {
+            if (binding.PairedImageId is not uint image || target is not (ShaderTarget.Glsl or ShaderTarget.GlslEs))
+                continue;
+            string pair = SourceWriter.CombinedSamplerName(query.Entry.Stage, image, binding.Id);
+            int start = IdentifierOffset(generated.Text, pair);
+            if (start < 0) continue;
+            var origin = query.Interface.Resources.Single(resource => resource.Id == image);
+            var (property, evidence, _) = ResolveUnityProperty(input, origin);
+            string imageLabel = property ?? origin.Name ?? $"%{image}";
+            symbols.Add(new($"{imageLabel} ({evidence}) · {origin.Set}:{origin.Binding} + %{binding.Id} → {pair} ({binding.Register}{binding.Slot})",
+                start, pair.Length));
+        }
         foreach (var resource in query.Interface.Resources)
         {
+            token.ThrowIfCancellationRequested();
+            if (generated.Bindings.Any(b => b.Id == resource.Id && b.PairedImageId != null))
+                continue;
             if (!generated.Names.TryGetValue(resource.Id, out var name) || name.Length == 0)
                 continue;
             int offset = IdentifierOffset(generated.Text, name);
             if (offset < 0)
                 continue;
-            bool property = resource.Name is { } original && input.PropertyNames?.Contains(original) == true;
+            var (property, evidence, _) = ResolveUnityProperty(input, resource);
             string mapping = string.Join(", ", generated.Bindings.Where(b => b.Id == resource.Id).Select(b => $"{b.Register}{b.Slot}"));
-            string origin = resource.Name ?? $"%{resource.Id}";
-            symbols.Add(new($"{(property ? "Material · " : "")}{origin} → {name} ({mapping})", offset, name.Length));
+            string origin = property ?? resource.Name ?? $"%{resource.Id}";
+            symbols.Add(new($"{origin} ({evidence}) · {resource.Set}:{resource.Binding} · {resource.Kind} {resource.Access} → {name} ({mapping})", offset, name.Length));
         }
         return new(generated.Text, generated.Profile, target switch
         {
@@ -290,7 +314,7 @@ internal sealed class ShaderInspectionService(IShaderArtifactShareHub hub)
     private static ShaderTarget Target(InspectionOutput output) => output switch
     {
         InspectionOutput.Glsl => ShaderTarget.Glsl,
-        InspectionOutput.GlslEs => ShaderTarget.GlslEs,
+        InspectionOutput.GlslEs or InspectionOutput.GlslEs300 => ShaderTarget.GlslEs,
         InspectionOutput.Hlsl => ShaderTarget.Hlsl,
         InspectionOutput.Msl => ShaderTarget.Msl,
         _ => throw new ArgumentOutOfRangeException(nameof(output))
