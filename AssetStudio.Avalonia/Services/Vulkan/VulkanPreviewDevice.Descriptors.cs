@@ -36,6 +36,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
         string Reason);
 
     private bool[] _scratchReusedSets = Array.Empty<bool>();
+    private bool? _supportsR32G32B32UintUniformTexel;
+    private bool? _supportsR32G32B32UintStorageTexel;
     private readonly List<VulkanDescriptorFallbackDiagnostic> _descriptorFallbackDiagnostics = new();
     private readonly Dictionary<DescriptorFallbackKey, int> _descriptorFallbackDiagnosticIndices = new();
     private readonly object _descriptorFallbackDiagnosticsLock = new();
@@ -278,13 +280,20 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 {
                     var alloc = _context.AllocateDescriptorSet(setLayouts[setIdx]);
                     asyncComputeSets.Add(alloc);
+                    _descriptorSetsAllocated++;
                     emptySet = alloc.Set;
+                }
+                else if (_caps.BindlessTextures || _caps.MultiDrawIndirect)
+                {
+                    emptySet = _persistentDescriptors.GetOrAllocateEmptySet(setLayouts[setIdx], out bool reusedEmpty);
+                    if (reusedEmpty) _descriptorSetsReused++;
+                    else _descriptorSetsAllocated++;
                 }
                 else
                 {
                     emptySet = _context.AllocateTransientDescriptorSet(setLayouts[setIdx]);
+                    _descriptorSetsAllocated++;
                 }
-                _descriptorSetsAllocated++;
                 outSets[setIdx] = emptySet;
                 continue;
             }
@@ -333,13 +342,27 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
             int bufCursor = 0;
             int imgCursor = 0;
+            int texelCursor = 0;
             int writeCount = 0;
             int setDynStart = dynamicOffsetCount;
             byte unpackedFallbackMask = 0;
             _descriptors.BatchDescriptorKeyScratch.Clear();
+            bool isSingleDynamicUbo = mergedSet.Bindings.Length == 1 && mergedSet.Bindings[0].DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            bool usePersistent = asyncComputeSets == null
+                && !isSingleDynamicUbo
+                && (_caps.BindlessTextures || _caps.MultiDrawIndirect);
+            bool usesTransientRingBuffer = false;
+            if (usePersistent)
+            {
+                _descriptors.PersistentBuffersScratch.Clear();
+                _descriptors.PersistentImageViewsScratch.Clear();
+                _descriptors.PersistentSamplersScratch.Clear();
+                _descriptors.PersistentTexelViewsScratch.Clear();
+            }
 
             fixed (VkDescriptorBufferInfo* pBufInfos = _descriptors.ScratchBufInfos)
             fixed (VkDescriptorImageInfo* pImgInfos = _descriptors.ScratchImgInfos)
+            fixed (ulong* pTexelViews = _descriptors.ScratchTexelBufferViews)
             {
                 for (int i = 0; i < mergedSet.Bindings.Length; i++)
                 {
@@ -362,7 +385,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             int start = bufCursor;
                             for (int arr = 0; arr < count; arr++)
                             {
-                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range, ref unpackedFallbackMask, isCompute);
+                                ResolveUniformBufferCore(binding, arr, out ulong buf, out ulong offset, out ulong range, ref unpackedFallbackMask, out bool isSubrangeBinding, isCompute);
+                                if (usePersistent && !usesTransientRingBuffer)
+                                {
+                                    if (_uploads.IsUploadRingBuffer(buf) || isSubrangeBinding) usesTransientRingBuffer = true;
+                                    else _descriptors.PersistentBuffersScratch.Add(buf);
+                                }
                                 _descriptors.ScratchBufInfos[bufCursor++] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
                                 _descriptors.BatchDescriptorKeyScratch.Add(buf); _descriptors.BatchDescriptorKeyScratch.Add(offset); _descriptors.BatchDescriptorKeyScratch.Add(range);
                             }
@@ -374,7 +402,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             int start = bufCursor;
                             for (int arr = 0; arr < count; arr++)
                             {
-                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range, ref unpackedFallbackMask, isCompute);
+                                ResolveUniformBufferCore(binding, arr, out ulong buf, out ulong offset, out ulong range, ref unpackedFallbackMask, out bool isSubrangeBinding, isCompute);
                                 if (dynamicOffsetCount >= outDynamicOffsets.Length)
                                 {
                                     Array.Resize(ref outDynamicOffsets, outDynamicOffsets.Length * 2);
@@ -390,6 +418,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
                                     // Unaligned or >4GB offset fallback: bake into static descriptor offset.
                                     descriptorOffset = offset;
                                 }
+                                if (usePersistent && !usesTransientRingBuffer)
+                                {
+                                    if (_uploads.IsUploadRingBuffer(buf) || (descriptorOffset != 0UL && isSubrangeBinding))
+                                    {
+                                        usesTransientRingBuffer = true;
+                                    }
+                                    else
+                                    {
+                                        _descriptors.PersistentBuffersScratch.Add(buf);
+                                    }
+                                }
                                 outDynamicOffsets[dynamicOffsetCount++] = dynOffset;
                                 _descriptors.ScratchBufInfos[bufCursor++] = new VkDescriptorBufferInfo { Buffer = buf, Offset = descriptorOffset, Range = range };
                                 // Key cache on (buffer, descriptorOffset, range) WITHOUT dynamic offset so every CB ring slice reuses ONE descriptor set!
@@ -404,6 +443,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             for (int arr = 0; arr < count; arr++)
                             {
                                 ResolveStorageBuffer(binding, arr, isCompute, out ulong buf, out ulong offset, out ulong range, ref unpackedFallbackMask);
+                                if (usePersistent && !usesTransientRingBuffer)
+                                {
+                                    if (_uploads.IsUploadRingBuffer(buf)) usesTransientRingBuffer = true;
+                                    else _descriptors.PersistentBuffersScratch.Add(buf);
+                                }
                                 _descriptors.ScratchBufInfos[bufCursor++] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
                                 _descriptors.BatchDescriptorKeyScratch.Add(buf); _descriptors.BatchDescriptorKeyScratch.Add(offset); _descriptors.BatchDescriptorKeyScratch.Add(range);
                             }
@@ -416,6 +460,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             for (int arr = 0; arr < count; arr++)
                             {
                                 ulong sampler = ResolveSampler(binding, arr, isCompute, ref unpackedFallbackMask);
+                                if (usePersistent && !usesTransientRingBuffer) _descriptors.PersistentSamplersScratch.Add(sampler);
                                 _descriptors.ScratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { Sampler = sampler };
                                 _descriptors.BatchDescriptorKeyScratch.Add(sampler);
                             }
@@ -428,10 +473,19 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             for (int arr = 0; arr < count; arr++)
                             {
                                 var tex = ResolveSampledTextureView(binding, arr, out ulong imgView, ref unpackedFallbackMask, isCompute);
-                                sampledTextures.Add(tex);
-                                uint layout = (isCompute && IsBoundAsComputeStorageTexture(tex))
-                                    ? VK_IMAGE_LAYOUT_GENERAL
-                                    : (tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                                uint layout;
+                                if (tex != null)
+                                {
+                                    sampledTextures.Add(tex);
+                                    layout = (isCompute && IsBoundAsComputeStorageTexture(tex))
+                                        ? VK_IMAGE_LAYOUT_GENERAL
+                                        : (tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                                }
+                                else
+                                {
+                                    layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                }
+                                if (usePersistent && !usesTransientRingBuffer) _descriptors.PersistentImageViewsScratch.Add(imgView);
                                 _descriptors.ScratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { ImageView = imgView, ImageLayout = layout };
                                 _descriptors.BatchDescriptorKeyScratch.Add(imgView); _descriptors.BatchDescriptorKeyScratch.Add(layout);
                             }
@@ -445,10 +499,23 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             {
                                 var tex = ResolveSampledTextureView(binding, arr, out ulong imgView, ref unpackedFallbackMask, isCompute);
                                 ulong sampler = ResolveSamplerForCombined(binding, arr, isCompute, ref unpackedFallbackMask);
-                                sampledTextures.Add(tex);
-                                uint layout = (isCompute && IsBoundAsComputeStorageTexture(tex))
-                                    ? VK_IMAGE_LAYOUT_GENERAL
-                                    : (tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                                uint layout;
+                                if (tex != null)
+                                {
+                                    sampledTextures.Add(tex);
+                                    layout = (isCompute && IsBoundAsComputeStorageTexture(tex))
+                                        ? VK_IMAGE_LAYOUT_GENERAL
+                                        : (tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                                }
+                                else
+                                {
+                                    layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                }
+                                if (usePersistent && !usesTransientRingBuffer)
+                                {
+                                    _descriptors.PersistentImageViewsScratch.Add(imgView);
+                                    _descriptors.PersistentSamplersScratch.Add(sampler);
+                                }
                                 _descriptors.ScratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { Sampler = sampler, ImageView = imgView, ImageLayout = layout };
                                 _descriptors.BatchDescriptorKeyScratch.Add(sampler); _descriptors.BatchDescriptorKeyScratch.Add(imgView); _descriptors.BatchDescriptorKeyScratch.Add(layout);
                             }
@@ -461,7 +528,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             for (int arr = 0; arr < count; arr++)
                             {
                                 var tex = ResolveStorageTextureView(binding, arr, isCompute, out ulong imgView, ref unpackedFallbackMask);
-                                storageTextures.Add(tex);
+                                if (tex != null)
+                                {
+                                    storageTextures.Add(tex);
+                                }
+                                if (usePersistent && !usesTransientRingBuffer) _descriptors.PersistentImageViewsScratch.Add(imgView);
                                 _descriptors.ScratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { ImageView = imgView, ImageLayout = VK_IMAGE_LAYOUT_GENERAL };
                                 _descriptors.BatchDescriptorKeyScratch.Add(imgView);
                             }
@@ -470,7 +541,23 @@ internal sealed unsafe partial class VulkanPreviewDevice
                         }
                         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
                         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-                            throw new NotSupportedException($"Vulkan descriptor type {binding.DescriptorType} at set {binding.Set}, binding {binding.Binding} is not yet supported by descriptor binding.");
+                        {
+                            int start = texelCursor;
+                            bool isStorageTexel = binding.DescriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+                            for (int arr = 0; arr < count; arr++)
+                            {
+                                ulong bufferView = ResolveTexelBufferViewCore(binding, arr, isCompute, isStorageTexel, ref unpackedFallbackMask, out bool texelUsesRing);
+                                if (usePersistent && !usesTransientRingBuffer)
+                                {
+                                    if (texelUsesRing) usesTransientRingBuffer = true;
+                                    else _descriptors.PersistentTexelViewsScratch.Add(bufferView);
+                                }
+                                _descriptors.ScratchTexelBufferViews[texelCursor++] = bufferView;
+                                _descriptors.BatchDescriptorKeyScratch.Add(bufferView);
+                            }
+                            write.PTexelBufferView = pTexelViews + start;
+                            break;
+                        }
                     }
 
                     _descriptors.ScratchWrites[writeCount++] = write;
@@ -480,10 +567,38 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 _descriptors.ScratchSetDynamicOffsetCounts[setIdx] = dynamicOffsetCount - setDynStart;
                 _descriptors.ScratchSetUnpackedFallbackMask[setIdx] = unpackedFallbackMask;
 
-                // Check within-batch descriptor set cache with full structural equality to avoid wrong-set aliasing.
+                // Check persistent cross-frame cache first (non-ring sets), then within-batch transient cache.
                 if (asyncComputeSets == null)
                 {
-                    ulong sigHash = ComputeDescriptorSignatureHash(setLayouts[setIdx], CollectionsMarshal.AsSpan(_descriptors.BatchDescriptorKeyScratch));
+                    ReadOnlySpan<ulong> keySpan = CollectionsMarshal.AsSpan(_descriptors.BatchDescriptorKeyScratch);
+                    ulong sigHash = ComputeDescriptorSignatureHash(setLayouts[setIdx], keySpan);
+                    if (usePersistent && !usesTransientRingBuffer)
+                    {
+                        if (_persistentDescriptors.TryGet(setLayouts[setIdx], sigHash, keySpan, _batch.Sequence, out ulong persistentCachedSet))
+                        {
+                            _descriptorSetsReused++;
+                            outSets[setIdx] = persistentCachedSet;
+                            continue;
+                        }
+
+                        ulong persistentSet = _persistentDescriptors.AcquireOrAllocateSet(setLayouts[setIdx], requiredCountsPerSet[setIdx], out bool reusedFromFreeList, _batch.Sequence);
+                        if (reusedFromFreeList) _descriptorSetsReused++;
+                        else _descriptorSetsAllocated++;
+                        WriteDescriptorSetFast(setLayouts[setIdx], mergedSet, persistentSet, pBufInfos, bufCursor, pImgInfos, imgCursor, pTexelViews, texelCursor, writeCount);
+                        _persistentDescriptors.Store(
+                            setLayouts[setIdx],
+                            sigHash,
+                            keySpan,
+                            persistentSet,
+                            _batch.Sequence,
+                            CollectionsMarshal.AsSpan(_descriptors.PersistentBuffersScratch),
+                            CollectionsMarshal.AsSpan(_descriptors.PersistentImageViewsScratch),
+                            CollectionsMarshal.AsSpan(_descriptors.PersistentSamplersScratch),
+                            CollectionsMarshal.AsSpan(_descriptors.PersistentTexelViewsScratch));
+                        outSets[setIdx] = persistentSet;
+                        continue;
+                    }
+
                     if (_batch.TryGetCachedDescriptorSet(setLayouts[setIdx], sigHash, _descriptors.BatchDescriptorKeyScratch, out ulong cachedSet))
                     {
                         _descriptorSetsReused++;
@@ -491,13 +606,25 @@ internal sealed unsafe partial class VulkanPreviewDevice
                         continue;
                     }
 
+                    if (usePersistent && usesTransientRingBuffer)
+                    {
+                        ulong transientSet = _persistentDescriptors.AcquireTransientSet(
+                            _context.ActiveCommandSlot,
+                            _batch.Sequence,
+                            setLayouts[setIdx],
+                            requiredCountsPerSet[setIdx],
+                            out bool reusedTransient);
+                        if (reusedTransient) _descriptorSetsReused++;
+                        else _descriptorSetsAllocated++;
+                        WriteDescriptorSetFast(setLayouts[setIdx], mergedSet, transientSet, pBufInfos, bufCursor, pImgInfos, imgCursor, pTexelViews, texelCursor, writeCount);
+                        _batch.CacheDescriptorSet(setLayouts[setIdx], sigHash, _descriptors.BatchDescriptorKeyScratch, transientSet);
+                        outSets[setIdx] = transientSet;
+                        continue;
+                    }
+
                     ulong set = _context.AllocateTransientDescriptorSet(setLayouts[setIdx], requiredCountsPerSet[setIdx]);
                     _descriptorSetsAllocated++;
-                    for (int w = 0; w < writeCount; w++) _descriptors.ScratchWrites[w].DstSet = set;
-                    fixed (VkWriteDescriptorSet* pWrites = _descriptors.ScratchWrites)
-                    {
-                        _dev.UpdateDescriptorSets(_context.Device, (uint)writeCount, pWrites, 0, null);
-                    }
+                    WriteDescriptorSetFast(setLayouts[setIdx], mergedSet, set, pBufInfos, bufCursor, pImgInfos, imgCursor, pTexelViews, texelCursor, writeCount);
                     _batch.CacheDescriptorSet(setLayouts[setIdx], sigHash, _descriptors.BatchDescriptorKeyScratch, set);
                     outSets[setIdx] = set;
                 }
@@ -506,17 +633,200 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     var alloc = _context.AllocateDescriptorSet(setLayouts[setIdx], requiredCountsPerSet[setIdx], setUsesUpdateAfterBind[setIdx]);
                     asyncComputeSets.Add(alloc);
                     _descriptorSetsAllocated++;
-                    for (int w = 0; w < writeCount; w++) _descriptors.ScratchWrites[w].DstSet = alloc.Set;
-                    fixed (VkWriteDescriptorSet* pWrites = _descriptors.ScratchWrites)
-                    {
-                        _dev.UpdateDescriptorSets(_context.Device, (uint)writeCount, pWrites, 0, null);
-                    }
+                    WriteDescriptorSetFast(setLayouts[setIdx], mergedSet, alloc.Set, pBufInfos, bufCursor, pImgInfos, imgCursor, pTexelViews, texelCursor, writeCount);
                     outSets[setIdx] = alloc.Set;
                 }
             }
         }
 
         return setCount;
+    }
+
+    private void WriteDescriptorSetFast(
+        ulong setLayout,
+        MergedDescriptorSet mergedSet,
+        ulong dstSet,
+        VkDescriptorBufferInfo* pBufInfos,
+        int bufCount,
+        VkDescriptorImageInfo* pImgInfos,
+        int imgCount,
+        ulong* pTexelViews,
+        int texelCount,
+        int writeCount)
+    {
+        ulong template = _layouts.GetOrCreateDescriptorUpdateTemplate(setLayout, mergedSet);
+        if (template != 0UL && _dev.UpdateDescriptorSetWithTemplate != null)
+        {
+            if (imgCount == 0 && texelCount == 0)
+            {
+                _dev.UpdateDescriptorSetWithTemplate(_context.Device, dstSet, template, pBufInfos);
+                return;
+            }
+            if (bufCount == 0 && texelCount == 0)
+            {
+                _dev.UpdateDescriptorSetWithTemplate(_context.Device, dstSet, template, pImgInfos);
+                return;
+            }
+            if (bufCount == 0 && imgCount == 0)
+            {
+                _dev.UpdateDescriptorSetWithTemplate(_context.Device, dstSet, template, pTexelViews);
+                return;
+            }
+
+            int bufBytes = checked(bufCount * sizeof(VkDescriptorBufferInfo));
+            int imgBytes = checked(imgCount * sizeof(VkDescriptorImageInfo));
+            int texelBytes = checked(texelCount * sizeof(ulong));
+            int totalBytes = checked(bufBytes + imgBytes + texelBytes);
+            _descriptors.EnsureTemplateCapacity(totalBytes);
+            fixed (byte* pTemplate = _descriptors.ScratchTemplateData)
+            {
+                if (bufBytes > 0)
+                {
+                    Buffer.MemoryCopy(pBufInfos, pTemplate, totalBytes, bufBytes);
+                }
+                if (imgBytes > 0)
+                {
+                    Buffer.MemoryCopy(pImgInfos, pTemplate + bufBytes, totalBytes - bufBytes, imgBytes);
+                }
+                if (texelBytes > 0)
+                {
+                    Buffer.MemoryCopy(pTexelViews, pTemplate + bufBytes + imgBytes, totalBytes - bufBytes - imgBytes, texelBytes);
+                }
+                _dev.UpdateDescriptorSetWithTemplate(_context.Device, dstSet, template, pTemplate);
+            }
+            return;
+        }
+
+        for (int w = 0; w < writeCount; w++) _descriptors.ScratchWrites[w].DstSet = dstSet;
+        fixed (VkWriteDescriptorSet* pWrites = _descriptors.ScratchWrites)
+        {
+            _dev.UpdateDescriptorSets(_context.Device, (uint)writeCount, pWrites, 0, null);
+        }
+    }
+
+    private ulong ResolveTexelBufferView(
+        MergedDescriptorBinding binding,
+        int arrayIndex,
+        bool isCompute,
+        bool isStorageTexel,
+        ref byte unpackedFallbackMask) =>
+        ResolveTexelBufferViewCore(binding, arrayIndex, isCompute, isStorageTexel, ref unpackedFallbackMask, out _);
+
+    private ulong ResolveTexelBufferViewCore(
+        MergedDescriptorBinding binding,
+        int arrayIndex,
+        bool isCompute,
+        bool isStorageTexel,
+        ref byte unpackedFallbackMask,
+        out bool usesTransientRing)
+    {
+        usesTransientRing = false;
+        int slot = binding.SourceSlot + arrayIndex;
+        int packed = PackDescriptorSlot(binding.Set, slot);
+        ulong buffer = 0UL;
+        ulong offset = 0UL;
+        ulong range = 0UL;
+        int stride = 0;
+
+        if (isCompute && isStorageTexel)
+        {
+            if (_boundComputeOutputBuffers.TryGetValue(packed, out var cbOut) && cbOut.IsValid)
+            {
+                var cb = _resources.GetComputeBuffer(cbOut);
+                _descriptors.ScratchComputeBuffers.Add(cb);
+                buffer = cb.Buffer;
+                range = (ulong)cb.ByteSize;
+                stride = cb.ElementStride;
+            }
+            else if (packed != slot && _boundComputeOutputBuffers.TryGetValue(slot, out var cbUnpacked) && cbUnpacked.IsValid)
+            {
+                unpackedFallbackMask |= UnpackedFallbackBuffer;
+                var cb = _resources.GetComputeBuffer(cbUnpacked);
+                _descriptors.ScratchComputeBuffers.Add(cb);
+                buffer = cb.Buffer;
+                range = (ulong)cb.ByteSize;
+                stride = cb.ElementStride;
+            }
+        }
+
+        if (buffer == 0UL && TryFindStageBinding(_boundStructuredBuffers, binding.Stages, binding.Set, slot,
+                static s => s.Buffer.IsValid || s.ComputeBuffer.IsValid || s.AppendBuffer.IsValid || s.IndirectBuffer.IsValid,
+                out var src, out bool fb, allowCrossStageFallback: !binding.FromDxbc))
+        {
+            if (fb) unpackedFallbackMask |= UnpackedFallbackBuffer;
+            ResolveStructuredVkBuffer(src, out buffer, out offset, out range);
+            stride = src.Buffer.IsValid
+                ? _resources.GetBuffer(src.Buffer).StructureStride
+                : (src.ComputeBuffer.IsValid ? _resources.GetComputeBuffer(src.ComputeBuffer).ElementStride : 0);
+        }
+
+        if (buffer == 0UL)
+        {
+            if (binding.Strict)
+            {
+                throw new InvalidOperationException($"Missing texel buffer binding at set {binding.Set}, slot {slot}.");
+            }
+            if (binding.Set > 0)
+            {
+                unpackedFallbackMask |= UnpackedFallbackBuffer;
+                MarkBufferSetIndex(binding.Set);
+            }
+            RecordDescriptorFallback(
+                VulkanFallbackResourceKind.DummyStorageBuffer,
+                binding,
+                slot,
+                isCompute,
+                isStorageTexel ? "Unbound storage texel buffer" : "Unbound uniform texel buffer");
+            buffer = _resources.DummyBuffer;
+            offset = 0UL;
+            range = DummyBufferBytes;
+            stride = 16;
+        }
+
+        (uint vkFormat, ulong texelBytes) = stride switch
+        {
+            4 => (VK_FORMAT_R32_UINT, 4UL),
+            8 => (VK_FORMAT_R32G32_UINT, 8UL),
+            12 => SupportsRgb32UintTexel(isStorageTexel) ? (VK_FORMAT_R32G32B32_UINT, 12UL) : (VK_FORMAT_R32_UINT, 4UL),
+            16 => (VK_FORMAT_R32G32B32A32_SFLOAT, 16UL),
+            _ => range >= 16UL ? (VK_FORMAT_R32G32B32A32_SFLOAT, 16UL) : (VK_FORMAT_R32_UINT, 4UL)
+        };
+        if (range > 0UL && range < texelBytes && range >= 4UL)
+        {
+            vkFormat = VK_FORMAT_R32_UINT;
+            texelBytes = 4UL;
+        }
+        if (range < texelBytes)
+        {
+            RecordDescriptorFallback(
+                VulkanFallbackResourceKind.DummyStorageBuffer,
+                binding,
+                slot,
+                isCompute,
+                isStorageTexel ? "Storage texel buffer range smaller than element size" : "Uniform texel buffer range smaller than element size");
+            buffer = _resources.DummyBuffer;
+            offset = 0UL;
+            range = DummyBufferBytes;
+            vkFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
+            texelBytes = 16UL;
+        }
+        usesTransientRing = _uploads.IsUploadRingBuffer(buffer);
+        ulong effectiveRange = (range / texelBytes) * texelBytes;
+        return _texelBufferViews.GetOrCreate(buffer, vkFormat, offset, effectiveRange, _batch.Sequence);
+    }
+
+    private bool SupportsRgb32UintTexel(bool isStorageTexel)
+    {
+        const uint VkFormatFeatureUniformTexelBufferBit = 0x00000008u;
+        const uint VkFormatFeatureStorageTexelBufferBit = 0x00000010u;
+        ref bool? cached = ref (isStorageTexel ? ref _supportsR32G32B32UintStorageTexel : ref _supportsR32G32B32UintUniformTexel);
+        if (!cached.HasValue)
+        {
+            _context.QueryFormatFeatures(VK_FORMAT_R32G32B32_UINT, out var fmtProps);
+            uint required = isStorageTexel ? VkFormatFeatureStorageTexelBufferBit : VkFormatFeatureUniformTexelBufferBit;
+            cached = (fmtProps.BufferFeatures & required) == required;
+        }
+        return cached.Value;
     }
 
     private static ulong ComputeDescriptorSignatureHash(ulong setLayout, ReadOnlySpan<ulong> values)
@@ -625,15 +935,25 @@ internal sealed unsafe partial class VulkanPreviewDevice
             bool baseBusy = (_batch.IsOpen && res.LastUsedInBatchSeq == _batch.Sequence)
                 || _context.IsBatchSeqInFlight(res.LastUsedInBatchSeq)
                 || res.IsReadByCompute(res.Buffer, pendingCompute);
-            if (!baseBusy && res.MappedPtr != null && res.RingMappedPtr != null && res.RingDataBytes > 0)
+            if (!baseBusy && res.MappedPtr != null && res.RingDataBytes > 0 && ((res.RingCpuShadow != null && res.RingCpuShadowLength > 0) || res.RingMappedPtr != null))
             {
-                ulong copyLen = Math.Min((ulong)res.RingDataBytes, res.AllocatedSize);
-                Buffer.MemoryCopy(res.RingMappedPtr, res.MappedPtr, res.AllocatedSize, copyLen);
+                ulong copyLen;
+                if (res.RingCpuShadow != null && res.RingCpuShadowLength > 0)
+                {
+                    int shadowLen = (int)Math.Min((ulong)res.RingCpuShadowLength, res.AllocatedSize);
+                    res.RingCpuShadow.AsSpan(0, shadowLen).CopyTo(new Span<byte>(res.MappedPtr, shadowLen));
+                    copyLen = (ulong)shadowLen;
+                }
+                else
+                {
+                    copyLen = Math.Min((ulong)res.RingDataBytes, res.AllocatedSize);
+                    Buffer.MemoryCopy(res.RingMappedPtr, res.MappedPtr, res.AllocatedSize, copyLen);
+                }
                 if (res.Kind == PreviewBufferKind.Constant && copyLen < res.AllocatedSize)
                 {
                     ClearNativeBytes((byte*)res.MappedPtr + copyLen, res.AllocatedSize - copyLen);
                 }
-                if (res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource)
+                if (res.Kind == PreviewBufferKind.Constant)
                 {
                     res.ByteSize = (long)Math.Min(res.AllocatedSize, (ulong)long.MaxValue);
                 }
@@ -642,33 +962,60 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 res.RingActiveOffset = 0;
                 res.RingMappedPtr = null;
                 res.RingDataBytes = 0;
-                MarkBufferSetsDirty();
+                res.RingCpuShadowLength = 0;
+                _resources.RingBackedBuffers.Remove(res);
+                MarkSetsForBufferDirty(res.Handle);
                 buffer = res.Buffer;
                 baseOffset = 0UL;
                 return;
             }
-            if (res.RingMappedPtr != null && res.RingDataBytes > 0)
+            if (res.RingDataBytes > 0 && ((res.RingCpuShadow != null && res.RingCpuShadowLength > 0) || res.RingMappedPtr != null))
             {
-                ulong align = res.Kind == PreviewBufferKind.Constant ? _uboOffsetAlignment : 16UL;
+                ulong align = res.Kind == PreviewBufferKind.Constant
+                    ? _uboOffsetAlignment
+                    : (res.Kind == PreviewBufferKind.StructuredShaderResource
+                        ? Math.Max(16UL, Math.Max(_limits.MinStorageBufferOffsetAlignment, _limits.MinTexelBufferOffsetAlignment))
+                        : 16UL);
                 ulong ringBytes = (ulong)res.RingDataBytes;
-                var copied = _uploads.Allocate(ringBytes, align);
-                Buffer.MemoryCopy(res.RingMappedPtr, copied.MappedPtr, ringBytes, ringBytes);
+                var copied = _uploads.Allocate(ringBytes, align, preferBarDynamic: ShouldPreferBarDynamic(res.Kind, ringBytes));
+                if (res.RingCpuShadow != null && res.RingCpuShadowLength > 0)
+                {
+                    int shadowLen = (int)Math.Min((ulong)res.RingCpuShadowLength, ringBytes);
+                    res.RingCpuShadow.AsSpan(0, shadowLen).CopyTo(new Span<byte>(copied.MappedPtr, shadowLen));
+                    if (res.Kind == PreviewBufferKind.Constant && (ulong)shadowLen < ringBytes)
+                    {
+                        ClearNativeBytes((byte*)copied.MappedPtr + shadowLen, ringBytes - (ulong)shadowLen);
+                    }
+                }
+                else
+                {
+                    Buffer.MemoryCopy(res.RingMappedPtr, copied.MappedPtr, ringBytes, ringBytes);
+                }
                 res.RingActiveSlot = copied.Slot;
                 res.RingActiveBuffer = copied.Buffer;
                 res.RingActiveOffset = copied.Offset;
                 res.RingMappedPtr = copied.MappedPtr;
-                MarkBufferSetsDirty();
+                _resources.RingBackedBuffers.Add(res);
+                MarkSetsForBufferDirty(res.Handle);
                 buffer = copied.Buffer;
                 baseOffset = copied.Offset;
                 return;
             }
         }
+        if (res.PendingTransferQueueAcquire)
+        {
+            FlushPendingTransferQueueAcquireForBuffer(res);
+        }
         buffer = res.Buffer;
         baseOffset = 0UL;
     }
 
-    private void ResolveUniformBuffer(MergedDescriptorBinding binding, int arrayIndex, out ulong buffer, out ulong offset, out ulong range, ref byte unpackedFallbackMask, bool isCompute = false)
+    private void ResolveUniformBuffer(MergedDescriptorBinding binding, int arrayIndex, out ulong buffer, out ulong offset, out ulong range, ref byte unpackedFallbackMask, bool isCompute = false) =>
+        ResolveUniformBufferCore(binding, arrayIndex, out buffer, out offset, out range, ref unpackedFallbackMask, out _, isCompute);
+
+    private void ResolveUniformBufferCore(MergedDescriptorBinding binding, int arrayIndex, out ulong buffer, out ulong offset, out ulong range, ref byte unpackedFallbackMask, out bool isSubrangeBinding, bool isCompute = false)
     {
+        isSubrangeBinding = false;
         int slot = binding.SourceSlot + arrayIndex;
         BoundConstantBuffer bound = default;
         if (binding.Strict) bound = RequireBinding(_boundConstantBuffers, binding, slot);
@@ -689,6 +1036,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
             range = bound.ByteSize > 0
                 ? (ulong)Math.Min((long)bound.ByteSize, remaining)
                 : (ulong)remaining;
+            isSubrangeBinding = res.Kind == PreviewBufferKind.Constant &&
+                (bound.ByteOffset > 0 || (bound.ByteSize > 0 && (ulong)bound.ByteSize < res.AllocatedSize));
             return;
         }
         if (binding.Set > 0)
@@ -959,7 +1308,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
             _descriptors.ScratchBuffers.Add((b, buffer));
             if (b.RingActiveBuffer != 0 && buffer == b.RingActiveBuffer && b.RingDataBytes > 0)
             {
-                range = (ulong)b.RingDataBytes;
+                range = b.Kind == PreviewBufferKind.Constant
+                    ? (ulong)b.RingDataBytes
+                    : Math.Min((ulong)b.RingDataBytes, (ulong)Math.Max(0L, b.ByteSize));
             }
             else
             {
@@ -1006,10 +1357,19 @@ internal sealed unsafe partial class VulkanPreviewDevice
     private static bool IsBoundAsComputeStorageTexture(VkTextureResource tex) =>
         tex.ComputeStorageBindCount > 0;
 
-    private VkTextureResource ResolveSampledTextureView(MergedDescriptorBinding binding, int arrayIndex, out ulong view, ref byte unpackedFallbackMask, bool isCompute = false)
+    private VkTextureResource? ResolveSampledTextureView(MergedDescriptorBinding binding, int arrayIndex, out ulong view, ref byte unpackedFallbackMask, bool isCompute = false)
     {
         int slot = binding.SourceSlot + arrayIndex;
-        VkTextureResource tex = ResolveSampledTexture(binding, arrayIndex, ref unpackedFallbackMask, isCompute);
+        VkTextureResource? tex = ResolveSampledTextureOrNull(binding, arrayIndex, ref unpackedFallbackMask, isCompute);
+        if (tex == null)
+        {
+            view = 0UL;
+            return null;
+        }
+        if (tex.PendingTransferQueueAcquire)
+        {
+            FlushPendingTransferQueueAcquireForTexture(tex);
+        }
         int packed = PackDescriptorSlot(binding.Set, slot);
         for (int i = 0; i < binding.Stages.Length; i++)
         {
@@ -1038,10 +1398,19 @@ internal sealed unsafe partial class VulkanPreviewDevice
         return tex;
     }
 
-    private VkTextureResource ResolveStorageTextureView(MergedDescriptorBinding binding, int arrayIndex, bool isCompute, out ulong view, ref byte unpackedFallbackMask)
+    private VkTextureResource? ResolveStorageTextureView(MergedDescriptorBinding binding, int arrayIndex, bool isCompute, out ulong view, ref byte unpackedFallbackMask)
     {
         int slot = binding.SourceSlot + arrayIndex;
-        VkTextureResource tex = ResolveStorageTexture(binding, arrayIndex, isCompute, ref unpackedFallbackMask);
+        VkTextureResource? tex = ResolveStorageTextureOrNull(binding, arrayIndex, isCompute, ref unpackedFallbackMask);
+        if (tex == null)
+        {
+            view = 0UL;
+            return null;
+        }
+        if (tex.PendingTransferQueueAcquire)
+        {
+            FlushPendingTransferQueueAcquireForTexture(tex);
+        }
         if (isCompute)
         {
             int packed = PackDescriptorSlot(binding.Set, slot);
@@ -1094,6 +1463,32 @@ internal sealed unsafe partial class VulkanPreviewDevice
         tex.SingleMipViews ??= new Dictionary<int, ulong>();
         tex.SingleMipViews[clampedMip] = view;
         return view;
+    }
+
+    private VkTextureResource? ResolveSampledTextureOrNull(MergedDescriptorBinding binding, int arrayIndex, ref byte unpackedFallbackMask, bool isCompute = false)
+    {
+        int slot = binding.SourceSlot + arrayIndex;
+        if (binding.Strict)
+            return _resources.GetTexture(RequireBinding(_boundTextures, binding, slot));
+        if (TryFindStageBinding(_boundTextures, binding.Stages, binding.Set, slot, static h => h.IsValid, out var handle, out bool fb, allowCrossStageFallback: !binding.FromDxbc))
+        {
+            if (fb) unpackedFallbackMask |= UnpackedFallbackTexture;
+            return _resources.GetTexture(handle);
+        }
+        if (binding.Set > 0)
+        {
+            unpackedFallbackMask |= UnpackedFallbackTexture;
+        }
+        bool matchedDimension = _resources.DummyTextures.TryGetValue(binding.TextureDimension, out var dummy);
+        RecordDescriptorFallback(
+            VulkanFallbackResourceKind.DummySampledTexture,
+            binding,
+            slot,
+            isCompute,
+            GetSampledTextureFallbackReason(binding.TextureDimension, matchedDimension));
+        return matchedDimension
+            ? dummy!
+            : _resources.DummyTextures[ShaderPreviewTextureDimension.Texture2D];
     }
 
     private VkTextureResource ResolveSampledTexture(MergedDescriptorBinding binding, int arrayIndex, ref byte unpackedFallbackMask, bool isCompute = false)
@@ -1197,7 +1592,15 @@ internal sealed unsafe partial class VulkanPreviewDevice
         return _resources.DefaultSampler;
     }
 
-    private VkTextureResource ResolveStorageTexture(MergedDescriptorBinding binding, int arrayIndex, bool isCompute, ref byte unpackedFallbackMask)
+    private VkTextureResource? ResolveStorageTextureOrNull(MergedDescriptorBinding binding, int arrayIndex, bool isCompute, ref byte unpackedFallbackMask)
+    {
+        return ResolveStorageTextureCore(binding, arrayIndex, isCompute, ref unpackedFallbackMask, allowNullDescriptor: false);
+    }
+
+    private VkTextureResource ResolveStorageTexture(MergedDescriptorBinding binding, int arrayIndex, bool isCompute, ref byte unpackedFallbackMask) =>
+        ResolveStorageTextureCore(binding, arrayIndex, isCompute, ref unpackedFallbackMask, allowNullDescriptor: false)!;
+
+    private VkTextureResource? ResolveStorageTextureCore(MergedDescriptorBinding binding, int arrayIndex, bool isCompute, ref byte unpackedFallbackMask, bool allowNullDescriptor)
     {
         int slot = binding.SourceSlot + arrayIndex;
         int packed = PackDescriptorSlot(binding.Set, slot);
@@ -1217,7 +1620,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 slot,
                 isCompute,
                 "Unbound DXBC UAV storage texture");
-            return _resources.DummyStorageTexture!;
+            return allowNullDescriptor ? null : _resources.DummyStorageTexture!;
         }
         if (binding.Strict)
         {
@@ -1258,6 +1661,6 @@ internal sealed unsafe partial class VulkanPreviewDevice
             slot,
             isCompute,
             "Unbound storage texture");
-        return _resources.DummyStorageTexture!;
+        return allowNullDescriptor ? null : _resources.DummyStorageTexture!;
     }
 }

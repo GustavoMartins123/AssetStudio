@@ -57,9 +57,15 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     private readonly VulkanPipelineLayouts _layouts;
     private readonly VulkanPipelineLibrary _pipelines;
     private readonly VulkanUploadRing _uploads;
+    private readonly VulkanTexelBufferViewCache _texelBufferViews;
+    private readonly VulkanPersistentDescriptorCache _persistentDescriptors;
+    private readonly VulkanGlobalBindlessHeap? _globalBindlessHeap;
     private bool _disposed;
 
     internal bool IsDisposed => _disposed;
+    internal VulkanGlobalBindlessHeap? GlobalBindlessHeap => _globalBindlessHeap;
+
+    public long QueryAllocatedDeviceBytes() => _disposed ? 0L : _context.AllocatedMemoryBytes;
 
     public string BackendName { get; }
     public ShaderPreviewBackendKind BackendKind => ShaderPreviewBackendKind.Vulkan;
@@ -142,7 +148,40 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             SupportsZeroCopyExternalSemaphores: _caps.SupportsZeroCopyExternalSemaphores,
             SupportsEtc2: _caps.SupportsTextureCompressionEtc2,
             SupportsAstcLdr: _caps.SupportsTextureCompressionAstcLdr,
-            MaxTexture2DDimension: (int)Math.Min(int.MaxValue, _limits.MaxImageDimension2D));
+            MaxTexture2DDimension: (int)Math.Min(int.MaxValue, _limits.MaxImageDimension2D))
+        {
+            SupportsDrawIndirectFirstInstance = _caps.DrawIndirectFirstInstance,
+            SupportsNativeTexelBuffers = _dev.CreateBufferView != null && _dev.DestroyBufferView != null,
+            SupportsPushConstants = _caps.MaxPushConstantsSize > 0u && _dev.CmdPushConstants != null,
+            SupportsGlobalBindlessHeap = _caps.BindlessTextures && _caps.SupportsPartiallyBoundDescriptors && _caps.SupportsUpdateAfterBindSampledImages && _caps.MaxBindlessTextures > 0,
+            SupportsDynamicRendering = _caps.SupportsDynamicRendering && _dev.CmdBeginRendering != null && _dev.CmdEndRendering != null,
+            SupportsSynchronization2 = _caps.SupportsSynchronization2 && _dev.CmdPipelineBarrier2 != null && _dev.QueueSubmit2 != null,
+            SupportsTimelineSemaphore = _caps.SupportsTimelineSemaphore && _dev.WaitSemaphores != null && _dev.SignalSemaphore != null && _dev.GetSemaphoreCounterValue != null,
+            SupportsDedicatedAsyncCompute = _caps.HasDedicatedComputeFamily && _context.AsyncComputeQueue != 0,
+            SupportsDedicatedTransferQueue = _caps.HasDedicatedTransferFamily && _context.HasDedicatedTransferQueue,
+            SupportsExtendedDynamicState = _caps.SupportsExtendedDynamicState && _dev.CmdSetCullMode != null && _dev.CmdSetFrontFace != null && _dev.CmdSetPrimitiveTopology != null
+        };
+
+        _persistentDescriptors = new VulkanPersistentDescriptorCache(_context, IsBatchSequenceInUse);
+        _texelBufferViews = new VulkanTexelBufferViewCache(
+            _context,
+            _limits.MinTexelBufferOffsetAlignment,
+            IsBatchSequenceInUse,
+            (view, retireSeq) => _persistentDescriptors.InvalidateTexelView(view, retireSeq));
+        _uploads.SetChunkBufferDestroyedCallback(buf =>
+        {
+            _texelBufferViews.InvalidateBuffer(buf, 0UL);
+            _persistentDescriptors.InvalidateBuffer(buf, 0UL);
+        });
+        _uploads.SetChunkRewoundCallback(buf =>
+        {
+            _texelBufferViews.InvalidateBuffer(buf, 0UL);
+            _persistentDescriptors.InvalidateBuffer(buf, 0UL);
+        });
+        if (Capabilities.SupportsGlobalBindlessHeap)
+        {
+            _globalBindlessHeap = new VulkanGlobalBindlessHeap(_context, _caps, _limits);
+        }
 
         var reflector = new VulkanSpirVReflector(_shaderTargetProfile.MaxSpirVVersion, _limits,
             _caps.SupportsUpdateAfterBindSampledImages, Capabilities, _artifactHub);
@@ -216,7 +255,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 
         _context.CreateBufferSuballocated(
             DummyBufferBytes,
-            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             out _resources.DummyBuffer,
             out _resources.DummyBufferAlloc);
@@ -327,6 +366,9 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 }
                 RunCleanup(() => _retirement.Drain(forceAll: true));
                 _texturesWithPendingClear.Clear();
+                if (_persistentDescriptors != null) RunCleanup(_persistentDescriptors.Dispose);
+                if (_texelBufferViews != null) RunCleanup(_texelBufferViews.Dispose);
+                if (_globalBindlessHeap != null) RunCleanup(_globalBindlessHeap.Dispose);
                 RunCleanup(_uploads.Release);
                 foreach (var entry in _deferredDestroyTextures)
                 {

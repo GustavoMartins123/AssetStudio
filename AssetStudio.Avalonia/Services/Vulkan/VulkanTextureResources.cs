@@ -36,6 +36,9 @@ internal sealed class VkTextureResource(
     public bool HasPendingDepthClear { get; set; }
     public float PendingDepthClearValue { get; set; }
     public bool PendingDepthClearStencil { get; set; }
+    public bool PendingTransferQueueAcquire { get; set; }
+    public uint PendingTransferQueueFamily { get; set; }
+    public uint PendingAcquireOldLayout { get; set; }
     public Dictionary<(int ArraySlice, int MipSlice), ulong>? SubresourceAttachmentViews { get; set; }
     public Dictionary<int, ulong>? SingleMipViews { get; set; }
     public GpuMemoryCategory? CategoryOverride { get; set; }

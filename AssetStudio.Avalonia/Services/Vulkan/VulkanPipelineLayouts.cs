@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -30,29 +31,46 @@ internal sealed record MergedDescriptorBinding(
     bool Strict,
     int SourceSlot,
     bool FromDxbc = false,
-    bool IsDxbcUav = false);
+    bool IsDxbcUav = false,
+    string? BufferName = null);
 
 internal sealed record MergedDescriptorSet(int SetIndex, MergedDescriptorBinding[] Bindings);
 
 /// <summary>Builds and deduplicates device-owned descriptor set and pipeline layouts.</summary>
 internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, VulkanContextCapabilities caps, VkPhysicalDeviceLimits limits)
 {
+    private sealed class MergedDescriptorSetCollection : List<MergedDescriptorSet>
+    {
+        internal VkPushConstantRange[] PushConstantRanges { get; init; } = [];
+    }
+
     private readonly object _layoutCacheLock = new();
     private readonly Dictionary<ShaderContentDigest, ulong> _sharedSetLayouts = new();
     private readonly Dictionary<ShaderContentDigest, ulong> _sharedPipelineLayouts = new();
+    private readonly ConcurrentDictionary<ulong, ulong> _descriptorUpdateTemplates = new();
     private ulong _emptySetLayout;
     private long _descriptorSetLayoutsCreated;
     private long _pipelineLayoutsCreated;
+    private long _descriptorUpdateTemplatesCreated;
 
     internal long DescriptorSetLayoutsCreated => Interlocked.Read(ref _descriptorSetLayoutsCreated);
     internal long PipelineLayoutsCreated => Interlocked.Read(ref _pipelineLayoutsCreated);
+    internal long DescriptorUpdateTemplatesCreated => Interlocked.Read(ref _descriptorUpdateTemplatesCreated);
 
     internal PipelineLayoutBuildResult CreateDescriptorAndPipelineLayouts(
-        IReadOnlyList<MergedDescriptorSet> sets)
+        IReadOnlyList<MergedDescriptorSet> sets) =>
+        CreateDescriptorAndPipelineLayouts(
+            sets,
+            sets is MergedDescriptorSetCollection col ? col.PushConstantRanges : []);
+
+    internal PipelineLayoutBuildResult CreateDescriptorAndPipelineLayouts(
+        IReadOnlyList<MergedDescriptorSet> sets,
+        IReadOnlyList<VkPushConstantRange> pushConstantRanges)
     {
+        VkPushConstantRange[] validatedPushRanges = ValidateAndNormalizePushConstantRanges(pushConstantRanges);
         if (sets.Count == 0)
         {
-            ulong emptyPipelineLayout = GetOrCreatePipelineLayout([]);
+            ulong emptyPipelineLayout = GetOrCreatePipelineLayout([], validatedPushRanges);
             return new PipelineLayoutBuildResult([], emptyPipelineLayout, [], [], [], [], []);
         }
 
@@ -125,34 +143,22 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
                     }
                 }
 
-                // Promote Set 0 uniform buffer bindings to VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC when
-                // within the real physical device maxDescriptorSetUniformBuffersDynamic limit (fallback cleanly to static UBO if exceeded).
-                bool promoteDynamicUbos = setIdx == 0 && !hasRuntime && limits.MaxDescriptorSetUniformBuffersDynamic > 0;
-                if (promoteDynamicUbos)
+                // Promote up to maxDescriptorSetUniformBuffersDynamic Set 0 uniform buffer bindings
+                // to VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, prioritizing high-churn per-draw/material
+                // buffers and balancing VS/PS slots instead of letting low Vertex binding numbers starve Pixel.
+                uint maxDynamicUbos = (setIdx == 0 && !hasRuntime) ? limits.MaxDescriptorSetUniformBuffersDynamic : 0u;
+                bool[]? promoteToDynamic = SelectDynamicUniformBufferBindings(mergedSet.Bindings, maxDynamicUbos);
+                MergedDescriptorBinding[]? promotedBindings = null;
+                if (promoteToDynamic != null)
                 {
-                    uint candidateDynamicUbos = 0u;
-                    for (int i = 0; i < mergedSet.Bindings.Length; i++)
-                    {
-                        var b = mergedSet.Bindings[i];
-                        if (b.DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
-                        {
-                            candidateDynamicUbos += (uint)Math.Max(1, b.DescriptorCount);
-                        }
-                    }
-                    if (candidateDynamicUbos == 0u || candidateDynamicUbos > limits.MaxDescriptorSetUniformBuffersDynamic)
-                    {
-                        promoteDynamicUbos = false;
-                    }
+                    promotedBindings = new MergedDescriptorBinding[mergedSet.Bindings.Length];
                 }
-
-                MergedDescriptorBinding[]? promotedBindings = promoteDynamicUbos
-                    ? new MergedDescriptorBinding[mergedSet.Bindings.Length]
-                    : null;
 
                 for (int i = 0; i < mergedSet.Bindings.Length; i++)
                 {
                     var b = mergedSet.Bindings[i];
-                    uint effectiveType = (promoteDynamicUbos && b.DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                    int descCount = Math.Max(1, b.DescriptorCount);
+                    uint effectiveType = (promoteToDynamic != null && promoteToDynamic[i])
                         ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
                         : b.DescriptorType;
                     if (promotedBindings != null)
@@ -162,7 +168,6 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
                             : b;
                     }
 
-                    int descCount = Math.Max(1, b.DescriptorCount);
                     totalEntries += descCount;
                     switch (effectiveType)
                     {
@@ -193,7 +198,7 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
                         }
                         if (caps.SupportsUpdateAfterBindSampledImages)
                         {
-                            bf |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+                            bf |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
                             useUpdateAfterBind = true;
                         }
                         if (bf != 0u)
@@ -214,7 +219,7 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
                 setHasRuntimeArray[setIdx] = hasRuntime;
                 setUsesUpdateAfterBind[setIdx] = useUpdateAfterBind;
 
-                setLayouts[setIdx] = GetOrCreateDescriptorSetLayout(vkBindings, bindingFlags, useUpdateAfterBind);
+                setLayouts[setIdx] = GetOrCreateDescriptorSetLayout(vkBindings, bindingFlags, useUpdateAfterBind, usePushDescriptor: false);
             }
             else
             {
@@ -222,15 +227,200 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
             }
         }
 
-        ulong pl = GetOrCreatePipelineLayout(setLayouts);
+        ulong pl = GetOrCreatePipelineLayout(setLayouts, validatedPushRanges);
         return new PipelineLayoutBuildResult(
             setLayouts, pl, setsByIndex, entriesPerSet, requiredCountsPerSet, setUsesUpdateAfterBind, setHasRuntimeArray);
+    }
+
+    internal bool CanUsePushDescriptor(MergedDescriptorSet set, bool allowDynamicUbo = true)
+    {
+        if (!caps.SupportsPushDescriptor || context.Api.CmdPushDescriptorSet == null || set.Bindings.Length == 0)
+        {
+            return false;
+        }
+        // Preserve dynamic-UBO descriptor-set reuse for single-binding dynamic UBO sets.
+        if (set.Bindings.Length == 1 && set.Bindings[0].DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+        {
+            return false;
+        }
+        long totalCount = 0;
+        for (int i = 0; i < set.Bindings.Length; i++)
+        {
+            var b = set.Bindings[i];
+            if (b.IsRuntimeArray || (!allowDynamicUbo && b.DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC))
+            {
+                return false;
+            }
+            totalCount += Math.Max(1, b.DescriptorCount);
+        }
+        return totalCount > 0 && totalCount <= caps.MaxPushDescriptors;
+    }
+
+    internal ulong GetOrCreatePushDescriptorSetLayout(MergedDescriptorSet set)
+    {
+        if (!CanUsePushDescriptor(set))
+        {
+            throw new NotSupportedException($"Descriptor set {set.SetIndex} is not eligible for VK_KHR_push_descriptor.");
+        }
+        var vkBindings = new VkDescriptorSetLayoutBinding[set.Bindings.Length];
+        for (int i = 0; i < set.Bindings.Length; i++)
+        {
+            var b = set.Bindings[i];
+            uint effectiveType = b.DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                : b.DescriptorType;
+            vkBindings[i] = new VkDescriptorSetLayoutBinding
+            {
+                Binding = (uint)b.Binding,
+                DescriptorType = effectiveType,
+                DescriptorCount = (uint)Math.Max(1, b.DescriptorCount),
+                StageFlags = b.StageFlags
+            };
+        }
+        return GetOrCreateDescriptorSetLayout(vkBindings, bindingFlags: null, useUpdateAfterBind: false, usePushDescriptor: true);
+    }
+
+    internal bool TryPushDescriptorSet(
+        nint cmd,
+        uint pipelineBindPoint,
+        ulong pipelineLayout,
+        uint setIndex,
+        ReadOnlySpan<VkWriteDescriptorSet> writes)
+    {
+        if (!caps.SupportsPushDescriptor || context.Api.CmdPushDescriptorSet == null || writes.IsEmpty || cmd == 0 || pipelineLayout == 0)
+        {
+            return false;
+        }
+        fixed (VkWriteDescriptorSet* pWrites = writes)
+        {
+            context.Api.CmdPushDescriptorSet(cmd, pipelineBindPoint, pipelineLayout, setIndex, (uint)writes.Length, pWrites);
+        }
+        return true;
+    }
+
+    internal ulong GetOrCreateDescriptorUpdateTemplate(ulong setLayout, MergedDescriptorSet set)
+    {
+        if (setLayout == 0 ||
+            set.Bindings.Length == 0 ||
+            context.Api.CreateDescriptorUpdateTemplate == null ||
+            context.Api.UpdateDescriptorSetWithTemplate == null)
+        {
+            return 0UL;
+        }
+
+        if (_descriptorUpdateTemplates.TryGetValue(setLayout, out ulong cachedTemplate))
+        {
+            return cachedTemplate;
+        }
+
+        lock (_layoutCacheLock)
+        {
+            if (_descriptorUpdateTemplates.TryGetValue(setLayout, out ulong existing))
+            {
+                return existing;
+            }
+
+            int bufOffset = 0;
+            int imgOffset = 0;
+            int texelOffset = 0;
+            int totalBufBytes = 0;
+            int totalImgBytes = 0;
+            for (int i = 0; i < set.Bindings.Length; i++)
+            {
+                var b = set.Bindings[i];
+                int count = Math.Max(1, b.DescriptorCount);
+                if (b.DescriptorType is VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER or VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC or VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                {
+                    totalBufBytes += count * sizeof(VkDescriptorBufferInfo);
+                }
+                else if (b.DescriptorType is VK_DESCRIPTOR_TYPE_SAMPLER or VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE or VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER or VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                {
+                    totalImgBytes += count * sizeof(VkDescriptorImageInfo);
+                }
+            }
+            imgOffset = totalBufBytes;
+            texelOffset = totalBufBytes + totalImgBytes;
+
+            var entries = new VkDescriptorUpdateTemplateEntry[set.Bindings.Length];
+            for (int i = 0; i < set.Bindings.Length; i++)
+            {
+                var b = set.Bindings[i];
+                int count = Math.Max(1, b.DescriptorCount);
+                nuint offset;
+                nuint stride;
+                if (b.DescriptorType is VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER or VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC or VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                {
+                    offset = (nuint)bufOffset;
+                    stride = (nuint)sizeof(VkDescriptorBufferInfo);
+                    bufOffset += count * sizeof(VkDescriptorBufferInfo);
+                }
+                else if (b.DescriptorType is VK_DESCRIPTOR_TYPE_SAMPLER or VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE or VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER or VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                {
+                    offset = (nuint)imgOffset;
+                    stride = (nuint)sizeof(VkDescriptorImageInfo);
+                    imgOffset += count * sizeof(VkDescriptorImageInfo);
+                }
+                else if (b.DescriptorType is VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER or VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+                {
+                    offset = (nuint)texelOffset;
+                    stride = (nuint)sizeof(ulong);
+                    texelOffset += count * sizeof(ulong);
+                }
+                else
+                {
+                    return 0UL;
+                }
+
+                entries[i] = new VkDescriptorUpdateTemplateEntry
+                {
+                    DstBinding = (uint)b.Binding,
+                    DstArrayElement = 0u,
+                    DescriptorCount = (uint)count,
+                    DescriptorType = b.DescriptorType,
+                    Offset = offset,
+                    Stride = stride
+                };
+            }
+
+            fixed (VkDescriptorUpdateTemplateEntry* pEntries = entries)
+            {
+                var createInfo = new VkDescriptorUpdateTemplateCreateInfo
+                {
+                    SType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+                    DescriptorUpdateEntryCount = (uint)entries.Length,
+                    PDescriptorUpdateEntries = pEntries,
+                    TemplateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+                    DescriptorSetLayout = setLayout
+                };
+                ulong template = 0;
+                int res = context.Api.CreateDescriptorUpdateTemplate(context.Device, &createInfo, null, &template);
+                if (res != VK_SUCCESS || template == 0)
+                {
+                    return 0UL;
+                }
+                _descriptorUpdateTemplates[setLayout] = template;
+                Interlocked.Increment(ref _descriptorUpdateTemplatesCreated);
+                return template;
+            }
+        }
     }
 
     internal void DisposeSharedResources()
     {
         lock (_layoutCacheLock)
         {
+            if (context.Api.DestroyDescriptorUpdateTemplate != null)
+            {
+                foreach (ulong tmpl in _descriptorUpdateTemplates.Values)
+                {
+                    if (tmpl != 0)
+                    {
+                        context.Api.DestroyDescriptorUpdateTemplate(context.Device, tmpl, null);
+                    }
+                }
+            }
+            _descriptorUpdateTemplates.Clear();
+
             foreach (ulong pl in _sharedPipelineLayouts.Values)
             {
                 if (pl != 0)
@@ -281,15 +471,20 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
     private ulong GetOrCreateDescriptorSetLayout(
         VkDescriptorSetLayoutBinding[] vkBindings,
         uint[]? bindingFlags,
-        bool useUpdateAfterBind)
+        bool useUpdateAfterBind,
+        bool usePushDescriptor)
     {
-        ShaderContentDigest key = ComputeDescriptorSetLayoutKey(vkBindings, bindingFlags, useUpdateAfterBind);
+        ShaderContentDigest key = ComputeDescriptorSetLayoutKey(vkBindings, bindingFlags, useUpdateAfterBind, usePushDescriptor);
         lock (_layoutCacheLock)
         {
             if (_sharedSetLayouts.TryGetValue(key, out ulong existing))
             {
                 return existing;
             }
+
+            uint flags = 0u;
+            if (useUpdateAfterBind) flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+            if (usePushDescriptor) flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
 
             fixed (VkDescriptorSetLayoutBinding* pB = vkBindings)
             fixed (uint* pFlags = bindingFlags)
@@ -304,7 +499,7 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
                 {
                     SType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                     PNext = bindingFlags != null ? &flagsInfo : null,
-                    Flags = useUpdateAfterBind ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0u,
+                    Flags = flags,
                     BindingCount = (uint)vkBindings.Length,
                     PBindings = pB
                 };
@@ -317,9 +512,72 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
         }
     }
 
-    private ulong GetOrCreatePipelineLayout(ReadOnlySpan<ulong> setLayouts)
+    private VkPushConstantRange[] ValidateAndNormalizePushConstantRanges(IReadOnlyList<VkPushConstantRange> ranges)
     {
-        ShaderContentDigest key = ComputePipelineLayoutKey(setLayouts);
+        if (ranges.Count == 0)
+        {
+            return [];
+        }
+        var normalized = new List<VkPushConstantRange>(ranges.Count);
+        for (int i = 0; i < ranges.Count; i++)
+        {
+            var r = ranges[i];
+            if (r.Size == 0u || r.StageFlags == 0u)
+            {
+                continue;
+            }
+            uint alignedOffset = r.Offset & ~3u;
+            uint alignedEnd = checked((r.Offset + r.Size + 3u) & ~3u);
+            if (caps.MaxPushConstantsSize > 0u && alignedEnd > caps.MaxPushConstantsSize)
+            {
+                throw new NotSupportedException(
+                    $"Pipeline push constant range [{alignedOffset}..{alignedEnd}) exceeds device maxPushConstantsSize ({caps.MaxPushConstantsSize} bytes).");
+            }
+            normalized.Add(new VkPushConstantRange
+            {
+                StageFlags = r.StageFlags,
+                Offset = alignedOffset,
+                Size = alignedEnd - alignedOffset
+            });
+        }
+        if (normalized.Count <= 1)
+        {
+            return normalized.ToArray();
+        }
+        normalized.Sort(static (a, b) =>
+        {
+            int cmp = a.Offset.CompareTo(b.Offset);
+            return cmp != 0 ? cmp : a.Size.CompareTo(b.Size);
+        });
+        var merged = new List<VkPushConstantRange>(normalized.Count);
+        var current = normalized[0];
+        for (int i = 1; i < normalized.Count; i++)
+        {
+            var next = normalized[i];
+            ulong curEnd = (ulong)current.Offset + current.Size;
+            ulong nextEnd = (ulong)next.Offset + next.Size;
+            if (next.Offset < curEnd)
+            {
+                current = new VkPushConstantRange
+                {
+                    StageFlags = current.StageFlags | next.StageFlags,
+                    Offset = current.Offset,
+                    Size = (uint)(Math.Max(curEnd, nextEnd) - current.Offset)
+                };
+            }
+            else
+            {
+                merged.Add(current);
+                current = next;
+            }
+        }
+        merged.Add(current);
+        return merged.ToArray();
+    }
+
+    private ulong GetOrCreatePipelineLayout(ReadOnlySpan<ulong> setLayouts, VkPushConstantRange[] pushConstantRanges)
+    {
+        ShaderContentDigest key = ComputePipelineLayoutKey(setLayouts, pushConstantRanges);
         lock (_layoutCacheLock)
         {
             if (_sharedPipelineLayouts.TryGetValue(key, out ulong existing))
@@ -328,26 +586,18 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
             }
 
             ulong pl = 0;
-            if (setLayouts.IsEmpty)
+            fixed (ulong* pSetLayouts = setLayouts)
+            fixed (VkPushConstantRange* pPushRanges = pushConstantRanges)
             {
-                var emptyLayoutInfo = new VkPipelineLayoutCreateInfo
+                var plInfo = new VkPipelineLayoutCreateInfo
                 {
-                    SType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+                    SType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                    SetLayoutCount = (uint)setLayouts.Length,
+                    PSetLayouts = setLayouts.IsEmpty ? null : pSetLayouts,
+                    PushConstantRangeCount = (uint)pushConstantRanges.Length,
+                    PPushConstantRanges = pushConstantRanges.Length == 0 ? null : pPushRanges
                 };
-                CheckResult(context.Api.CreatePipelineLayout(context.Device, &emptyLayoutInfo, null, &pl), "vkCreatePipelineLayout(Empty)");
-            }
-            else
-            {
-                fixed (ulong* pSetLayouts = setLayouts)
-                {
-                    var plInfo = new VkPipelineLayoutCreateInfo
-                    {
-                        SType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                        SetLayoutCount = (uint)setLayouts.Length,
-                        PSetLayouts = pSetLayouts
-                    };
-                    CheckResult(context.Api.CreatePipelineLayout(context.Device, &plInfo, null, &pl), "vkCreatePipelineLayout");
-                }
+                CheckResult(context.Api.CreatePipelineLayout(context.Device, &plInfo, null, &pl), "vkCreatePipelineLayout");
             }
 
             _sharedPipelineLayouts[key] = pl;
@@ -359,10 +609,12 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
     private static ShaderContentDigest ComputeDescriptorSetLayoutKey(
         VkDescriptorSetLayoutBinding[] vkBindings,
         uint[]? bindingFlags,
-        bool useUpdateAfterBind)
+        bool useUpdateAfterBind,
+        bool usePushDescriptor)
     {
         using var builder = ShaderDigestBuilder.Create();
         builder.AppendBool(useUpdateAfterBind);
+        builder.AppendBool(usePushDescriptor);
         builder.AppendInt32(vkBindings.Length);
         for (int i = 0; i < vkBindings.Length; i++)
         {
@@ -376,7 +628,7 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
         return builder.Finish();
     }
 
-    private static ShaderContentDigest ComputePipelineLayoutKey(ReadOnlySpan<ulong> setLayouts)
+    private static ShaderContentDigest ComputePipelineLayoutKey(ReadOnlySpan<ulong> setLayouts, VkPushConstantRange[] pushConstantRanges)
     {
         using var builder = ShaderDigestBuilder.Create();
         builder.AppendInt32(setLayouts.Length);
@@ -384,7 +636,282 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
         {
             builder.AppendUInt64(setLayouts[i]);
         }
+        builder.AppendInt32(pushConstantRanges.Length);
+        for (int i = 0; i < pushConstantRanges.Length; i++)
+        {
+            var r = pushConstantRanges[i];
+            builder.AppendUInt32(r.StageFlags);
+            builder.AppendUInt32(r.Offset);
+            builder.AppendUInt32(r.Size);
+        }
         return builder.Finish();
+    }
+
+    internal static VkPushConstantRange[] MergePushConstantRanges(IReadOnlyList<CompiledSpirVStage> stages)
+    {
+        var raw = new List<VkPushConstantRange>();
+        for (int s = 0; s < stages.Count; s++)
+        {
+            var stage = stages[s];
+            var pushConstants = stage.Reflection.PushConstants;
+            for (int i = 0; i < pushConstants.Count; i++)
+            {
+                var pc = pushConstants[i];
+                if (pc.ByteSize <= 0)
+                {
+                    continue;
+                }
+                uint stageFlags = pc.StageFlags != 0u ? pc.StageFlags : stage.VkStageBit;
+                raw.Add(new VkPushConstantRange
+                {
+                    StageFlags = stageFlags,
+                    Offset = (uint)Math.Max(0, pc.ByteOffset),
+                    Size = (uint)pc.ByteSize
+                });
+            }
+        }
+        if (raw.Count <= 1)
+        {
+            return raw.ToArray();
+        }
+        raw.Sort(static (a, b) =>
+        {
+            int cmp = a.Offset.CompareTo(b.Offset);
+            return cmp != 0 ? cmp : a.Size.CompareTo(b.Size);
+        });
+        var merged = new List<VkPushConstantRange>(raw.Count);
+        var current = raw[0];
+        for (int i = 1; i < raw.Count; i++)
+        {
+            var next = raw[i];
+            ulong curEnd = (ulong)current.Offset + current.Size;
+            ulong nextEnd = (ulong)next.Offset + next.Size;
+            if (next.Offset < curEnd)
+            {
+                current = new VkPushConstantRange
+                {
+                    StageFlags = current.StageFlags | next.StageFlags,
+                    Offset = current.Offset,
+                    Size = (uint)(Math.Max(curEnd, nextEnd) - current.Offset)
+                };
+            }
+            else
+            {
+                merged.Add(current);
+                current = next;
+            }
+        }
+        merged.Add(current);
+        return merged.ToArray();
+    }
+
+    private readonly record struct DynamicUboCandidate(
+        int BindingIndex,
+        int DescriptorCount,
+        int PriorityTier,
+        int SourceSlot,
+        int StageTieBreak,
+        int Binding);
+
+    private static bool[]? SelectDynamicUniformBufferBindings(MergedDescriptorBinding[] bindings, uint maxDynamicUbos)
+    {
+        if (maxDynamicUbos == 0u || bindings.Length == 0)
+        {
+            return null;
+        }
+
+        int uboBindingCount = 0;
+        ulong totalUboDescriptors = 0UL;
+        for (int i = 0; i < bindings.Length; i++)
+        {
+            if (bindings[i].DescriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+            {
+                continue;
+            }
+            uboBindingCount++;
+            totalUboDescriptors += (uint)Math.Max(1, bindings[i].DescriptorCount);
+        }
+        if (uboBindingCount == 0)
+        {
+            return null;
+        }
+
+        var selected = new bool[bindings.Length];
+        if (totalUboDescriptors <= maxDynamicUbos)
+        {
+            for (int i = 0; i < bindings.Length; i++)
+            {
+                if (bindings[i].DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                {
+                    selected[i] = true;
+                }
+            }
+            return selected;
+        }
+
+        var candidates = new DynamicUboCandidate[uboBindingCount];
+        int cursor = 0;
+        for (int i = 0; i < bindings.Length; i++)
+        {
+            var b = bindings[i];
+            if (b.DescriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+            {
+                continue;
+            }
+            int descCount = Math.Max(1, b.DescriptorCount);
+            candidates[cursor++] = new DynamicUboCandidate(
+                BindingIndex: i,
+                DescriptorCount: descCount,
+                PriorityTier: ClassifyConstantBufferPriority(b.BufferName),
+                SourceSlot: b.SourceSlot,
+                StageTieBreak: GetPrimaryStageTieBreak(b.StageFlags),
+                Binding: b.Binding);
+        }
+
+        Array.Sort(candidates, static (a, b) =>
+        {
+            int cmp = a.PriorityTier.CompareTo(b.PriorityTier);
+            if (cmp != 0) return cmp;
+            cmp = a.SourceSlot.CompareTo(b.SourceSlot);
+            if (cmp != 0) return cmp;
+            cmp = a.StageTieBreak.CompareTo(b.StageTieBreak);
+            if (cmp != 0) return cmp;
+            return a.Binding.CompareTo(b.Binding);
+        });
+
+        uint used = 0u;
+        bool anySelected = false;
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            uint count = (uint)candidates[i].DescriptorCount;
+            if (used + count > maxDynamicUbos)
+            {
+                continue;
+            }
+            selected[candidates[i].BindingIndex] = true;
+            used += count;
+            anySelected = true;
+            if (used == maxDynamicUbos)
+            {
+                break;
+            }
+        }
+        return anySelected ? selected : null;
+    }
+
+    private static int GetPrimaryStageTieBreak(uint stageFlags)
+    {
+        if ((stageFlags & VK_SHADER_STAGE_VERTEX_BIT) != 0u) return 0;
+        if ((stageFlags & VK_SHADER_STAGE_FRAGMENT_BIT) != 0u) return 1;
+        return 2;
+    }
+
+    private static int ClassifyConstantBufferPriority(string? bufferName)
+    {
+        if (IsGenericConstantBufferName(bufferName))
+        {
+            return 2;
+        }
+        string name = bufferName!;
+
+        // Frame-global and rare constant buffers keep static bindings when dynamic slots are scarce.
+        if (name.Equals("UnityPerDrawRare", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerCamera", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerCameraRare", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerFrame", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerFrameData", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityGlobal", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerView", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityStereo", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityShadows", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityFog", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityLighting", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityLightProbes", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityReflectionProbes", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerScene", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerEnvironment", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityGlobalIllumination", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerCluster", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityDither", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerQuality", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerTarget", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("ShaderVariables", StringComparison.OrdinalIgnoreCase))
+        {
+            return 3;
+        }
+
+        if (name.Equals("UnityPerDraw", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("UnityPerDraw", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityDrawCall", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("UnityDrawCall", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerObject", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("UnityPerObject", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityInstancing", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("UnityInstancing", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("PerDraw", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("PerObject", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerBatch", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("FallbackObjectCb", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("FallbackInstanceData", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("ShadowCasterCb", StringComparison.OrdinalIgnoreCase))
+        {
+            return 0;
+        }
+
+        if (name.Equals("$Globals", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerMaterial", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("UnityPerMaterial", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerLight", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("UnityPerLight", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerPass", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("UnityPerInstance", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("PerMaterial", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("PerLight", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("CBuffer", StringComparison.OrdinalIgnoreCase))
+        {
+            return 1;
+        }
+
+        return 2;
+    }
+
+    private static bool IsGenericConstantBufferName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return true;
+        }
+        if (name.Length < 3 || (name[0] != 'c' && name[0] != 'C') || (name[1] != 'b' && name[1] != 'B'))
+        {
+            return false;
+        }
+        int i = 2;
+        if (!char.IsAsciiDigit(name[i]))
+        {
+            return false;
+        }
+        while (i < name.Length && char.IsAsciiDigit(name[i]))
+        {
+            i++;
+        }
+        if (i == name.Length)
+        {
+            return true;
+        }
+        if (name[i] != '_' || i + 1 >= name.Length)
+        {
+            return false;
+        }
+        i++;
+        while (i < name.Length)
+        {
+            if (!char.IsAsciiDigit(name[i]))
+            {
+                return false;
+            }
+            i++;
+        }
+        return true;
     }
 
     internal static List<MergedDescriptorSet> MergeDescriptorBindings(IReadOnlyList<CompiledSpirVStage> stages)
@@ -395,6 +922,7 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
         {
             foreach (var b in stage.Reflection.DescriptorBindings)
             {
+                int sourceSlot = stage.FromDxbc ? b.Binding & 255 : b.Binding;
                 int associatedSampler = -1;
                 if (stage.LegacyStage != null)
                 {
@@ -408,14 +936,50 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
                     }
                 }
 
+                string? bufferName = null;
+                if (b.DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                {
+                    if (stage.LegacyStage?.Buffers != null)
+                    {
+                        var legacyBuffers = stage.LegacyStage.Buffers;
+                        int packedSlot = VulkanPreviewDevice.PackDescriptorSlot(b.Set, sourceSlot);
+                        for (int bi = 0; bi < legacyBuffers.Length; bi++)
+                        {
+                            var legacyBuf = legacyBuffers[bi];
+                            if (legacyBuf.Slot == packedSlot)
+                            {
+                                bufferName = legacyBuf.Name;
+                                break;
+                            }
+                        }
+                        if (bufferName == null && b.Set > 0)
+                        {
+                            for (int bi = 0; bi < legacyBuffers.Length; bi++)
+                            {
+                                var legacyBuf = legacyBuffers[bi];
+                                if (legacyBuf.Slot == sourceSlot)
+                                {
+                                    bufferName = legacyBuf.Name;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (string.IsNullOrWhiteSpace(bufferName) && !string.IsNullOrWhiteSpace(b.Name))
+                    {
+                        bufferName = b.Name;
+                    }
+                }
+
                 var key = (b.Set, b.Binding);
                 if (!map.TryGetValue(key, out var builder))
                 {
                     builder = new MergedDescriptorBindingBuilder(b.Set, b.Binding, b.DescriptorType, b.DescriptorCount, b.TextureDimension, associatedSampler);
-                    builder.SourceSlot = stage.FromDxbc ? b.Binding & 255 : b.Binding;
+                    builder.SourceSlot = sourceSlot;
                     builder.IsRuntimeArray = b.IsRuntimeArray;
                     builder.FromDxbc = stage.FromDxbc;
                     builder.IsDxbcUav = stage.FromDxbc && ((b.Binding >> 8) & 3) == 3;
+                    builder.BufferName = bufferName;
                     map.Add(key, builder);
                 }
                 else
@@ -428,6 +992,10 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
                     if (builder.AssociatedSamplerSlot < 0 && associatedSampler >= 0)
                     {
                         builder.AssociatedSamplerSlot = associatedSampler;
+                    }
+                    if (IsGenericConstantBufferName(builder.BufferName) && !IsGenericConstantBufferName(bufferName))
+                    {
+                        builder.BufferName = bufferName;
                     }
                 }
 
@@ -442,17 +1010,21 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
             }
         }
 
-        return map.Values
-            .GroupBy(b => b.Set)
-            .OrderBy(g => g.Key)
-            .Select(g => new MergedDescriptorSet(
+        var result = new MergedDescriptorSetCollection
+        {
+            PushConstantRanges = MergePushConstantRanges(stages)
+        };
+        foreach (var g in map.Values.GroupBy(b => b.Set).OrderBy(g => g.Key))
+        {
+            result.Add(new MergedDescriptorSet(
                 g.Key,
                 g.OrderBy(x => x.Binding)
                  .Select(x => new MergedDescriptorBinding(
                      x.Set, x.Binding, x.DescriptorType, x.DescriptorCount, x.StageFlags,
-                     x.TextureDimension, x.Stages.ToArray(), x.AssociatedSamplerSlot, x.IsRuntimeArray, x.Strict, x.SourceSlot, x.FromDxbc, x.IsDxbcUav))
-                 .ToArray()))
-            .ToList();
+                     x.TextureDimension, x.Stages.ToArray(), x.AssociatedSamplerSlot, x.IsRuntimeArray, x.Strict, x.SourceSlot, x.FromDxbc, x.IsDxbcUav, x.BufferName))
+                 .ToArray()));
+        }
+        return result;
     }
 
     private sealed class MergedDescriptorBindingBuilder(
@@ -471,6 +1043,7 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
         public bool IsRuntimeArray { get; set; }
         public bool FromDxbc { get; set; }
         public bool IsDxbcUav { get; set; }
+        public string? BufferName { get; set; }
         public int DescriptorCount { get; set; } = descriptorCount;
         public uint StageFlags { get; set; }
         public ShaderPreviewTextureDimension TextureDimension { get; } = textureDimension;

@@ -19,6 +19,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
 
         uint usage = MapBufferUsage(kind);
+        if (kind == PreviewBufferKind.StructuredShaderResource)
+        {
+            usage |= VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+        }
         ulong allocSize = (ulong)initialData.Length;
         bool useDeviceLocal = !mutable && kind != PreviewBufferKind.Constant;
 
@@ -33,22 +37,53 @@ internal sealed unsafe partial class VulkanPreviewDevice
             ulong devLastUse = 0;
             try
             {
-                var stage = _uploads.Allocate(allocSize, 16UL);
+                bool usePrePassTransfer = kind is PreviewBufferKind.StructuredShaderResource
+                        or PreviewBufferKind.Vertex
+                        or PreviewBufferKind.Index
+                        or PreviewBufferKind.Index16
+                    && _context.HasDedicatedTransferQueue
+                    && _context.UsesTimelineSync
+                    && _context.TransferQueueFamilyIndex != _context.QueueFamilyIndex;
+                if (usePrePassTransfer)
+                {
+                    FlushPrePassStagingIfNeeded(allocSize);
+                }
+                var stage = _uploads.Allocate(allocSize, 16UL, preferBarDynamic: false);
                 initialData.CopyTo(new Span<byte>(stage.MappedPtr, initialData.Length));
+                int devId = _resources.NextHandleId++;
+                var devHandle = new GpuBufferHandle(devId);
+                if (usePrePassTransfer)
+                {
+                    nint xferCmd = BeginPrePassTransferCommandBuffer();
+                    var region = new VkBufferCopy { SrcOffset = stage.Offset, DstOffset = 0, Size = allocSize };
+                    _dev.CmdCopyBuffer(xferCmd, stage.Buffer, devBuffer, 1, &region);
+                    _context.RecordTransferQueueReleaseBufferBarrier(xferCmd, devBuffer, 0UL, allocSize);
+                    _pendingPrePassStagingBytes += allocSize;
+                    var devRes = new VkBufferResource(devBuffer, devAlloc, kind, initialData.Length, allocSize, structureStride, mutable, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, isDeviceLocal: true)
+                    {
+                        Handle = devHandle,
+                        PendingTransferQueueAcquire = true,
+                        PendingTransferQueueFamily = _context.TransferQueueFamilyIndex
+                    };
+                    _resources.Buffers.Add(devId, devRes);
+                    _resources.PendingTransferAcquireBuffers.Add(devRes);
+                    return devHandle;
+                }
+
                 nint cmd = EnsureBatchRecording();
                 EndActiveRenderPass();
                 devLastUse = _batch.Sequence;
-                var region = new VkBufferCopy { SrcOffset = stage.Offset, DstOffset = 0, Size = allocSize };
-                _dev.CmdCopyBuffer(cmd, stage.Buffer, devBuffer, 1, &region);
+                var gfxRegion = new VkBufferCopy { SrcOffset = stage.Offset, DstOffset = 0, Size = allocSize };
+                _dev.CmdCopyBuffer(cmd, stage.Buffer, devBuffer, 1, &gfxRegion);
                 EmitBufferUploadPostBarrier(cmd, devBuffer, 0, allocSize, kind);
 
-                int devId = _resources.NextHandleId++;
-                var devRes = new VkBufferResource(devBuffer, devAlloc, kind, initialData.Length, allocSize, structureStride, mutable, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, isDeviceLocal: true)
+                var gfxRes = new VkBufferResource(devBuffer, devAlloc, kind, initialData.Length, allocSize, structureStride, mutable, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, isDeviceLocal: true)
                 {
+                    Handle = devHandle,
                     LastUsedInBatchSeq = devLastUse
                 };
-                _resources.Buffers.Add(devId, devRes);
-                return new GpuBufferHandle(devId);
+                _resources.Buffers.Add(devId, gfxRes);
+                return devHandle;
             }
             catch
             {
@@ -57,18 +92,25 @@ internal sealed unsafe partial class VulkanPreviewDevice
             }
         }
 
+        VulkanMemoryDomain hostDomain = ShouldPreferBarDynamic(kind, allocSize)
+            ? VulkanMemoryDomain.BarDynamic
+            : VulkanMemoryDomain.HostUpload;
         _context.CreateBufferSuballocated(
             allocSize,
             usage,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            hostDomain,
             out ulong buffer,
             out var alloc);
         try
         {
             initialData.CopyTo(new Span<byte>(alloc.MappedPtr, initialData.Length));
             int id = _resources.NextHandleId++;
-            _resources.Buffers.Add(id, new VkBufferResource(buffer, alloc, kind, initialData.Length, allocSize, structureStride, mutable, usage));
-            return new GpuBufferHandle(id);
+            var handle = new GpuBufferHandle(id);
+            _resources.Buffers.Add(id, new VkBufferResource(buffer, alloc, kind, initialData.Length, allocSize, structureStride, mutable, usage)
+            {
+                Handle = handle
+            });
+            return handle;
         }
         catch
         {
@@ -156,11 +198,16 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 res.PeakRecentUsedBytes = res.ConsecutiveUndersizedUpdates == 1
                     ? data.Length
                     : Math.Max(res.PeakRecentUsedBytes, data.Length);
+                if (res.Mutable && !res.IsDeviceLocal && !res.WasMappedDirectly && res.MappedPtr != null && res.PeakRecentUsedBytes > 0)
+                {
+                    _resources.ShrinkCandidateBuffers.Add(res);
+                }
             }
             else
             {
                 res.PeakRecentUsedBytes = data.Length;
                 res.ConsecutiveUndersizedUpdates = 0;
+                _resources.ShrinkCandidateBuffers.Remove(res);
             }
 
             bool usedInOpenBatch = _batch.IsOpen && res.LastUsedInBatchSeq == _batch.Sequence;
@@ -172,15 +219,31 @@ internal sealed unsafe partial class VulkanPreviewDevice
             if (res.MappedPtr != null && (usedInOpenBatch || usedInInFlightBatch))
             {
                 ulong rawBytes = (ulong)data.Length;
-                bool preserveFullCapacity = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource;
-                ulong sliceBytes = preserveFullCapacity ? res.AllocatedSize : rawBytes;
-                ulong align = res.Kind == PreviewBufferKind.Constant ? _uboOffsetAlignment : 16UL;
-                var ringSlice = _uploads.Allocate(sliceBytes, align);
+                bool preserveFullCapacity = res.Kind == PreviewBufferKind.Constant;
+                ulong align = res.Kind == PreviewBufferKind.Constant
+                    ? _uboOffsetAlignment
+                    : (res.Kind == PreviewBufferKind.StructuredShaderResource
+                        ? Math.Max(16UL, Math.Max(_limits.MinStorageBufferOffsetAlignment, _limits.MinTexelBufferOffsetAlignment))
+                        : 16UL);
+                ulong sliceBytes = preserveFullCapacity
+                    ? res.AllocatedSize
+                    : Math.Min(res.AllocatedSize, VulkanMemoryAllocator.AlignUp(rawBytes, align));
+                var ringSlice = _uploads.Allocate(sliceBytes, align, preferBarDynamic: ShouldPreferBarDynamic(res.Kind, sliceBytes));
                 data.CopyTo(new Span<byte>(ringSlice.MappedPtr, data.Length));
                 if (res.Kind == PreviewBufferKind.Constant && rawBytes < sliceBytes)
                 {
                     ClearNativeBytes((byte*)ringSlice.MappedPtr + rawBytes, sliceBytes - rawBytes);
                 }
+
+                if (res.RingCpuShadow == null || res.RingCpuShadow.Length < data.Length)
+                {
+                    int newShadowLen = res.RingCpuShadow != null
+                        ? Math.Max(data.Length, res.RingCpuShadow.Length * 2)
+                        : data.Length;
+                    res.RingCpuShadow = new byte[newShadowLen];
+                }
+                data.CopyTo(res.RingCpuShadow.AsSpan(0, data.Length));
+                res.RingCpuShadowLength = data.Length;
 
                 res.RingActiveSlot = ringSlice.Slot;
                 res.RingActiveBuffer = ringSlice.Buffer;
@@ -190,16 +253,22 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 res.ByteSize = preserveFullCapacity
                     ? (long)Math.Min(res.AllocatedSize, (ulong)long.MaxValue)
                     : data.Length;
-                MarkBufferSetsDirty();
+                _resources.RingBackedBuffers.Add(res);
+                MarkSetsForBufferDirty(res.Handle);
                 return;
             }
 
             if (res.MappedPtr == null)
             {
+                bool wasPendingAcquire = res.PendingTransferQueueAcquire;
+                if (wasPendingAcquire)
+                {
+                    FlushPendingTransferQueueAcquireForBuffer(res);
+                }
                 // DEVICE_LOCAL buffer updated from CPU: copy via staging ring on the active command buffer.
                 nint cmd = EnsureBatchRecording();
                 EndActiveRenderPass();
-                if (usedInOpenBatch || usedInInFlightBatch)
+                if (usedInOpenBatch || usedInInFlightBatch || wasPendingAcquire)
                 {
                     var preBarrier = new VkBufferMemoryBarrier
                     {
@@ -221,15 +290,20 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 EmitBufferUploadPostBarrier(cmd, res.Buffer, 0, VK_WHOLE_SIZE, res.Kind);
                 res.LastUsedInBatchSeq = _batch.Sequence;
                 res.WasMappedDirectly = false;
-                long devNextByteSize = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
+                long devNextByteSize = res.Kind == PreviewBufferKind.Constant
                     ? (long)Math.Min(res.AllocatedSize, (ulong)long.MaxValue)
                     : data.Length;
                 if (res.ByteSize != devNextByteSize)
                 {
                     res.ByteSize = devNextByteSize;
-                    MarkBufferSetsDirty();
+                    MarkSetsForBufferDirty(res.Handle);
                 }
                 return;
+            }
+
+            if (res.PendingTransferQueueAcquire)
+            {
+                FlushPendingTransferQueueAcquireForBuffer(res);
             }
 
             // Base buffer is idle on GPU: clear any stale ring redirection and write directly to base mapped pointer.
@@ -239,20 +313,22 @@ internal sealed unsafe partial class VulkanPreviewDevice
             res.RingActiveOffset = 0;
             res.RingMappedPtr = null;
             res.RingDataBytes = 0;
+            res.RingCpuShadowLength = 0;
             res.WasMappedDirectly = false;
+            _resources.RingBackedBuffers.Remove(res);
 
             data.CopyTo(new Span<byte>(res.MappedPtr, data.Length));
             if (res.Kind == PreviewBufferKind.Constant && (ulong)data.Length < res.AllocatedSize)
             {
                 ClearNativeBytes((byte*)res.MappedPtr + data.Length, res.AllocatedSize - (ulong)data.Length);
             }
-            long updatedByteSize = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
+            long updatedByteSize = res.Kind == PreviewBufferKind.Constant
                 ? (long)Math.Min(res.AllocatedSize, (ulong)long.MaxValue)
                 : data.Length;
             if (hadRing || res.ByteSize != updatedByteSize)
             {
                 res.ByteSize = updatedByteSize;
-                MarkBufferSetsDirty();
+                MarkSetsForBufferDirty(res.Handle);
             }
 
             if (res.Mutable &&
@@ -268,6 +344,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 }
                 res.PeakRecentUsedBytes = data.Length;
                 res.ConsecutiveUndersizedUpdates = 0;
+                _resources.ShrinkCandidateBuffers.Remove(res);
             }
             return;
         }
@@ -279,6 +356,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         ReallocateBufferPreservingResidency(res, newAllocSize, data);
         res.PeakRecentUsedBytes = data.Length;
         res.ConsecutiveUndersizedUpdates = 0;
+        _resources.ShrinkCandidateBuffers.Remove(res);
     }
 
     private void RecordBufferUploadWithZeroTail(
@@ -352,17 +430,20 @@ internal sealed unsafe partial class VulkanPreviewDevice
             res.Allocation = devAlloc;
             res.MappedPtr = null;
             res.AllocatedSize = newAllocSize;
-            res.ByteSize = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
+            res.ByteSize = res.Kind == PreviewBufferKind.Constant
                 ? (long)Math.Min(newAllocSize, (ulong)long.MaxValue)
                 : data.Length;
             res.LastUsedInBatchSeq = devLastUse;
         }
         else
         {
+            VulkanMemoryDomain growDomain = ShouldPreferBarDynamic(res.Kind, newAllocSize)
+                ? VulkanMemoryDomain.BarDynamic
+                : VulkanMemoryDomain.HostUpload;
             _context.CreateBufferSuballocated(
                 newAllocSize,
                 res.Usage,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                growDomain,
                 out ulong newBuf,
                 out var newAlloc);
             try
@@ -384,7 +465,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             res.Allocation = newAlloc;
             res.MappedPtr = newAlloc.MappedPtr;
             res.AllocatedSize = newAllocSize;
-            res.ByteSize = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
+            res.ByteSize = res.Kind == PreviewBufferKind.Constant
                 ? (long)Math.Min(newAllocSize, (ulong)long.MaxValue)
                 : data.Length;
             res.LastUsedInBatchSeq = 0;
@@ -396,7 +477,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
         res.RingMappedPtr = null;
         res.RingDataBytes = 0;
         res.WasMappedDirectly = false;
-        MarkBufferSetsDirty();
+        _resources.RingBackedBuffers.Remove(res);
+        _resources.ShrinkCandidateBuffers.Remove(res);
+        MarkSetsForBufferDirty(res.Handle);
     }
 
     private (long ReclaimedBytes, int ReleasedCount) TrimIdleDynamicBufferResources(bool aggressive, bool allowShrinkReallocation)
@@ -405,10 +488,16 @@ internal sealed unsafe partial class VulkanPreviewDevice
         int releasedCount = 0;
         ulong pendingCompute = _compute.PendingBufferSequence;
 
-        foreach (var res in _resources.Buffers.Values)
+        if (_resources.OrphanedBackingRingBuffers.Count > 0)
         {
-            if (res.BackingRing != null && res.BackingRing.Count > 1)
+            List<VkBufferResource>? trimmedRings = null;
+            foreach (var res in _resources.OrphanedBackingRingBuffers)
             {
+                if (res.BackingRing == null || res.BackingRing.Count <= 1)
+                {
+                    (trimmedRings ??= []).Add(res);
+                    continue;
+                }
                 ulong activeHandle = res.Buffer;
                 for (int i = res.BackingRing.Count - 1; i >= 0; i--)
                 {
@@ -430,7 +519,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     {
                         res.ActiveBackingIndex--;
                     }
-                    InvalidatePersistentBindlessBuffer(slice.Buffer);
+                    InvalidatePersistentBindlessBuffer(slice.Buffer, slice.LastUsedInBatchSeq);
+                    _persistentDescriptors.InvalidateBuffer(slice.Buffer, slice.LastUsedInBatchSeq);
+                    _texelBufferViews.InvalidateBuffer(slice.Buffer, slice.LastUsedInBatchSeq);
+                    _globalBindlessHeap?.ReleaseStorageBuffer(slice.Buffer, slice.LastUsedInBatchSeq);
                     reclaimedBytes += (long)Math.Min(slice.AllocatedSize, (ulong)long.MaxValue);
                     releasedCount++;
                     _retirement.RetireBuffer(slice.Buffer, slice.Allocation, slice.LastUsedInBatchSeq);
@@ -439,22 +531,43 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 {
                     res.BackingRing = null;
                     res.ActiveBackingIndex = 0;
+                    (trimmedRings ??= []).Add(res);
                 }
             }
-
-            if (allowShrinkReallocation &&
-                res.Mutable &&
-                !res.IsDeviceLocal &&
-                !res.WasMappedDirectly &&
-                res.MappedPtr != null &&
-                res.RingActiveBuffer == 0 &&
-                !IsBatchSequenceInUse(res.LastUsedInBatchSeq) &&
-                !IsBufferUsedByCompute(res, pendingCompute) &&
-                (GpuBufferGrowthPolicy.ShouldShrinkOversized((long)res.AllocatedSize, res.PeakRecentUsedBytes, res.ConsecutiveUndersizedUpdates) ||
-                    (aggressive && res.ConsecutiveUndersizedUpdates > 0)) &&
-                res.PeakRecentUsedBytes > 0 &&
-                (ulong)res.PeakRecentUsedBytes <= res.AllocatedSize / 4UL)
+            if (trimmedRings != null)
             {
+                for (int i = 0; i < trimmedRings.Count; i++)
+                {
+                    _resources.OrphanedBackingRingBuffers.Remove(trimmedRings[i]);
+                }
+            }
+        }
+
+        if (allowShrinkReallocation && _resources.ShrinkCandidateBuffers.Count > 0)
+        {
+            var candidates = new VkBufferResource[_resources.ShrinkCandidateBuffers.Count];
+            _resources.ShrinkCandidateBuffers.CopyTo(candidates);
+            List<VkBufferResource>? clearedCandidates = null;
+            for (int c = 0; c < candidates.Length; c++)
+            {
+                var res = candidates[c];
+                if (!res.Mutable || res.IsDeviceLocal || res.WasMappedDirectly || res.MappedPtr == null || res.ConsecutiveUndersizedUpdates <= 0 || res.PeakRecentUsedBytes <= 0 || (ulong)res.PeakRecentUsedBytes > res.AllocatedSize / 4UL)
+                {
+                    (clearedCandidates ??= []).Add(res);
+                    continue;
+                }
+                if (res.RingActiveBuffer != 0 ||
+                    (!aggressive && _context.IsMemoryTypeOnBarHeap(res.Allocation.MemoryTypeIndex)) ||
+                    IsBatchSequenceInUse(res.LastUsedInBatchSeq) ||
+                    IsBufferUsedByCompute(res, pendingCompute))
+                {
+                    continue;
+                }
+                if (!GpuBufferGrowthPolicy.ShouldShrinkOversized((long)res.AllocatedSize, res.PeakRecentUsedBytes, res.ConsecutiveUndersizedUpdates) &&
+                    !aggressive)
+                {
+                    continue;
+                }
                 long growthAlign = res.Kind == PreviewBufferKind.Constant ? (long)_uboOffsetAlignment : 256L;
                 long shrunk = GpuBufferGrowthPolicy.ComputeShrunkCapacity((long)res.AllocatedSize, res.PeakRecentUsedBytes, growthAlign);
                 long copyBytes = Math.Min(res.ByteSize, res.PeakRecentUsedBytes);
@@ -464,21 +577,33 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     ShrinkMappedBufferZeroCopy(res, (ulong)shrunk, (ulong)copyBytes);
                     res.PeakRecentUsedBytes = copyBytes;
                     res.ConsecutiveUndersizedUpdates = 0;
+                    (clearedCandidates ??= []).Add(res);
                     reclaimedBytes += (long)Math.Min(oldBytes - (ulong)shrunk, (ulong)long.MaxValue);
                     releasedCount++;
                 }
             }
+            if (clearedCandidates != null)
+            {
+                for (int i = 0; i < clearedCandidates.Count; i++)
+                {
+                    _resources.ShrinkCandidateBuffers.Remove(clearedCandidates[i]);
+                }
+            }
         }
 
+        _texelBufferViews.Drain(forceAll: false);
         return (reclaimedBytes, releasedCount);
     }
 
     private void ShrinkMappedBufferZeroCopy(VkBufferResource res, ulong newAllocSize, ulong copyBytes)
     {
+        VulkanMemoryDomain shrinkDomain = ShouldPreferBarDynamic(res.Kind, newAllocSize)
+            ? VulkanMemoryDomain.BarDynamic
+            : VulkanMemoryDomain.HostUpload;
         _context.CreateBufferSuballocated(
             newAllocSize,
             res.Usage,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            shrinkDomain,
             out ulong newBuf,
             out var newAlloc);
         try
@@ -489,7 +614,14 @@ internal sealed unsafe partial class VulkanPreviewDevice
             }
             if (copyBytes > 0UL)
             {
-                Buffer.MemoryCopy(res.MappedPtr, newAlloc.MappedPtr, newAllocSize, copyBytes);
+                if (res.RingCpuShadow != null && res.RingCpuShadowLength > 0 && (ulong)res.RingCpuShadowLength >= copyBytes)
+                {
+                    res.RingCpuShadow.AsSpan(0, (int)copyBytes).CopyTo(new Span<byte>(newAlloc.MappedPtr, (int)copyBytes));
+                }
+                else
+                {
+                    Buffer.MemoryCopy(res.MappedPtr, newAlloc.MappedPtr, newAllocSize, copyBytes);
+                }
             }
             if (res.Kind == PreviewBufferKind.Constant && copyBytes < newAllocSize)
             {
@@ -507,7 +639,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         res.Allocation = newAlloc;
         res.MappedPtr = newAlloc.MappedPtr;
         res.AllocatedSize = newAllocSize;
-        res.ByteSize = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
+        res.ByteSize = res.Kind == PreviewBufferKind.Constant
             ? (long)Math.Min(newAllocSize, (ulong)long.MaxValue)
             : (long)Math.Min(copyBytes, (ulong)long.MaxValue);
         res.LastUsedInBatchSeq = 0;
@@ -517,7 +649,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
         res.RingMappedPtr = null;
         res.RingDataBytes = 0;
         res.WasMappedDirectly = false;
-        MarkBufferSetsDirty();
+        _resources.RingBackedBuffers.Remove(res);
+        _resources.ShrinkCandidateBuffers.Remove(res);
+        MarkSetsForBufferDirty(res.Handle);
     }
 
     private static void ClearNativeBytes(void* destination, ulong byteCount)
@@ -534,13 +668,30 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     private void RetireBufferBackings(VkBufferResource res)
     {
+        if (res.PendingTransferQueueAcquire)
+        {
+            _context.FlushPrePassTransfersBeforeGraphics();
+            if (res.LastUsedInBatchSeq == 0UL)
+            {
+                _context.WaitForPendingTransferTimeline();
+            }
+            res.PendingTransferQueueAcquire = false;
+            _resources.PendingTransferAcquireBuffers.Remove(res);
+        }
+        _resources.RingBackedBuffers.Remove(res);
+        _resources.OrphanedBackingRingBuffers.Remove(res);
+        _resources.ShrinkCandidateBuffers.Remove(res);
+
         if (res.BackingRing != null)
         {
             for (int i = 0; i < res.BackingRing.Count; i++)
             {
                 var slice = res.BackingRing[i];
-                InvalidatePersistentBindlessBuffer(slice.Buffer);
                 ulong lastUse = i == res.ActiveBackingIndex ? res.LastUsedInBatchSeq : slice.LastUsedInBatchSeq;
+                InvalidatePersistentBindlessBuffer(slice.Buffer, lastUse);
+                _persistentDescriptors.InvalidateBuffer(slice.Buffer, lastUse);
+                _texelBufferViews.InvalidateBuffer(slice.Buffer, lastUse);
+                _globalBindlessHeap?.ReleaseStorageBuffer(slice.Buffer, lastUse);
                 _retirement.RetireBuffer(slice.Buffer, slice.Allocation, lastUse);
             }
             // A replacement starts as one owned buffer. Its first discard will seed a new ring.
@@ -549,13 +700,18 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
         else if (res.Buffer != 0)
         {
-            InvalidatePersistentBindlessBuffer(res.Buffer);
+            InvalidatePersistentBindlessBuffer(res.Buffer, res.LastUsedInBatchSeq);
+            _persistentDescriptors.InvalidateBuffer(res.Buffer, res.LastUsedInBatchSeq);
+            _texelBufferViews.InvalidateBuffer(res.Buffer, res.LastUsedInBatchSeq);
+            _globalBindlessHeap?.ReleaseStorageBuffer(res.Buffer, res.LastUsedInBatchSeq);
             _retirement.RetireBuffer(res.Buffer, res.Allocation, res.LastUsedInBatchSeq);
         }
         res.Buffer = 0;
         res.Allocation = default;
         res.MappedPtr = null;
         res.AllocatedSize = 0;
+        res.RingCpuShadow = null;
+        res.RingCpuShadowLength = 0;
     }
 
     public nint MapDynamicBuffer(GpuBufferHandle buffer, bool noOverwrite = false)
@@ -568,6 +724,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         res.PeakRecentUsedBytes = (long)res.AllocatedSize;
         res.ConsecutiveUndersizedUpdates = 0;
         res.WasMappedDirectly = true;
+        _resources.ShrinkCandidateBuffers.Remove(res);
         if (!noOverwrite)
         {
             ulong pendingCompute = _compute.PendingBufferSequence;
@@ -612,14 +769,22 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
                 if (chosenIndex < 0)
                 {
+                    VulkanMemoryDomain orphanDomain = ShouldPreferBarDynamic(res.Kind, res.AllocatedSize)
+                        ? VulkanMemoryDomain.BarDynamic
+                        : VulkanMemoryDomain.HostUpload;
                     _context.CreateBufferSuballocated(
                         res.AllocatedSize,
                         res.Usage,
-                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                        orphanDomain,
                         out ulong orphanBuf,
                         out var orphanAlloc);
                     res.BackingRing.Add(new BufferBackingSlice(orphanBuf, orphanAlloc, res.AllocatedSize));
                     chosenIndex = res.BackingRing.Count - 1;
+                }
+
+                if (res.BackingRing.Count > 1)
+                {
+                    _resources.OrphanedBackingRingBuffers.Add(res);
                 }
 
                 var chosen = res.BackingRing[chosenIndex];
@@ -641,7 +806,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 res.RingActiveOffset = 0;
                 res.RingMappedPtr = null;
                 res.RingDataBytes = 0;
-                MarkBufferSetsDirty();
+                res.RingCpuShadowLength = 0;
+                _resources.RingBackedBuffers.Remove(res);
+                MarkSetsForBufferDirty(res.Handle);
             }
         }
         return (nint)res.MappedPtr;
@@ -653,6 +820,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         res.PeakRecentUsedBytes = (long)res.AllocatedSize;
         res.ConsecutiveUndersizedUpdates = 0;
         res.WasMappedDirectly = true;
+        _resources.ShrinkCandidateBuffers.Remove(res);
     }
 
     public GpuBufferHandle CreateGpuWritableConstantBuffer(int byteSize)
@@ -667,8 +835,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
         try
         {
             int id = _resources.NextHandleId++;
-            _resources.Buffers.Add(id, new VkBufferResource(buffer, alloc, PreviewBufferKind.Constant, alignedSize, (ulong)alignedSize, 0, false, usage, isDeviceLocal: true));
-            return new GpuBufferHandle(id);
+            var handle = new GpuBufferHandle(id);
+            _resources.Buffers.Add(id, new VkBufferResource(buffer, alloc, PreviewBufferKind.Constant, alignedSize, (ulong)alignedSize, 0, false, usage, isDeviceLocal: true)
+            {
+                Handle = handle
+            });
+            return handle;
         }
         catch
         {
@@ -687,7 +859,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         int byteSize = checked(elementCount * elementStride);
         _context.CreateBufferSuballocated(
             (ulong)byteSize,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             out ulong buffer,
             out var alloc);
@@ -737,13 +909,27 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
         if (res.IsUsedByCompute(_compute.PendingBufferSequence)) WaitForCompute();
         _resources.ComputeBuffers.Remove(handle.Id);
-        foreach (var (slot, value) in _boundComputeOutputBuffers)
-            if (value == handle) _boundComputeOutputBuffers.Remove(slot);
-        foreach (var (key, value) in _boundStructuredBuffers)
-            if (value.ComputeBuffer == handle) _boundStructuredBuffers.Remove(key);
-        InvalidatePersistentBindlessBuffer(res.Buffer);
+        if (_computeOutputBufferSlots.Remove(handle, out var outSlots))
+        {
+            foreach (int slot in outSlots)
+            {
+                _boundComputeOutputBuffers.Remove(slot);
+                MarkBufferSlotSetDirty(slot);
+            }
+        }
+        if (_computeSrvBindingKeys.Remove(handle, out var srvKeys))
+        {
+            foreach (var key in srvKeys)
+            {
+                _boundStructuredBuffers.Remove(key);
+                MarkBufferSlotSetDirty(key.Slot);
+            }
+        }
+        InvalidatePersistentBindlessBuffer(res.Buffer, res.LastUsedInBatchSeq);
+        _persistentDescriptors.InvalidateBuffer(res.Buffer, res.LastUsedInBatchSeq);
+        _texelBufferViews.InvalidateBuffer(res.Buffer, res.LastUsedInBatchSeq);
+        _globalBindlessHeap?.ReleaseStorageBuffer(res.Buffer, res.LastUsedInBatchSeq);
         _retirement.RetireBuffer(res.Buffer, res.Allocation, res.LastUsedInBatchSeq);
-        MarkBufferSetsDirty();
     }
 
     public GpuAppendBufferHandle CreateAppendBuffer(int capacity, int elementStride)
@@ -835,14 +1021,25 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             EndActiveRenderPass();
             _activeRenderPass = _activeRenderPass with { AppendTarget = default };
+            MarkBufferSetsDirty();
         }
-        // Dictionary.Remove preserves active enumerators on the supported .NET runtime.
-        foreach (var (key, binding) in _boundStructuredBuffers)
-            if (binding.AppendBuffer == handle) _boundStructuredBuffers.Remove(key);
+        if (_appendSrvBindingKeys.Remove(handle, out var srvKeys))
+        {
+            foreach (var key in srvKeys)
+            {
+                _boundStructuredBuffers.Remove(key);
+                MarkBufferSlotSetDirty(key.Slot);
+            }
+        }
 
-        InvalidatePersistentBindlessBuffer(append.CounterBuffer);
-        InvalidatePersistentBindlessBuffer(append.DataBuffer);
-        MarkBufferSetsDirty();
+        InvalidatePersistentBindlessBuffer(append.CounterBuffer, append.LastUsedInBatchSeq);
+        InvalidatePersistentBindlessBuffer(append.DataBuffer, append.LastUsedInBatchSeq);
+        _persistentDescriptors.InvalidateBuffer(append.CounterBuffer, append.LastUsedInBatchSeq);
+        _persistentDescriptors.InvalidateBuffer(append.DataBuffer, append.LastUsedInBatchSeq);
+        _texelBufferViews.InvalidateBuffer(append.CounterBuffer, append.LastUsedInBatchSeq);
+        _texelBufferViews.InvalidateBuffer(append.DataBuffer, append.LastUsedInBatchSeq);
+        _globalBindlessHeap?.ReleaseStorageBuffer(append.CounterBuffer, append.LastUsedInBatchSeq);
+        _globalBindlessHeap?.ReleaseStorageBuffer(append.DataBuffer, append.LastUsedInBatchSeq);
 
         // The counter and data store are recorded and consumed as a pair. Both belong
         // to the same fence, including the initial vkCmdFillBuffer before the first draw.
@@ -903,6 +1100,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
             0, 0, null, 1, &post, 0, null);
         FlushPendingCommands();
+        _computeReadback.InvalidateAfterGpuWrite(_context, 0UL, (ulong)res.ByteSize);
         var bytes = new byte[res.ByteSize];
         new ReadOnlySpan<byte>(_computeReadback.Mapped, res.ByteSize).CopyTo(bytes);
         _computeReadback.RecordCompletedUse(_context, res.ByteSize, "vkMapMemory(ComputeReadbackShrink)");
@@ -933,16 +1131,23 @@ internal sealed unsafe partial class VulkanPreviewDevice
             _boundIndexBuffer = null;
             _boundIndexByteOffset = 0;
         }
-        foreach (var (key, value) in _boundConstantBuffers)
+        if (_bufferCbBindingKeys.Remove(handle, out var cbKeys))
         {
-            if (value.Handle == handle) _boundConstantBuffers.Remove(key);
+            foreach (var key in cbKeys)
+            {
+                _boundConstantBuffers.Remove(key);
+                MarkBufferSlotSetDirty(key.Slot);
+            }
         }
-        foreach (var (key, value) in _boundStructuredBuffers)
+        if (_bufferSrvBindingKeys.Remove(handle, out var srvKeys))
         {
-            if (value.Buffer == handle) _boundStructuredBuffers.Remove(key);
+            foreach (var key in srvKeys)
+            {
+                _boundStructuredBuffers.Remove(key);
+                MarkBufferSlotSetDirty(key.Slot);
+            }
         }
 
         RetireBufferBackings(resource);
-        MarkBufferSetsDirty();
     }
 }

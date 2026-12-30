@@ -8,10 +8,137 @@ namespace AssetStudio.Avalonia.Services.Vulkan;
 
 internal sealed unsafe partial class VulkanPreviewDevice
 {
+    private ulong _pendingPrePassStagingBytes;
+    private ulong _cachedPrePassStreamWindowBytes;
+    private ulong _cachedBarDynamicSliceLimitBytes;
+    private bool _barDynamicSliceLimitInitialized;
+
+    private ulong GetBarDynamicSliceLimitBytes()
+    {
+        if (_barDynamicSliceLimitInitialized)
+        {
+            return _cachedBarDynamicSliceLimitBytes;
+        }
+        ulong barBudget = 0UL;
+        if (_context.TryFindBarMemoryType(uint.MaxValue, out _, out uint barHeapIndex))
+        {
+            barBudget = _context.GetHeapBudget(barHeapIndex).EffectiveLimit;
+        }
+        _cachedBarDynamicSliceLimitBytes = barBudget / 8UL;
+        _barDynamicSliceLimitInitialized = true;
+        return _cachedBarDynamicSliceLimitBytes;
+    }
+
+    private bool ShouldPreferBarDynamic(PreviewBufferKind kind, ulong byteSize) =>
+        kind == PreviewBufferKind.Constant && byteSize <= GetBarDynamicSliceLimitBytes();
+
+    private ulong GetPrePassStreamWindowBytes(bool refresh)
+    {
+        if (!refresh && _cachedPrePassStreamWindowBytes != 0UL)
+        {
+            return _cachedPrePassStreamWindowBytes;
+        }
+        uint heapCount = Math.Min(_context.MemoryProperties.MemoryHeapCount, 16u);
+        ulong maxHostBudget = 0UL;
+        for (uint i = 0u; i < heapCount; i++)
+        {
+            var snap = _context.GetHeapBudget(i);
+            if (!snap.IsDeviceLocal && snap.IsHostVisible && snap.EffectiveLimit > maxHostBudget)
+            {
+                maxHostBudget = snap.EffectiveLimit;
+            }
+        }
+        ulong window = Math.Max(4UL * 1024UL * 1024UL, maxHostBudget / 256UL);
+        _cachedPrePassStreamWindowBytes = window;
+        return window;
+    }
+
+    private void FlushPrePassStagingIfNeeded(ulong upcomingBytes)
+    {
+        if (_batch.IsOpen || _pendingPrePassStagingBytes == 0UL)
+        {
+            return;
+        }
+        if (!_context.HasPendingPrePassTransfers)
+        {
+            _pendingPrePassStagingBytes = 0UL;
+            return;
+        }
+        if (!_context.HasDedicatedTransferQueue || !_context.UsesTimelineSync)
+        {
+            return;
+        }
+        ulong window = GetPrePassStreamWindowBytes(refresh: false);
+        if (_pendingPrePassStagingBytes < window && upcomingBytes < window - _pendingPrePassStagingBytes)
+        {
+            return;
+        }
+        _context.FlushPrePassTransfersBeforeGraphics();
+        _context.WaitForPendingTransferTimeline();
+        int slot = _context.ActiveCommandSlot;
+        if (!_context.IsSlotInFlight(slot) && !HasLiveRingBackedBufferForSlot(slot))
+        {
+            _uploads.Rewind(slot);
+        }
+        _pendingPrePassStagingBytes = 0UL;
+        _ = GetPrePassStreamWindowBytes(refresh: true);
+    }
+
+    private void FlushPendingTransferQueueAcquireForBuffer(VkBufferResource buf)
+    {
+        if (!buf.PendingTransferQueueAcquire)
+        {
+            return;
+        }
+        _context.FlushPrePassTransfersBeforeGraphics();
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        ulong dstStage = buf.Kind switch
+        {
+            PreviewBufferKind.Vertex or PreviewBufferKind.Index or PreviewBufferKind.Index16 => VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+            _ => VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+        };
+        ulong dstAccess = buf.Kind switch
+        {
+            PreviewBufferKind.Vertex => VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+            PreviewBufferKind.Index or PreviewBufferKind.Index16 => VK_ACCESS_2_INDEX_READ_BIT,
+            PreviewBufferKind.Constant => VK_ACCESS_2_UNIFORM_READ_BIT,
+            _ => VK_ACCESS_2_SHADER_READ_BIT
+        };
+        _context.RecordGraphicsQueueAcquireBufferBarrier(cmd, buf.Buffer, 0UL, buf.AllocatedSize, dstStage, dstAccess);
+        buf.PendingTransferQueueAcquire = false;
+        buf.LastUsedInBatchSeq = _batch.Sequence;
+        _resources.PendingTransferAcquireBuffers.Remove(buf);
+    }
+
+    private void FlushPendingTransferQueueAcquireForTexture(VkTextureResource tex)
+    {
+        if (!tex.PendingTransferQueueAcquire)
+        {
+            return;
+        }
+        _context.FlushPrePassTransfersBeforeGraphics();
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        _context.RecordGraphicsQueueAcquireImageBarrier(
+            cmd,
+            tex.Image,
+            tex.Format.AspectMask,
+            tex.PendingAcquireOldLayout,
+            tex.CurrentLayout,
+            (uint)tex.Desc.MipLevels,
+            tex.ArrayLayers);
+        tex.PendingTransferQueueAcquire = false;
+        tex.LastUsedInBatchSeq = _batch.Sequence;
+        _resources.PendingTransferAcquireTextures.Remove(tex);
+    }
+
     public void CopyColor(GpuTextureHandle source, GpuTextureHandle destination, bool resolveMultisample)
     {
         var src = _resources.GetTexture(source);
         var dst = _resources.GetTexture(destination);
+        if (src.PendingTransferQueueAcquire) FlushPendingTransferQueueAcquireForTexture(src);
+        if (dst.PendingTransferQueueAcquire) FlushPendingTransferQueueAcquireForTexture(dst);
         ulong pendingCompute = _compute.PendingBufferSequence;
         if (src.IsUsedByCompute(pendingCompute) || dst.IsUsedByCompute(pendingCompute))
         {
@@ -125,6 +252,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
     {
         var src = _resources.GetTexture(source);
         var dst = _resources.GetTexture(destination);
+        if (src.PendingTransferQueueAcquire) FlushPendingTransferQueueAcquireForTexture(src);
+        if (dst.PendingTransferQueueAcquire) FlushPendingTransferQueueAcquireForTexture(dst);
         ulong pendingCompute = _compute.PendingBufferSequence;
         if (src.IsUsedByCompute(pendingCompute) || dst.IsUsedByCompute(pendingCompute))
         {
@@ -140,6 +269,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (byteCount <= 0) return;
         var src = _resources.GetComputeBuffer(srcBuffer);
         var dst = _resources.GetBuffer(dstBuffer);
+        if (dst.PendingTransferQueueAcquire) FlushPendingTransferQueueAcquireForBuffer(dst);
         if (srcByteOffset < 0 || dstByteOffset < 0
             || byteCount > src.ByteSize - srcByteOffset
             || (ulong)dstByteOffset > dst.AllocatedSize
@@ -160,7 +290,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
             dst.RingActiveOffset = 0;
             dst.RingMappedPtr = null;
             dst.RingDataBytes = 0;
-            MarkBufferSetsDirty();
+            dst.RingCpuShadowLength = 0;
+            _resources.RingBackedBuffers.Remove(dst);
+            MarkSetsForBufferDirty(dst.Handle);
         }
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
@@ -307,6 +439,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
     public void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination)
     {
         var tex = _resources.GetTexture(source);
+        if (tex.PendingTransferQueueAcquire) FlushPendingTransferQueueAcquireForTexture(tex);
         if (tex.IsUsedByCompute(_compute.PendingBufferSequence))
         {
             WaitForCompute();
@@ -587,9 +720,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
         profiler?.EndTransfer();
         src.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         FlushPendingCommands();
+        _readback.InvalidateAfterGpuWrite(_context, 0UL, (ulong)byteCount);
     }
 
-    internal void ReleaseReadback()
+    public void ReleaseReadback()
     {
         _readback.Release(_context);
         _computeReadback.Release(_context);

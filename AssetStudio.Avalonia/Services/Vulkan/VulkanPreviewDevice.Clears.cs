@@ -162,14 +162,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
         EndActiveRenderPass();
         if (tex.CurrentLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
         {
-            var barrier = new VkMemoryBarrier
-            {
-                SType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                DstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT
-            };
-            _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0, 1, &barrier, 0, null, 0, null);
+            _context.EmitMemoryBarrier2(
+                cmd,
+                VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT);
         }
         else
         {
@@ -187,37 +185,64 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             WaitForCompute();
         }
-        Span<uint> fmts = [tex.Format.VkFormat];
-        ulong rp = _targets.GetOrCreateRenderPass(RenderPassKey.Create(
-            fmts,
-            VK_FORMAT_UNDEFINED,
-            tex.SampleCountBits,
-            clearColorOnLoad: true,
-            clearDepthOnLoad: false));
-
-        Span<ulong> views = [tex.AttachmentView];
-        ulong fb = _targets.GetOrCreateFramebuffer(rp, views, (uint)tex.Desc.Width, (uint)tex.Desc.Height, tex.ArrayLayers);
         var clearVal = new VkClearValue
         {
             Color = new VkClearColorValue { Float0 = color.X, Float1 = color.Y, Float2 = color.Z, Float3 = color.W }
-        };
-        var beginInfo = new VkRenderPassBeginInfo
-        {
-            SType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            RenderPass = rp,
-            Framebuffer = fb,
-            RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = (uint)tex.Desc.Width, Height = (uint)tex.Desc.Height } },
-            ClearValueCount = 1,
-            PClearValues = &clearVal
         };
 
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
         _context.TransitionImageLayout(cmd, tex.Image, VK_IMAGE_ASPECT_COLOR_BIT, tex.CurrentLayout,
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
-        _dev.CmdBeginRenderPass(cmd, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
-        _renderPassesBegun++;
-        _dev.CmdEndRenderPass(cmd);
+        if (_pipelines.UsesDynamicRendering)
+        {
+            var colorAtt = new VkRenderingAttachmentInfo
+            {
+                SType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                ImageView = tex.AttachmentView,
+                ImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                ResolveMode = VK_RESOLVE_MODE_NONE,
+                LoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                StoreOp = VK_ATTACHMENT_STORE_OP_STORE,
+                ClearValue = clearVal
+            };
+            var renderingInfo = new VkRenderingInfo
+            {
+                SType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = (uint)tex.Desc.Width, Height = (uint)tex.Desc.Height } },
+                LayerCount = Math.Max(1u, tex.ArrayLayers),
+                ColorAttachmentCount = 1u,
+                PColorAttachments = &colorAtt
+            };
+            _dev.CmdBeginRendering(cmd, &renderingInfo);
+            _renderPassesBegun++;
+            _dev.CmdEndRendering(cmd);
+        }
+        else
+        {
+            Span<uint> fmts = [tex.Format.VkFormat];
+            ulong rp = _targets.GetOrCreateRenderPass(RenderPassKey.Create(
+                fmts,
+                VK_FORMAT_UNDEFINED,
+                tex.SampleCountBits,
+                clearColorOnLoad: true,
+                clearDepthOnLoad: false));
+
+            Span<ulong> views = [tex.AttachmentView];
+            ulong fb = _targets.GetOrCreateFramebuffer(rp, views, (uint)tex.Desc.Width, (uint)tex.Desc.Height, tex.ArrayLayers);
+            var beginInfo = new VkRenderPassBeginInfo
+            {
+                SType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                RenderPass = rp,
+                Framebuffer = fb,
+                RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = (uint)tex.Desc.Width, Height = (uint)tex.Desc.Height } },
+                ClearValueCount = 1,
+                PClearValues = &clearVal
+            };
+            _dev.CmdBeginRenderPass(cmd, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
+            _renderPassesBegun++;
+            _dev.CmdEndRenderPass(cmd);
+        }
         tex.CurrentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         tex.LastUsedInBatchSeq = _batch.Sequence;
     }
@@ -278,14 +303,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
         EndActiveRenderPass();
         if (tex.CurrentLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
         {
-            var barrier = new VkMemoryBarrier
-            {
-                SType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                DstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT
-            };
-            _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0, 1, &barrier, 0, null, 0, null);
+            _context.EmitMemoryBarrier2(
+                cmd,
+                VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT);
         }
         else
         {
@@ -303,37 +326,74 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             WaitForCompute();
         }
-        ulong rp = _targets.GetOrCreateRenderPass(RenderPassKey.Create(
-            [],
-            tex.Format.VkFormat,
-            tex.SampleCountBits,
-            clearColorOnLoad: false,
-            clearDepthOnLoad: true,
-            clearStencilOnLoad: clearStencil && tex.Format.HasStencil));
-
-        Span<ulong> views = [tex.AttachmentView];
-        ulong fb = _targets.GetOrCreateFramebuffer(rp, views, (uint)tex.Desc.Width, (uint)tex.Desc.Height, tex.ArrayLayers);
         var clearVal = new VkClearValue
         {
             DepthStencil = new VkClearDepthStencilValue { Depth = value, Stencil = 0 }
-        };
-        var beginInfo = new VkRenderPassBeginInfo
-        {
-            SType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            RenderPass = rp,
-            Framebuffer = fb,
-            RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = (uint)tex.Desc.Width, Height = (uint)tex.Desc.Height } },
-            ClearValueCount = 1,
-            PClearValues = &clearVal
         };
 
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
         _context.TransitionImageLayout(cmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
-        _dev.CmdBeginRenderPass(cmd, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
-        _renderPassesBegun++;
-        _dev.CmdEndRenderPass(cmd);
+        if (_pipelines.UsesDynamicRendering)
+        {
+            var depthAtt = new VkRenderingAttachmentInfo
+            {
+                SType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                ImageView = tex.AttachmentView,
+                ImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                ResolveMode = VK_RESOLVE_MODE_NONE,
+                LoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                StoreOp = VK_ATTACHMENT_STORE_OP_STORE,
+                ClearValue = clearVal
+            };
+            var stencilAtt = new VkRenderingAttachmentInfo
+            {
+                SType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                ImageView = tex.AttachmentView,
+                ImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                ResolveMode = VK_RESOLVE_MODE_NONE,
+                LoadOp = clearStencil ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+                StoreOp = VK_ATTACHMENT_STORE_OP_STORE,
+                ClearValue = clearVal
+            };
+            var renderingInfo = new VkRenderingInfo
+            {
+                SType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = (uint)tex.Desc.Width, Height = (uint)tex.Desc.Height } },
+                LayerCount = Math.Max(1u, tex.ArrayLayers),
+                PDepthAttachment = &depthAtt,
+                PStencilAttachment = tex.Format.HasStencil ? &stencilAtt : null
+            };
+            _dev.CmdBeginRendering(cmd, &renderingInfo);
+            _renderPassesBegun++;
+            _dev.CmdEndRendering(cmd);
+        }
+        else
+        {
+            ulong rp = _targets.GetOrCreateRenderPass(RenderPassKey.Create(
+                [],
+                tex.Format.VkFormat,
+                tex.SampleCountBits,
+                clearColorOnLoad: false,
+                clearDepthOnLoad: true,
+                clearStencilOnLoad: clearStencil && tex.Format.HasStencil));
+
+            Span<ulong> views = [tex.AttachmentView];
+            ulong fb = _targets.GetOrCreateFramebuffer(rp, views, (uint)tex.Desc.Width, (uint)tex.Desc.Height, tex.ArrayLayers);
+            var beginInfo = new VkRenderPassBeginInfo
+            {
+                SType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                RenderPass = rp,
+                Framebuffer = fb,
+                RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = (uint)tex.Desc.Width, Height = (uint)tex.Desc.Height } },
+                ClearValueCount = 1,
+                PClearValues = &clearVal
+            };
+            _dev.CmdBeginRenderPass(cmd, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
+            _renderPassesBegun++;
+            _dev.CmdEndRenderPass(cmd);
+        }
         tex.CurrentLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         tex.LastUsedInBatchSeq = _batch.Sequence;
     }
@@ -354,16 +414,6 @@ internal sealed unsafe partial class VulkanPreviewDevice
             return;
         }
 
-        Span<uint> fmts = [tex.Format.VkFormat];
-        ulong rp = _targets.GetOrCreateRenderPass(RenderPassKey.Create(
-            fmts,
-            VK_FORMAT_UNDEFINED,
-            tex.SampleCountBits,
-            clearColorOnLoad: false,
-            clearDepthOnLoad: false));
-
-        Span<ulong> views = [tex.AttachmentView];
-        ulong fb = _targets.GetOrCreateFramebuffer(rp, views, (uint)tex.Desc.Width, (uint)tex.Desc.Height, tex.ArrayLayers);
         var clearAtt = new VkClearAttachment
         {
             AspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -406,22 +456,58 @@ internal sealed unsafe partial class VulkanPreviewDevice
             return;
         }
 
-        var beginInfo = new VkRenderPassBeginInfo
-        {
-            SType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            RenderPass = rp,
-            Framebuffer = fb,
-            RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = (uint)tex.Desc.Width, Height = (uint)tex.Desc.Height } }
-        };
-
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
         _context.TransitionImageLayout(cmd, tex.Image, VK_IMAGE_ASPECT_COLOR_BIT, tex.CurrentLayout,
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
-        _dev.CmdBeginRenderPass(cmd, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
-        _renderPassesBegun++;
-        _dev.CmdClearAttachments(cmd, 1, &clearAtt, (uint)rectCount, rects);
-        _dev.CmdEndRenderPass(cmd);
+        if (_pipelines.UsesDynamicRendering)
+        {
+            var colorAtt = new VkRenderingAttachmentInfo
+            {
+                SType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                ImageView = tex.AttachmentView,
+                ImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                ResolveMode = VK_RESOLVE_MODE_NONE,
+                LoadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                StoreOp = VK_ATTACHMENT_STORE_OP_STORE
+            };
+            var renderingInfo = new VkRenderingInfo
+            {
+                SType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = (uint)tex.Desc.Width, Height = (uint)tex.Desc.Height } },
+                LayerCount = Math.Max(1u, tex.ArrayLayers),
+                ColorAttachmentCount = 1u,
+                PColorAttachments = &colorAtt
+            };
+            _dev.CmdBeginRendering(cmd, &renderingInfo);
+            _renderPassesBegun++;
+            _dev.CmdClearAttachments(cmd, 1, &clearAtt, (uint)rectCount, rects);
+            _dev.CmdEndRendering(cmd);
+        }
+        else
+        {
+            Span<uint> fmts = [tex.Format.VkFormat];
+            ulong rp = _targets.GetOrCreateRenderPass(RenderPassKey.Create(
+                fmts,
+                VK_FORMAT_UNDEFINED,
+                tex.SampleCountBits,
+                clearColorOnLoad: false,
+                clearDepthOnLoad: false));
+
+            Span<ulong> views = [tex.AttachmentView];
+            ulong fb = _targets.GetOrCreateFramebuffer(rp, views, (uint)tex.Desc.Width, (uint)tex.Desc.Height, tex.ArrayLayers);
+            var beginInfo = new VkRenderPassBeginInfo
+            {
+                SType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                RenderPass = rp,
+                Framebuffer = fb,
+                RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = (uint)tex.Desc.Width, Height = (uint)tex.Desc.Height } }
+            };
+            _dev.CmdBeginRenderPass(cmd, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
+            _renderPassesBegun++;
+            _dev.CmdClearAttachments(cmd, 1, &clearAtt, (uint)rectCount, rects);
+            _dev.CmdEndRenderPass(cmd);
+        }
         tex.CurrentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         tex.LastUsedInBatchSeq = _batch.Sequence;
     }
@@ -435,39 +521,36 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
+        const ulong consumerStages =
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+            VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
         if (res.LastUsedInBatchSeq == _batch.Sequence || _context.IsBatchSeqInFlight(res.LastUsedInBatchSeq))
         {
-            var preBarrier = new VkBufferMemoryBarrier
-            {
-                SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                SrcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                DstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                Buffer = res.Buffer,
-                Offset = 0,
-                Size = VK_WHOLE_SIZE
-            };
-            _dev.CmdPipelineBarrier(cmd,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0, 0, null, 1, &preBarrier, 0, null);
+            _context.EmitBufferBarrier2(
+                cmd,
+                res.Buffer,
+                0UL,
+                VK_WHOLE_SIZE,
+                consumerStages,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                    VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT);
         }
         _dev.CmdFillBuffer(cmd, res.Buffer, 0, VK_WHOLE_SIZE, 0u);
-        var barrier = new VkBufferMemoryBarrier
-        {
-            SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-            SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
-            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            Buffer = res.Buffer,
-            Offset = 0,
-            Size = VK_WHOLE_SIZE
-        };
-        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0, 0, null, 1, &barrier, 0, null);
+        _context.EmitBufferBarrier2(
+            cmd,
+            res.Buffer,
+            0UL,
+            VK_WHOLE_SIZE,
+            VK_PIPELINE_STAGE_2_CLEAR_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            consumerStages,
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
         res.LastUsedInBatchSeq = _batch.Sequence;
     }
 

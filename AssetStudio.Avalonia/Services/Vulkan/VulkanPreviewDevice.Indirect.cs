@@ -67,7 +67,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         args.Written = data.Length / 5;
     }
 
-    internal void UpdateIndirectArgumentsBufferRange(GpuIndirectBufferHandle argsBuffer, int commandOffset, ReadOnlySpan<uint> data, bool noOverwrite)
+    public void UpdateIndirectArgumentsBufferRange(GpuIndirectBufferHandle argsBuffer, int commandOffset, ReadOnlySpan<uint> data, bool noOverwrite)
     {
         var args = _resources.IndirectBuffers[argsBuffer.Id];
         if (commandOffset < 0 || data.IsEmpty || data.Length % 5 != 0)
@@ -130,7 +130,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         args.LastUsedInBatchSeq = _batch.Sequence;
     }
 
-    internal void MarkIndirectArgumentsWritten(GpuIndirectBufferHandle argsBuffer, int commandCount)
+    public void MarkIndirectArgumentsWritten(GpuIndirectBufferHandle argsBuffer, int commandCount)
     {
         var args = _resources.IndirectBuffers[argsBuffer.Id];
         args.Written = Math.Clamp(commandCount, 0, args.Capacity);
@@ -141,13 +141,27 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (_disposed || !handle.IsValid || !_resources.IndirectBuffers.TryGetValue(handle.Id, out var args)) return;
         if (args.IsUsedByCompute(_compute.PendingBufferSequence)) WaitForCompute();
         _resources.IndirectBuffers.Remove(handle.Id);
-        foreach (var (slot, value) in _boundComputeOutputIndirects)
-            if (value == handle) _boundComputeOutputIndirects.Remove(slot);
-        foreach (var (key, value) in _boundStructuredBuffers)
-            if (value.IndirectBuffer == handle) _boundStructuredBuffers.Remove(key);
-        InvalidatePersistentBindlessBuffer(args.Buffer);
+        if (_computeOutputIndirectSlots.Remove(handle, out var outSlots))
+        {
+            foreach (int slot in outSlots)
+            {
+                _boundComputeOutputIndirects.Remove(slot);
+                MarkBufferSlotSetDirty(slot);
+            }
+        }
+        if (_indirectSrvBindingKeys.Remove(handle, out var srvKeys))
+        {
+            foreach (var key in srvKeys)
+            {
+                _boundStructuredBuffers.Remove(key);
+                MarkBufferSlotSetDirty(key.Slot);
+            }
+        }
+        InvalidatePersistentBindlessBuffer(args.Buffer, args.LastUsedInBatchSeq);
+        _persistentDescriptors.InvalidateBuffer(args.Buffer, args.LastUsedInBatchSeq);
+        _texelBufferViews.InvalidateBuffer(args.Buffer, args.LastUsedInBatchSeq);
+        _globalBindlessHeap?.ReleaseStorageBuffer(args.Buffer, args.LastUsedInBatchSeq);
         _retirement.RetireBuffer(args.Buffer, args.Allocation, args.LastUsedInBatchSeq);
-        MarkBufferSetsDirty();
     }
 
     public void DrawIndexedInstancedIndirect(GpuIndirectBufferHandle argsBuffer, int byteOffset) =>
@@ -169,7 +183,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     public void DrawIndexedIndirectParallel(GpuIndirectBufferHandle argsBuffer, int byteOffset, int drawCount, int workers)
     {
-        if (workers < 2 || workers > 32 || workers > drawCount) throw new ArgumentOutOfRangeException(nameof(workers));
+        if (workers < 2 || workers > drawCount) throw new ArgumentOutOfRangeException(nameof(workers));
         DrawIndirectRange(argsBuffer, byteOffset, drawCount, workers: workers);
     }
 

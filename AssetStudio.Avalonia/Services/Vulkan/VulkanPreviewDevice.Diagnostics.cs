@@ -42,7 +42,16 @@ internal readonly record struct VulkanDeviceStats(
     long TotalComputePipelinesCreated = 0,
     long GraphicsPipelineCacheHits = 0,
     long ShaderTranslationDiskHits = 0,
-    long ShaderTranslationInFlightCoalesced = 0);
+    long ShaderTranslationInFlightCoalesced = 0,
+    int DescriptorFallbackCount = 0,
+    long DescriptorFallbackHitCount = 0,
+    bool GlobalBindlessHeapActive = false,
+    int GlobalBindlessTextureSlotsUsed = 0,
+    int GlobalBindlessSamplerSlotsUsed = 0,
+    int GlobalBindlessStorageBufferSlotsUsed = 0,
+    bool PushConstantsSupported = false,
+    bool PushDescriptorsSupported = false,
+    VulkanHeapBudgetSnapshot[]? MemoryHeapBudgets = null);
 
 internal sealed unsafe partial class VulkanPreviewDevice
 {
@@ -222,12 +231,42 @@ internal sealed unsafe partial class VulkanPreviewDevice
     private long _descriptorSetsReused;
     private long _bindlessDescriptorUpdates;
 
+    internal VulkanHeapBudgetSnapshot[] QueryPerHeapBudgets()
+    {
+        if (_disposed)
+        {
+            return [];
+        }
+        uint heapCount = Math.Min(_context.MemoryProperties.MemoryHeapCount, 16u);
+        if (heapCount == 0u)
+        {
+            return [];
+        }
+        var result = new VulkanHeapBudgetSnapshot[heapCount];
+        for (uint i = 0; i < heapCount; i++)
+        {
+            result[i] = _context.GetHeapBudget(i);
+        }
+        return result;
+    }
+
     internal VulkanDeviceStats Stats
     {
         get
         {
             var frag = _disposed ? default : _context.MemoryAllocator.QueryFragmentationMetrics();
             var budget = _disposed ? default : _context.QueryMemoryBudget();
+            int fallbackCount;
+            long fallbackHits = 0L;
+            lock (_descriptorFallbackDiagnosticsLock)
+            {
+                fallbackCount = _descriptorFallbackDiagnostics.Count;
+                for (int i = 0; i < fallbackCount; i++)
+                {
+                    fallbackHits += _descriptorFallbackDiagnostics[i].HitCount;
+                }
+            }
+            var globalHeap = _globalBindlessHeap;
             return new VulkanDeviceStats(
                 Submissions: _context.SubmissionCount,
                 GpuWaits: _context.GpuWaitCount,
@@ -266,7 +305,16 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 TotalComputePipelinesCreated: _pipelines.TotalComputePipelinesCreated,
                 GraphicsPipelineCacheHits: _pipelines.GraphicsPipelineCacheHits,
                 ShaderTranslationDiskHits: _translator.DiskHitCount,
-                ShaderTranslationInFlightCoalesced: _translator.InFlightCoalescedCount);
+                ShaderTranslationInFlightCoalesced: _translator.InFlightCoalescedCount,
+                DescriptorFallbackCount: fallbackCount,
+                DescriptorFallbackHitCount: fallbackHits,
+                GlobalBindlessHeapActive: globalHeap != null,
+                GlobalBindlessTextureSlotsUsed: globalHeap?.ActiveTextureCount ?? 0,
+                GlobalBindlessSamplerSlotsUsed: globalHeap?.ActiveSamplerCount ?? 0,
+                GlobalBindlessStorageBufferSlotsUsed: globalHeap?.ActiveStorageBufferCount ?? 0,
+                PushConstantsSupported: Capabilities.SupportsPushConstants,
+                PushDescriptorsSupported: _caps.SupportsPushDescriptor && _dev.CmdPushDescriptorSet != null,
+                MemoryHeapBudgets: QueryPerHeapBudgets());
         }
     }
 

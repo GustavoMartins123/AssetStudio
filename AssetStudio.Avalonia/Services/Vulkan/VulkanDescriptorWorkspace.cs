@@ -11,6 +11,8 @@ internal sealed class VulkanDescriptorWorkspace
     // Reusable per-draw scratch storage (eliminates per-draw heap allocations)
     internal VkDescriptorBufferInfo[] ScratchBufInfos = new VkDescriptorBufferInfo[64];
     internal VkDescriptorImageInfo[] ScratchImgInfos = new VkDescriptorImageInfo[64];
+    internal ulong[] ScratchTexelBufferViews = new ulong[32];
+    internal byte[] ScratchTemplateData = new byte[4096];
     internal VkWriteDescriptorSet[] ScratchWrites = new VkWriteDescriptorSet[32];
     internal readonly List<VkTextureResource> ScratchSampledTextures = new(32);
     internal readonly List<VkTextureResource> ScratchStorageTextures = new(16);
@@ -27,6 +29,10 @@ internal sealed class VulkanDescriptorWorkspace
     internal int[] ScratchSetDynamicOffsetCounts = new int[32];
 
     internal readonly List<ulong> BatchDescriptorKeyScratch = new(64);
+    internal readonly List<ulong> PersistentBuffersScratch = new(16);
+    internal readonly List<ulong> PersistentImageViewsScratch = new(32);
+    internal readonly List<ulong> PersistentSamplersScratch = new(16);
+    internal readonly List<ulong> PersistentTexelViewsScratch = new(8);
 
     internal void ClearScratch()
     {
@@ -44,7 +50,16 @@ internal sealed class VulkanDescriptorWorkspace
     {
         if (ScratchBufInfos.Length < entries) ScratchBufInfos = new VkDescriptorBufferInfo[Math.Max(entries, ScratchBufInfos.Length * 2)];
         if (ScratchImgInfos.Length < entries) ScratchImgInfos = new VkDescriptorImageInfo[Math.Max(entries, ScratchImgInfos.Length * 2)];
+        if (ScratchTexelBufferViews.Length < entries) ScratchTexelBufferViews = new ulong[Math.Max(entries, ScratchTexelBufferViews.Length * 2)];
         if (ScratchWrites.Length < writeCount) ScratchWrites = new VkWriteDescriptorSet[Math.Max(writeCount, ScratchWrites.Length * 2)];
+    }
+
+    internal void EnsureTemplateCapacity(int byteCount)
+    {
+        if (ScratchTemplateData.Length < byteCount)
+        {
+            ScratchTemplateData = new byte[Math.Max(byteCount, ScratchTemplateData.Length * 2)];
+        }
     }
 
     internal void EnsureSetCapacity(int setCount)

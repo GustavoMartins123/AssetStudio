@@ -24,25 +24,33 @@ internal sealed unsafe partial class VulkanPreviewDevice : IPreviewComputeReadba
         if (resource.IsUsedByCompute(_compute.PendingBufferSequence)) WaitForCompute();
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
-        var barrier = new VkBufferMemoryBarrier
-        {
-            SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-            SrcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
-                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
-            DstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            Buffer = resource.Buffer,
-            Size = (ulong)resource.ByteSize
-        };
-        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0, 0, null, 1, &barrier, 0, null);
+        const ulong consumerStages =
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        _context.EmitBufferBarrier2(
+            cmd,
+            resource.Buffer,
+            0UL,
+            (ulong)resource.ByteSize,
+            consumerStages,
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+            VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT);
         resource.LastUsedInBatchSeq = _batch.Sequence;
-        RecordBufferUploadWithZeroTail(cmd, resource.Buffer, barrier.Size, PreviewBufferKind.StructuredShaderResource, data);
-        barrier.SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
-            VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            0, 0, null, 1, &barrier, 0, null);
+        RecordBufferUploadWithZeroTail(cmd, resource.Buffer, (ulong)resource.ByteSize, PreviewBufferKind.StructuredShaderResource, data);
+        _context.EmitBufferBarrier2(
+            cmd,
+            resource.Buffer,
+            0UL,
+            (ulong)resource.ByteSize,
+            VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            consumerStages,
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
     }
 }

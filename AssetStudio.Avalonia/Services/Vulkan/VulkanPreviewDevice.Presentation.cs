@@ -3,8 +3,20 @@ using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
-internal sealed unsafe partial class VulkanPreviewDevice
+internal sealed unsafe partial class VulkanPreviewDevice : IZeroCopyPresentDevice
 {
+    GpuTextureHandle IZeroCopyPresentDevice.CreateExportablePresentTexture(
+        int width,
+        int height,
+        PreviewTextureFormat format,
+        PreviewZeroCopyHandleType? handleTypeOverride) =>
+        CreateExportablePresentTexture(width, height, format, handleTypeOverride);
+
+    void IZeroCopyPresentDevice.SetSharedTextureExternalSemaphoreSync(GpuTextureHandle handle, bool enabled) =>
+        SetSharedTextureExternalSemaphoreSync(handle, enabled);
+
+    void IZeroCopyPresentDevice.WaitForSharedTextureConsumer(GpuTextureHandle handle) =>
+        WaitForSharedTextureConsumer(handle);
     public nint GetTextureSharedHandle(GpuTextureHandle handle)
     {
         if (_disposed || !handle.IsValid || !_resources.Textures.TryGetValue(handle.Id, out var tex) || tex.ExportedImage == null)

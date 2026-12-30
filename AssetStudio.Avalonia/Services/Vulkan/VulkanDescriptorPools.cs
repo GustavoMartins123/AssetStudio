@@ -264,8 +264,24 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
         _descriptorPools.Add(new PersistentPoolEntry(
             CreateDescriptorPoolWithFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 512u, required)));
 
-    private void CreateTransientDescriptorPoolInternal(int slot, VulkanDescriptorCounts required) =>
-        _transientDescriptorPoolsBySlot[slot].Add(CreateDescriptorPoolWithFlags(0u, 1024u, required));
+    private void CreateTransientDescriptorPoolInternal(int slot, VulkanDescriptorCounts required)
+    {
+        int existingCount = _transientDescriptorPoolsBySlot[slot].Count;
+        uint shift = (uint)Math.Min(existingCount, 8);
+        uint maxSets = 1024u << (int)shift;
+        uint scale = 1u << (int)shift;
+        var scaledRequired = new VulkanDescriptorCounts(
+            UniformBuffers: Math.Max(required.UniformBuffers, 2048u * scale),
+            SampledImages: Math.Max(required.SampledImages, 2048u * scale),
+            Samplers: Math.Max(required.Samplers, 2048u * scale),
+            CombinedImageSamplers: Math.Max(required.CombinedImageSamplers, 2048u * scale),
+            StorageBuffers: Math.Max(required.StorageBuffers, 1024u * scale),
+            StorageImages: Math.Max(required.StorageImages, 1024u * scale),
+            DynamicUniformBuffers: Math.Max(required.DynamicUniformBuffers, 2048u * scale),
+            UniformTexelBuffers: Math.Max(required.UniformTexelBuffers, 256u * scale),
+            StorageTexelBuffers: Math.Max(required.StorageTexelBuffers, 256u * scale));
+        _transientDescriptorPoolsBySlot[slot].Add(CreateDescriptorPoolWithFlags(0u, maxSets, scaledRequired));
+    }
 
     private void CreateUpdateAfterBindPoolInternal(VulkanDescriptorCounts required) =>
         _updateAfterBindPools.Add(new PersistentPoolEntry(

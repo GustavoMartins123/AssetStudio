@@ -3,7 +3,14 @@ using System.Collections.Generic;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
-internal readonly record struct PersistentDescriptorSlot(bool Valid, bool IsBuffer, ulong HandleA, ulong HandleB, ulong Extra, bool HadPriorBinding = false);
+internal readonly record struct PersistentDescriptorSlot(
+    bool Valid,
+    bool IsBuffer,
+    ulong HandleA,
+    ulong HandleB,
+    ulong Extra,
+    bool HadPriorBinding = false,
+    ulong RetiredAtSeq = 0);
 
 internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount, bool usesUpdateAfterBind, bool hasBuffers, int setIndex = 0)
 {
@@ -78,7 +85,8 @@ internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount
         ulong imageView,
         Action<ulong>? onViewRemoved = null,
         Action<ulong>? onBufferRemoved = null,
-        Action<ulong>? onSamplerRemoved = null)
+        Action<ulong>? onSamplerRemoved = null,
+        ulong retiredAtSeq = 0)
     {
         if (!_viewSlots.TryGetValue(imageView, out var indices))
         {
@@ -91,7 +99,7 @@ internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount
             int slotIdx = _invalidateScratch[i];
             SetSlot(
                 slotIdx,
-                new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true),
+                new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true, RetiredAtSeq: retiredAtSeq),
                 onViewRemoved,
                 onBufferRemoved,
                 onSamplerRemoved);
@@ -104,7 +112,8 @@ internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount
         ulong buffer,
         Action<ulong>? onViewRemoved = null,
         Action<ulong>? onBufferRemoved = null,
-        Action<ulong>? onSamplerRemoved = null)
+        Action<ulong>? onSamplerRemoved = null,
+        ulong retiredAtSeq = 0)
     {
         if (!_bufferSlots.TryGetValue(buffer, out var indices))
         {
@@ -117,7 +126,7 @@ internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount
             int slotIdx = _invalidateScratch[i];
             SetSlot(
                 slotIdx,
-                new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true),
+                new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true, RetiredAtSeq: retiredAtSeq),
                 onViewRemoved,
                 onBufferRemoved,
                 onSamplerRemoved);
@@ -130,7 +139,8 @@ internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount
         ulong sampler,
         Action<ulong>? onViewRemoved = null,
         Action<ulong>? onBufferRemoved = null,
-        Action<ulong>? onSamplerRemoved = null)
+        Action<ulong>? onSamplerRemoved = null,
+        ulong retiredAtSeq = 0)
     {
         if (!_samplerSlots.TryGetValue(sampler, out var indices))
         {
@@ -143,7 +153,7 @@ internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount
             int slotIdx = _invalidateScratch[i];
             SetSlot(
                 slotIdx,
-                new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true),
+                new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true, RetiredAtSeq: retiredAtSeq),
                 onViewRemoved,
                 onBufferRemoved,
                 onSamplerRemoved);

@@ -145,6 +145,108 @@ internal sealed unsafe partial class VulkanPreviewDevice
     private readonly Dictionary<int, int> _boundComputeOutputMips = new();
     private readonly Dictionary<int, GpuIndirectBufferHandle> _boundComputeOutputIndirects = new();
 
+    private readonly Dictionary<GpuBufferHandle, HashSet<(ShaderPreviewProgramKind Stage, int Slot)>> _bufferCbBindingKeys = new();
+    private readonly Dictionary<GpuBufferHandle, HashSet<(ShaderPreviewProgramKind Stage, int Slot)>> _bufferSrvBindingKeys = new();
+    private readonly Dictionary<GpuComputeBufferHandle, HashSet<(ShaderPreviewProgramKind Stage, int Slot)>> _computeSrvBindingKeys = new();
+    private readonly Dictionary<GpuAppendBufferHandle, HashSet<(ShaderPreviewProgramKind Stage, int Slot)>> _appendSrvBindingKeys = new();
+    private readonly Dictionary<GpuIndirectBufferHandle, HashSet<(ShaderPreviewProgramKind Stage, int Slot)>> _indirectSrvBindingKeys = new();
+    private readonly Dictionary<GpuComputeBufferHandle, HashSet<int>> _computeOutputBufferSlots = new();
+    private readonly Dictionary<GpuIndirectBufferHandle, HashSet<int>> _computeOutputIndirectSlots = new();
+    private readonly Dictionary<GpuTextureHandle, HashSet<(ShaderPreviewProgramKind Stage, int Slot)>> _textureBindingKeys = new();
+    private readonly Dictionary<GpuTextureHandle, HashSet<int>> _computeOutputTextureSlots = new();
+    private readonly Dictionary<GpuSamplerHandle, HashSet<(ShaderPreviewProgramKind Stage, int Slot)>> _samplerBindingKeys = new();
+
+    private static void TrackReverse<THandle, TKey>(
+        Dictionary<THandle, HashSet<TKey>> index,
+        THandle handle,
+        TKey key) where THandle : notnull where TKey : notnull
+    {
+        if (!index.TryGetValue(handle, out var keys))
+        {
+            keys = new HashSet<TKey>();
+            index[handle] = keys;
+        }
+        keys.Add(key);
+    }
+
+    private static void UntrackReverse<THandle, TKey>(
+        Dictionary<THandle, HashSet<TKey>> index,
+        THandle handle,
+        TKey key) where THandle : notnull where TKey : notnull
+    {
+        if (!index.TryGetValue(handle, out var keys))
+        {
+            return;
+        }
+        keys.Remove(key);
+        if (keys.Count == 0)
+        {
+            index.Remove(handle);
+        }
+    }
+
+    private void TrackStructuredReverse(BoundStructuredSource src, (ShaderPreviewProgramKind Stage, int Slot) key)
+    {
+        if (src.Buffer.IsValid) TrackReverse(_bufferSrvBindingKeys, src.Buffer, key);
+        else if (src.ComputeBuffer.IsValid) TrackReverse(_computeSrvBindingKeys, src.ComputeBuffer, key);
+        else if (src.AppendBuffer.IsValid) TrackReverse(_appendSrvBindingKeys, src.AppendBuffer, key);
+        else if (src.IndirectBuffer.IsValid) TrackReverse(_indirectSrvBindingKeys, src.IndirectBuffer, key);
+    }
+
+    private void UntrackStructuredReverse(BoundStructuredSource src, (ShaderPreviewProgramKind Stage, int Slot) key)
+    {
+        if (src.Buffer.IsValid) UntrackReverse(_bufferSrvBindingKeys, src.Buffer, key);
+        else if (src.ComputeBuffer.IsValid) UntrackReverse(_computeSrvBindingKeys, src.ComputeBuffer, key);
+        else if (src.AppendBuffer.IsValid) UntrackReverse(_appendSrvBindingKeys, src.AppendBuffer, key);
+        else if (src.IndirectBuffer.IsValid) UntrackReverse(_indirectSrvBindingKeys, src.IndirectBuffer, key);
+    }
+
+    private void MarkSetsForBufferDirty(GpuBufferHandle handle)
+    {
+        if (!handle.IsValid)
+        {
+            return;
+        }
+        ulong dirtyMask = 0UL;
+        bool dirtyHigh = false;
+        bool dirtyUnpacked = false;
+        if (_bufferCbBindingKeys.TryGetValue(handle, out var cbKeys))
+        {
+            foreach (var (_, slot) in cbKeys)
+            {
+                if (slot >= 65536)
+                {
+                    int setIdx = slot >> 16;
+                    if ((uint)setIdx < 64u) dirtyMask |= 1UL << setIdx;
+                    else dirtyHigh = true;
+                }
+                else
+                {
+                    dirtyMask |= 1UL;
+                    dirtyUnpacked = true;
+                }
+            }
+        }
+        if (_bufferSrvBindingKeys.TryGetValue(handle, out var srvKeys))
+        {
+            foreach (var (_, slot) in srvKeys)
+            {
+                if (slot >= 65536)
+                {
+                    int setIdx = slot >> 16;
+                    if ((uint)setIdx < 64u) dirtyMask |= 1UL << setIdx;
+                    else dirtyHigh = true;
+                }
+                else
+                {
+                    dirtyMask |= 1UL;
+                    dirtyUnpacked = true;
+                }
+            }
+        }
+        ApplyDirtySets(dirtyMask, dirtyHigh, dirtyUnpacked ? UnpackedFallbackBuffer : (byte)0);
+    }
+
     private readonly record struct BoundStructuredSource(
         GpuBufferHandle Buffer,
         GpuComputeBufferHandle ComputeBuffer,
@@ -178,6 +280,16 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
         _boundComputeOutputMips.Clear();
         _boundComputeOutputIndirects.Clear();
+        _bufferCbBindingKeys.Clear();
+        _bufferSrvBindingKeys.Clear();
+        _computeSrvBindingKeys.Clear();
+        _appendSrvBindingKeys.Clear();
+        _indirectSrvBindingKeys.Clear();
+        _computeOutputBufferSlots.Clear();
+        _computeOutputIndirectSlots.Clear();
+        _textureBindingKeys.Clear();
+        _computeOutputTextureSlots.Clear();
+        _samplerBindingKeys.Clear();
         Array.Clear(_boundVertexStreams);
         _boundVertexStreamCount = 0;
         _boundIndexBuffer = null;
@@ -187,6 +299,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         _activeRenderPass = default;
         _setsWithBufferBindingsMask = 1UL;
         _highSetsHaveBuffers = false;
+        ResetPendingPushConstants();
         MarkAllSetsDirty();
     }
 
@@ -311,8 +424,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
     {
         var key = (stage, slot);
         var val = new BoundConstantBuffer(buffer, 0, 0);
-        if (!_boundConstantBuffers.TryGetValue(key, out var prev) || prev != val)
+        bool hadPrev = _boundConstantBuffers.TryGetValue(key, out var prev);
+        if (!hadPrev || prev != val)
         {
+            if (hadPrev && prev.Handle.IsValid && prev.Handle != buffer)
+            {
+                UntrackReverse(_bufferCbBindingKeys, prev.Handle, key);
+            }
+            if (buffer.IsValid)
+            {
+                TrackReverse(_bufferCbBindingKeys, buffer, key);
+            }
             _boundConstantBuffers[key] = val;
             MarkBufferSlotSetDirty(slot);
         }
@@ -326,8 +448,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
         var key = (stage, slot);
         var val = new BoundConstantBuffer(buffer, byteOffset, byteSize);
-        if (!_boundConstantBuffers.TryGetValue(key, out var prev) || prev != val)
+        bool hadPrev = _boundConstantBuffers.TryGetValue(key, out var prev);
+        if (!hadPrev || prev != val)
         {
+            if (hadPrev && prev.Handle.IsValid && prev.Handle != buffer)
+            {
+                UntrackReverse(_bufferCbBindingKeys, prev.Handle, key);
+            }
+            if (buffer.IsValid)
+            {
+                TrackReverse(_bufferCbBindingKeys, buffer, key);
+            }
             _boundConstantBuffers[key] = val;
             MarkBufferSlotSetDirty(slot);
         }
@@ -337,8 +468,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
     {
         var key = (stage, slot);
         bool mipRemoved = _boundTextureMips.Remove(key);
-        if (mipRemoved || !_boundTextures.TryGetValue(key, out var prev) || prev != texture)
+        bool hadPrev = _boundTextures.TryGetValue(key, out var prev);
+        if (mipRemoved || !hadPrev || prev != texture)
         {
+            if (hadPrev && prev.IsValid && prev != texture)
+            {
+                UntrackReverse(_textureBindingKeys, prev, key);
+            }
+            if (texture.IsValid)
+            {
+                TrackReverse(_textureBindingKeys, texture, key);
+            }
             _boundTextures[key] = texture;
             MarkSlotSetDirty(slot, UnpackedFallbackTexture);
         }
@@ -347,10 +487,19 @@ internal sealed unsafe partial class VulkanPreviewDevice
     public void SetTextureMip(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture, int mipLevel)
     {
         var key = (stage, slot);
-        bool texChanged = !_boundTextures.TryGetValue(key, out var prev) || prev != texture;
+        bool hadPrev = _boundTextures.TryGetValue(key, out var prev);
+        bool texChanged = !hadPrev || prev != texture;
         bool mipChanged = !_boundTextureMips.TryGetValue(key, out int prevMip) || prevMip != mipLevel;
         if (texChanged || mipChanged)
         {
+            if (hadPrev && prev.IsValid && prev != texture)
+            {
+                UntrackReverse(_textureBindingKeys, prev, key);
+            }
+            if (texture.IsValid)
+            {
+                TrackReverse(_textureBindingKeys, texture, key);
+            }
             _boundTextures[key] = texture;
             _boundTextureMips[key] = mipLevel;
             MarkSlotSetDirty(slot, UnpackedFallbackTexture);
@@ -368,8 +517,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
             var key = (stage, slot);
             var tex = textures[i];
             bool mipRemoved = _boundTextureMips.Remove(key);
-            if (mipRemoved || !_boundTextures.TryGetValue(key, out var prev) || prev != tex)
+            bool hadPrev = _boundTextures.TryGetValue(key, out var prev);
+            if (mipRemoved || !hadPrev || prev != tex)
             {
+                if (hadPrev && prev.IsValid && prev != tex)
+                {
+                    UntrackReverse(_textureBindingKeys, prev, key);
+                }
+                if (tex.IsValid)
+                {
+                    TrackReverse(_textureBindingKeys, tex, key);
+                }
                 _boundTextures[key] = tex;
                 if (slot >= 65536)
                 {
@@ -390,8 +548,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
     public void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler)
     {
         var key = (stage, slot);
-        if (!_boundSamplers.TryGetValue(key, out var prev) || prev != sampler)
+        bool hadPrev = _boundSamplers.TryGetValue(key, out var prev);
+        if (!hadPrev || prev != sampler)
         {
+            if (hadPrev && prev.IsValid && prev != sampler)
+            {
+                UntrackReverse(_samplerBindingKeys, prev, key);
+            }
+            if (sampler.IsValid)
+            {
+                TrackReverse(_samplerBindingKeys, sampler, key);
+            }
             _boundSamplers[key] = sampler;
             MarkSlotSetDirty(slot, UnpackedFallbackSampler);
         }
@@ -407,8 +574,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
             int slot = startSlot + i;
             var key = (stage, slot);
             var samp = samplers[i];
-            if (!_boundSamplers.TryGetValue(key, out var prev) || prev != samp)
+            bool hadPrev = _boundSamplers.TryGetValue(key, out var prev);
+            if (!hadPrev || prev != samp)
             {
+                if (hadPrev && prev.IsValid && prev != samp)
+                {
+                    UntrackReverse(_samplerBindingKeys, prev, key);
+                }
+                if (samp.IsValid)
+                {
+                    TrackReverse(_samplerBindingKeys, samp, key);
+                }
                 _boundSamplers[key] = samp;
                 if (slot >= 65536)
                 {
@@ -448,55 +624,53 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
     }
 
-    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer)
+    private void SetStructuredBufferInternal(ShaderPreviewProgramKind stage, int slot, BoundStructuredSource val)
     {
         var key = (stage, slot);
-        var val = BoundStructuredSource.FromBuffer(buffer);
-        if (!_boundStructuredBuffers.TryGetValue(key, out var prev) || prev != val)
+        bool hadPrev = _boundStructuredBuffers.TryGetValue(key, out var prev);
+        if (!hadPrev || prev != val)
         {
+            if (hadPrev)
+            {
+                UntrackStructuredReverse(prev, key);
+            }
+            TrackStructuredReverse(val, key);
             _boundStructuredBuffers[key] = val;
             MarkBufferSlotSetDirty(slot);
         }
     }
 
-    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer)
-    {
-        var key = (stage, slot);
-        var val = BoundStructuredSource.FromComputeBuffer(buffer);
-        if (!_boundStructuredBuffers.TryGetValue(key, out var prev) || prev != val)
-        {
-            _boundStructuredBuffers[key] = val;
-            MarkBufferSlotSetDirty(slot);
-        }
-    }
+    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer) =>
+        SetStructuredBufferInternal(stage, slot, BoundStructuredSource.FromBuffer(buffer));
 
-    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer)
-    {
-        var key = (stage, slot);
-        var val = BoundStructuredSource.FromAppendBuffer(buffer);
-        if (!_boundStructuredBuffers.TryGetValue(key, out var prev) || prev != val)
-        {
-            _boundStructuredBuffers[key] = val;
-            MarkBufferSlotSetDirty(slot);
-        }
-    }
+    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer) =>
+        SetStructuredBufferInternal(stage, slot, BoundStructuredSource.FromComputeBuffer(buffer));
 
-    public void SetIndirectArgumentsBuffer(ShaderPreviewProgramKind stage, int slot, GpuIndirectBufferHandle argsBuffer)
-    {
-        var key = (stage, slot);
-        var val = BoundStructuredSource.FromIndirectBuffer(argsBuffer);
-        if (!_boundStructuredBuffers.TryGetValue(key, out var prev) || prev != val)
-        {
-            _boundStructuredBuffers[key] = val;
-            MarkBufferSlotSetDirty(slot);
-        }
-    }
+    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer) =>
+        SetStructuredBufferInternal(stage, slot, BoundStructuredSource.FromAppendBuffer(buffer));
+
+    public void SetIndirectArgumentsBuffer(ShaderPreviewProgramKind stage, int slot, GpuIndirectBufferHandle argsBuffer) =>
+        SetStructuredBufferInternal(stage, slot, BoundStructuredSource.FromIndirectBuffer(argsBuffer));
 
     public void SetComputeOutput(int slot, GpuComputeBufferHandle buffer)
     {
-        bool removed = _boundComputeOutputIndirects.Remove(slot);
-        if (removed || !_boundComputeOutputBuffers.TryGetValue(slot, out var prev) || prev != buffer)
+        bool removed = false;
+        if (_boundComputeOutputIndirects.Remove(slot, out var prevInd) && prevInd.IsValid)
         {
+            UntrackReverse(_computeOutputIndirectSlots, prevInd, slot);
+            removed = true;
+        }
+        bool hadPrev = _boundComputeOutputBuffers.TryGetValue(slot, out var prev);
+        if (removed || !hadPrev || prev != buffer)
+        {
+            if (hadPrev && prev.IsValid && prev != buffer)
+            {
+                UntrackReverse(_computeOutputBufferSlots, prev, slot);
+            }
+            if (buffer.IsValid)
+            {
+                TrackReverse(_computeOutputBufferSlots, buffer, slot);
+            }
             _boundComputeOutputBuffers[slot] = buffer;
             MarkBufferSlotSetDirty(slot);
         }
@@ -510,10 +684,15 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             if (hadPrev && prev != texture)
             {
+                UntrackReverse(_computeOutputTextureSlots, prev, slot);
                 DecrementComputeStorageBindCount(prev);
             }
             if (!hadPrev || prev != texture)
             {
+                if (texture.IsValid)
+                {
+                    TrackReverse(_computeOutputTextureSlots, texture, slot);
+                }
                 IncrementComputeStorageBindCount(texture);
             }
             _boundComputeOutputTextures[slot] = texture;
@@ -530,10 +709,15 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             if (hadPrev && texChanged)
             {
+                UntrackReverse(_computeOutputTextureSlots, prev, slot);
                 DecrementComputeStorageBindCount(prev);
             }
             if (texChanged)
             {
+                if (texture.IsValid)
+                {
+                    TrackReverse(_computeOutputTextureSlots, texture, slot);
+                }
                 IncrementComputeStorageBindCount(texture);
             }
             _boundComputeOutputTextures[slot] = texture;
@@ -544,9 +728,23 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     public void SetComputeOutputIndirect(int slot, GpuIndirectBufferHandle argsBuffer)
     {
-        bool removed = _boundComputeOutputBuffers.Remove(slot);
-        if (removed || !_boundComputeOutputIndirects.TryGetValue(slot, out var prev) || prev != argsBuffer)
+        bool removed = false;
+        if (_boundComputeOutputBuffers.Remove(slot, out var prevBuf) && prevBuf.IsValid)
         {
+            UntrackReverse(_computeOutputBufferSlots, prevBuf, slot);
+            removed = true;
+        }
+        bool hadPrev = _boundComputeOutputIndirects.TryGetValue(slot, out var prev);
+        if (removed || !hadPrev || prev != argsBuffer)
+        {
+            if (hadPrev && prev.IsValid && prev != argsBuffer)
+            {
+                UntrackReverse(_computeOutputIndirectSlots, prev, slot);
+            }
+            if (argsBuffer.IsValid)
+            {
+                TrackReverse(_computeOutputIndirectSlots, argsBuffer, slot);
+            }
             _boundComputeOutputIndirects[slot] = argsBuffer;
             MarkBufferSlotSetDirty(slot);
         }

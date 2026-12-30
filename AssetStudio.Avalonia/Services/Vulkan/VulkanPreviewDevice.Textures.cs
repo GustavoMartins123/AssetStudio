@@ -402,7 +402,16 @@ internal sealed unsafe partial class VulkanPreviewDevice
             return;
         }
 
-        var stage = _uploads.Allocate(totalStagingBytes, 16UL);
+        bool usePrePassTransfer = !useBlitGeneratedMips
+            && (desc.Usage & (PreviewTextureUsage.RenderTarget | PreviewTextureUsage.DepthStencil)) == 0
+            && _context.HasDedicatedTransferQueue
+            && _context.UsesTimelineSync
+            && _context.TransferQueueFamilyIndex != _context.QueueFamilyIndex;
+        if (usePrePassTransfer)
+        {
+            FlushPrePassStagingIfNeeded(totalStagingBytes);
+        }
+        var stage = _uploads.Allocate(totalStagingBytes, 16UL, preferBarDynamic: false);
         VkBufferImageCopy[]? rentedRegions = uploadCount > 32 ? ArrayPool<VkBufferImageCopy>.Shared.Rent(uploadCount) : null;
         Span<VkBufferImageCopy> regions = rentedRegions != null
             ? rentedRegions.AsSpan(0, uploadCount)
@@ -547,29 +556,57 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                     : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-            nint cmd = EnsureBatchRecording();
-            EndActiveRenderPass();
-            _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, tex.CurrentLayout,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
-            fixed (VkBufferImageCopy* pRegions = regions)
+            if (usePrePassTransfer)
             {
-                _dev.CmdCopyBufferToImage(cmd, stage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    (uint)regionIndex, pRegions);
-            }
-            if (useBlitGeneratedMips)
-            {
-                RecordBlitMipChain(cmd, tex.Image, desc.Width, desc.Height, (int)tex.Depth, (uint)mips, tex.ArrayLayers,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    finalLayout, (uint)mips, tex.ArrayLayers);
+                nint xferCmd = BeginPrePassTransferCommandBuffer();
+                _context.TransitionImageLayout(xferCmd, tex.Image, fmt.AspectMask, tex.CurrentLayout,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
+                fixed (VkBufferImageCopy* pRegions = regions)
+                {
+                    _dev.CmdCopyBufferToImage(xferCmd, stage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        (uint)regionIndex, pRegions);
+                }
+                _context.RecordTransferQueueReleaseImageBarrier(
+                    xferCmd,
+                    tex.Image,
+                    fmt.AspectMask,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    finalLayout,
+                    (uint)mips,
+                    tex.ArrayLayers);
+                _pendingPrePassStagingBytes += totalStagingBytes;
+                tex.PendingTransferQueueAcquire = true;
+                tex.PendingTransferQueueFamily = _context.TransferQueueFamilyIndex;
+                tex.PendingAcquireOldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                tex.CurrentLayout = finalLayout;
+                _resources.PendingTransferAcquireTextures.Add(tex);
             }
             else
             {
-                _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    finalLayout, (uint)mips, tex.ArrayLayers);
+                nint cmd = EnsureBatchRecording();
+                EndActiveRenderPass();
+                _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, tex.CurrentLayout,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
+                fixed (VkBufferImageCopy* pRegions = regions)
+                {
+                    _dev.CmdCopyBufferToImage(cmd, stage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        (uint)regionIndex, pRegions);
+                }
+                if (useBlitGeneratedMips)
+                {
+                    RecordBlitMipChain(cmd, tex.Image, desc.Width, desc.Height, (int)tex.Depth, (uint)mips, tex.ArrayLayers,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        finalLayout, (uint)mips, tex.ArrayLayers);
+                }
+                else
+                {
+                    _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        finalLayout, (uint)mips, tex.ArrayLayers);
+                }
+                tex.CurrentLayout = finalLayout;
+                tex.LastUsedInBatchSeq = _batch.Sequence;
             }
-            tex.CurrentLayout = finalLayout;
-            tex.LastUsedInBatchSeq = _batch.Sequence;
         }
         finally
         {
@@ -823,7 +860,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     totalBytes = AlignUp(totalBytes, 16UL) + (ulong)checked(mw * mh * 4);
                 }
 
-                var mipStage = _uploads.Allocate(totalBytes, 16UL);
+                bool useMipPrePassTransfer = tex.LastUsedInBatchSeq == 0UL &&
+                    !tex.PendingTransferQueueAcquire &&
+                    (tex.Desc.Usage & (PreviewTextureUsage.RenderTarget | PreviewTextureUsage.DepthStencil)) == 0 &&
+                    _context.HasDedicatedTransferQueue &&
+                    _context.UsesTimelineSync &&
+                    _context.TransferQueueFamilyIndex != _context.QueueFamilyIndex;
+                if (useMipPrePassTransfer)
+                {
+                    FlushPrePassStagingIfNeeded(totalBytes);
+                }
+                var mipStage = _uploads.Allocate(totalBytes, 16UL, preferBarDynamic: false);
                 VkBufferImageCopy[]? rentedRegions = mips > 32 ? ArrayPool<VkBufferImageCopy>.Shared.Rent(mips) : null;
                 Span<VkBufferImageCopy> regions = rentedRegions != null
                     ? rentedRegions.AsSpan(0, mips)
@@ -838,8 +885,39 @@ internal sealed unsafe partial class VulkanPreviewDevice
                         ? VK_IMAGE_LAYOUT_GENERAL
                         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
+                    if (useMipPrePassTransfer)
+                    {
+                        nint xferMipCmd = BeginPrePassTransferCommandBuffer();
+                        _context.TransitionImageLayout(xferMipCmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
+                        fixed (VkBufferImageCopy* pRegions = regions)
+                        {
+                            _dev.CmdCopyBufferToImage(xferMipCmd, mipStage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                (uint)regionCount, pRegions);
+                        }
+                        _context.RecordTransferQueueReleaseImageBarrier(
+                            xferMipCmd,
+                            tex.Image,
+                            tex.Format.AspectMask,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            mipFinalLayout,
+                            (uint)mips,
+                            tex.ArrayLayers);
+                        _pendingPrePassStagingBytes += totalBytes;
+                        tex.PendingTransferQueueAcquire = true;
+                        tex.PendingTransferQueueFamily = _context.TransferQueueFamilyIndex;
+                        tex.PendingAcquireOldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        tex.CurrentLayout = mipFinalLayout;
+                        _resources.PendingTransferAcquireTextures.Add(tex);
+                        return;
+                    }
+
+                    if (tex.PendingTransferQueueAcquire)
+                    {
+                        FlushPendingTransferQueueAcquireForTexture(tex);
+                    }
                     nint mipCmd = EnsureBatchRecording();
-                    EndActiveRenderPass();
+                    if (_inRenderPass) EndActiveRenderPass();
                     _context.TransitionImageLayout(mipCmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
                     fixed (VkBufferImageCopy* pRegions = regions)
@@ -863,7 +941,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
             }
 
             int preparedByteCount = GetPreparedByteCount2D(tex.Format, tightSpan, w, h);
-            var texStage = _uploads.Allocate((ulong)preparedByteCount, 16UL);
+            bool useTexPrePassTransfer = tex.LastUsedInBatchSeq == 0UL &&
+                !tex.PendingTransferQueueAcquire &&
+                (tex.Desc.Usage & (PreviewTextureUsage.RenderTarget | PreviewTextureUsage.DepthStencil)) == 0 &&
+                _context.HasDedicatedTransferQueue &&
+                _context.UsesTimelineSync &&
+                _context.TransferQueueFamilyIndex != _context.QueueFamilyIndex;
+            if (useTexPrePassTransfer)
+            {
+                FlushPrePassStagingIfNeeded((ulong)preparedByteCount);
+            }
+            var texStage = _uploads.Allocate((ulong)preparedByteCount, 16UL, preferBarDynamic: false);
             PrepareUploadBytes2DInto(tex.Desc.Format, tex.Format, tightSpan, w, h,
                 new Span<byte>(texStage.MappedPtr, preparedByteCount));
             var region = new VkBufferImageCopy
@@ -887,8 +975,35 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                     : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
+            if (useTexPrePassTransfer)
+            {
+                nint xferCmd = BeginPrePassTransferCommandBuffer();
+                _context.TransitionImageLayout(xferCmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
+                _dev.CmdCopyBufferToImage(xferCmd, texStage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                _context.RecordTransferQueueReleaseImageBarrier(
+                    xferCmd,
+                    tex.Image,
+                    tex.Format.AspectMask,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    finalLayout,
+                    (uint)tex.Desc.MipLevels,
+                    tex.ArrayLayers);
+                _pendingPrePassStagingBytes += (ulong)preparedByteCount;
+                tex.PendingTransferQueueAcquire = true;
+                tex.PendingTransferQueueFamily = _context.TransferQueueFamilyIndex;
+                tex.PendingAcquireOldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                tex.CurrentLayout = finalLayout;
+                _resources.PendingTransferAcquireTextures.Add(tex);
+                return;
+            }
+
+            if (tex.PendingTransferQueueAcquire)
+            {
+                FlushPendingTransferQueueAcquireForTexture(tex);
+            }
             nint cmd = EnsureBatchRecording();
-            EndActiveRenderPass();
+            if (_inRenderPass) EndActiveRenderPass();
             _context.TransitionImageLayout(cmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
             _dev.CmdCopyBufferToImage(cmd, texStage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
@@ -1001,20 +1116,33 @@ internal sealed unsafe partial class VulkanPreviewDevice
             EndActiveRenderPass();
         }
 
-        foreach (var (key, value) in _boundTextures)
+        if (resource.PendingTransferQueueAcquire)
         {
-            if (value == handle)
+            _context.FlushPrePassTransfersBeforeGraphics();
+            if (resource.LastUsedInBatchSeq == 0UL)
+            {
+                _context.WaitForPendingTransferTimeline();
+            }
+            resource.PendingTransferQueueAcquire = false;
+            _resources.PendingTransferAcquireTextures.Remove(resource);
+        }
+
+        if (_textureBindingKeys.Remove(handle, out var texKeys))
+        {
+            foreach (var key in texKeys)
             {
                 _boundTextures.Remove(key);
                 _boundTextureMips.Remove(key);
+                MarkSlotSetDirty(key.Slot, UnpackedFallbackTexture);
             }
         }
-        foreach (var (slot, value) in _boundComputeOutputTextures)
+        if (_computeOutputTextureSlots.Remove(handle, out var outSlots))
         {
-            if (value == handle)
+            foreach (int slot in outSlots)
             {
                 _boundComputeOutputTextures.Remove(slot);
                 _boundComputeOutputMips.Remove(slot);
+                MarkSlotSetDirty(slot, UnpackedFallbackTexture);
             }
         }
         resource.ComputeStorageBindCount = 0;
@@ -1032,17 +1160,23 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 _targets.InvalidateCachedFramebuffersForView(subView, retireSeq);
             }
         }
-        InvalidatePersistentBindlessView(resource.SampledView);
+        InvalidatePersistentBindlessView(resource.SampledView, retireSeq);
+        _persistentDescriptors.InvalidateImageView(resource.SampledView, retireSeq);
+        _globalBindlessHeap?.ReleaseTextureView(resource.SampledView, retireSeq);
         if (resource.AttachmentView != resource.SampledView)
         {
-            InvalidatePersistentBindlessView(resource.AttachmentView);
+            InvalidatePersistentBindlessView(resource.AttachmentView, retireSeq);
+            _persistentDescriptors.InvalidateImageView(resource.AttachmentView, retireSeq);
+            _globalBindlessHeap?.ReleaseTextureView(resource.AttachmentView, retireSeq);
         }
         if (resource.SingleMipViews != null)
         {
             foreach (ulong mipView in resource.SingleMipViews.Values)
             {
                 _targets.InvalidateCachedFramebuffersForView(mipView, retireSeq);
-                InvalidatePersistentBindlessView(mipView);
+                InvalidatePersistentBindlessView(mipView, retireSeq);
+                _persistentDescriptors.InvalidateImageView(mipView, retireSeq);
+                _globalBindlessHeap?.ReleaseTextureView(mipView, retireSeq);
             }
         }
     }
@@ -1139,17 +1273,24 @@ internal sealed unsafe partial class VulkanPreviewDevice
             WaitForCompute();
         }
 
-        foreach (var (key, value) in _boundSamplers)
+        if (_samplerBindingKeys.Remove(handle, out var sampKeys))
         {
-            if (value == handle) _boundSamplers.Remove(key);
+            foreach (var key in sampKeys)
+            {
+                _boundSamplers.Remove(key);
+                MarkSlotSetDirty(key.Slot, UnpackedFallbackSampler);
+            }
         }
-        InvalidatePersistentBindlessSampler(resource.Sampler);
+        ulong retireSeq = _batch.IsOpen ? _batch.Sequence : (_batch.Sequence > 0 ? _batch.Sequence - 1 : 0);
+        InvalidatePersistentBindlessSampler(resource.Sampler, retireSeq);
+        _persistentDescriptors.InvalidateSampler(resource.Sampler, retireSeq);
+        _globalBindlessHeap?.ReleaseSampler(resource.Sampler, retireSeq);
         if (resource.Sampler != 0)
         {
             _retirement.Enqueue(new DeferredDestroyEntry
             {
                 Kind = DeferredDestroyKind.Sampler,
-                LastUsedBatchSeq = _batch.IsOpen ? _batch.Sequence : (_batch.Sequence > 0 ? _batch.Sequence - 1 : 0),
+                LastUsedBatchSeq = retireSeq,
                 Handle = resource.Sampler
             });
         }

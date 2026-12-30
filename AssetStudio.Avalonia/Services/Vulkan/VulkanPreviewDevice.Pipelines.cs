@@ -8,6 +8,13 @@ internal sealed unsafe partial class VulkanPreviewDevice
     public GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc) =>
         RegisterGraphicsPipeline(_pipelines.CreateGraphicsPipeline(desc));
 
+    public GpuGraphicsPipelineHandle CreatePretranslatedGraphicsPipeline(
+        PreviewGraphicsPipelineDesc desc,
+        byte[] vertexSpirV,
+        byte[] pixelSpirV,
+        int runtimeTextureCount = 0) =>
+        CreatePretranslatedDxbcGraphicsPipeline(desc, vertexSpirV, pixelSpirV, runtimeTextureCount);
+
     internal GpuGraphicsPipelineHandle CreatePretranslatedDxbcGraphicsPipeline(
         PreviewGraphicsPipelineDesc desc,
         byte[] vertexSpirV,

@@ -158,7 +158,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             ref readonly var cur = ref persistent.GetSlot(flatSlot);
                             if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.SampledView || cur.HandleB != sampler || cur.Extra != layout)
                             {
-                                if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
+                                if (cur.Valid || (cur.HadPriorBinding && cur.RetiredAtSeq != 0 && ((_batch.IsOpen && cur.RetiredAtSeq == _batch.Sequence) || _context.IsTimelineSequenceInFlight(cur.RetiredAtSeq))))
+                                {
+                                    overwrittenPreviouslyBound = true;
+                                }
                                 (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, false, tex.SampledView, sampler, layout, HadPriorBinding: true)));
                                 int imgIdx = imgCursor++;
                                 _descriptors.ScratchImgInfos[imgIdx] = new VkDescriptorImageInfo { Sampler = sampler, ImageView = tex.SampledView, ImageLayout = layout };
@@ -416,6 +419,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (result.HasValue)
         {
             texture = _resources.GetTexture(result.Value);
+            if (texture.PendingTransferQueueAcquire)
+            {
+                FlushPendingTransferQueueAcquireForTexture(texture);
+            }
             return true;
         }
         texture = null!;
@@ -462,7 +469,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         throw new InvalidOperationException($"Missing GpuSamplerHandle at bindless set {binding.Set}, slot {explicitSamplerSlot}.");
     }
 
-    private void InvalidatePersistentBindlessView(ulong imageView)
+    private void InvalidatePersistentBindlessView(ulong imageView, ulong retiredAtSeq = 0)
     {
         if (imageView == 0 || !_bindlessSetsByView.Remove(imageView, out var sets))
         {
@@ -474,11 +481,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 imageView,
                 onViewRemoved: null,
                 onBufferRemoved: buf => RemoveSetFromIndex(_bindlessSetsByBuffer, buf, pbs),
-                onSamplerRemoved: samp => RemoveSetFromIndex(_bindlessSetsBySampler, samp, pbs));
+                onSamplerRemoved: samp => RemoveSetFromIndex(_bindlessSetsBySampler, samp, pbs),
+                retiredAtSeq: retiredAtSeq);
         }
     }
 
-    private void InvalidatePersistentBindlessBuffer(ulong buffer)
+    private void InvalidatePersistentBindlessBuffer(ulong buffer, ulong retiredAtSeq = 0)
     {
         if (buffer == 0 || !_bindlessSetsByBuffer.Remove(buffer, out var sets))
         {
@@ -490,11 +498,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 buffer,
                 onViewRemoved: view => RemoveSetFromIndex(_bindlessSetsByView, view, pbs),
                 onBufferRemoved: null,
-                onSamplerRemoved: samp => RemoveSetFromIndex(_bindlessSetsBySampler, samp, pbs));
+                onSamplerRemoved: samp => RemoveSetFromIndex(_bindlessSetsBySampler, samp, pbs),
+                retiredAtSeq: retiredAtSeq);
         }
     }
 
-    private void InvalidatePersistentBindlessSampler(ulong sampler)
+    private void InvalidatePersistentBindlessSampler(ulong sampler, ulong retiredAtSeq = 0)
     {
         if (sampler == 0 || !_bindlessSetsBySampler.Remove(sampler, out var sets))
         {
@@ -506,7 +515,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 sampler,
                 onViewRemoved: view => RemoveSetFromIndex(_bindlessSetsByView, view, pbs),
                 onBufferRemoved: buf => RemoveSetFromIndex(_bindlessSetsByBuffer, buf, pbs),
-                onSamplerRemoved: null);
+                onSamplerRemoved: null,
+                retiredAtSeq: retiredAtSeq);
         }
     }
 }

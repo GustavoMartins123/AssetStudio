@@ -89,6 +89,11 @@ internal sealed unsafe class VkBufferResource(ulong buffer, VulkanMemoryAllocati
     public ulong RingActiveOffset { get; set; }
     public void* RingMappedPtr { get; set; }
     public long RingDataBytes { get; set; }
+    public byte[]? RingCpuShadow { get; set; }
+    public int RingCpuShadowLength { get; set; }
+    public GpuBufferHandle Handle { get; set; }
+    public bool PendingTransferQueueAcquire { get; set; }
+    public uint PendingTransferQueueFamily { get; set; }
 }
 
 internal sealed unsafe class VkComputeBufferResource(ulong buffer, VulkanMemoryAllocation allocation, int elementCount, int elementStride, int byteSize)

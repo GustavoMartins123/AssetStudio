@@ -12,6 +12,11 @@ internal sealed unsafe class VulkanDeviceResources
     internal readonly Dictionary<int, IndirectBuffer> IndirectBuffers = new();
 
     internal readonly Dictionary<int, VkBufferResource> Buffers = new();
+    internal readonly HashSet<VkBufferResource> RingBackedBuffers = new();
+    internal readonly HashSet<VkBufferResource> OrphanedBackingRingBuffers = new();
+    internal readonly HashSet<VkBufferResource> ShrinkCandidateBuffers = new();
+    internal readonly HashSet<VkBufferResource> PendingTransferAcquireBuffers = new();
+    internal readonly HashSet<VkTextureResource> PendingTransferAcquireTextures = new();
     internal readonly Dictionary<int, VkComputeBufferResource> ComputeBuffers = new();
     internal readonly Dictionary<int, VkAppendBufferResource> AppendBuffers = new();
     internal readonly Dictionary<int, VkTextureResource> Textures = new();
@@ -87,6 +92,11 @@ internal sealed unsafe class VulkanDeviceResources
             b.MappedPtr = null;
         }
         Buffers.Clear();
+        RingBackedBuffers.Clear();
+        OrphanedBackingRingBuffers.Clear();
+        ShrinkCandidateBuffers.Clear();
+        PendingTransferAcquireBuffers.Clear();
+        PendingTransferAcquireTextures.Clear();
         foreach (var cb in ComputeBuffers.Values)
         {
             cb.MappedPtr = null;
