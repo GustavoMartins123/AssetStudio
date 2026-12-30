@@ -197,7 +197,8 @@ internal sealed partial class ShaderPreviewRenderer
             public float HdrpAutoExposureDeltaTime;
             public GpuTextureHandle HdrpAutoExposureStateTex;
             public GpuTextureHandle HdrpBloomTexture;
-            public bool UrpDepthNormalsReady;
+            public UrpDepthCoverage DepthCoverage;
+            public bool UrpDepthNormalsReady => DepthCoverage.Valid;
             public bool UrpDepthPrepassReady;
             public bool UrpSplitCameraTextureOpaques;
             public bool UrpRenderingLayersReady;

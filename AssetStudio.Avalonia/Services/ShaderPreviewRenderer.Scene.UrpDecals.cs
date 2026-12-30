@@ -61,13 +61,10 @@ internal sealed partial class ShaderPreviewRenderer
         private int _urpDBufferHeight;
         private int _urpDBufferCount;
         private bool _urpDBufferDirty;
-        private GpuTextureHandle _urpCameraNormalsTexture;
-        private int _urpCameraNormalsWidth;
-        private int _urpCameraNormalsHeight;
+        private UrpDepthTargets _urpDepthTargets;
+        private GpuTextureHandle _urpCameraNormalsTexture => _urpDepthTargets.Normals;
+        private GpuTextureHandle _urpRenderingLayersTexture => _urpDepthTargets.Layers;
         private GpuTextureHandle _urpNeutralNormalsFallbackTex;
-        private GpuTextureHandle _urpRenderingLayersTexture;
-        private int _urpRenderingLayersWidth;
-        private int _urpRenderingLayersHeight;
 
         internal bool LastUrpDepthPrepassRan { get; private set; }
 
@@ -325,32 +322,8 @@ internal sealed partial class ShaderPreviewRenderer
             _urpDBufferDirty = false;
         }
 
-        private void EnsureUrpDepthNormalsTargets(int width, int height, bool withRenderingLayers)
-        {
-            if (!_urpCameraNormalsTexture.IsValid || _urpCameraNormalsWidth != width || _urpCameraNormalsHeight != height)
-            {
-                ReleaseTexture(_urpCameraNormalsTexture);
-                _urpCameraNormalsTexture = _device.CreateTexture(new PreviewTextureDesc(
-                    Width: width,
-                    Height: height,
-                    Format: PreviewTextureFormat.Rgba16Float,
-                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
-                _urpCameraNormalsWidth = width;
-                _urpCameraNormalsHeight = height;
-            }
-
-            if (withRenderingLayers && (!_urpRenderingLayersTexture.IsValid || _urpRenderingLayersWidth != width || _urpRenderingLayersHeight != height))
-            {
-                ReleaseTexture(_urpRenderingLayersTexture);
-                _urpRenderingLayersTexture = _device.CreateTexture(new PreviewTextureDesc(
-                    Width: width,
-                    Height: height,
-                    Format: PreviewTextureFormat.R8Unorm,
-                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
-                _urpRenderingLayersWidth = width;
-                _urpRenderingLayersHeight = height;
-            }
-        }
+        private void EnsureUrpDepthNormalsTargets(int width, int height, bool withRenderingLayers) =>
+            _urpDepthTargets.Ensure(_device, width, height, withRenderingLayers);
 
         private void CollectVisibleUrpDecalProjectors(SceneFrameContext frame, Scene3DUrpRendererSettings? urpSettings)
         {
@@ -554,7 +527,7 @@ internal sealed partial class ShaderPreviewRenderer
             bool anyLinearOpaqueSamplesCamera = false,
             bool anyGammaOpaqueSamplesCamera = false)
         {
-            frameCtx.UrpDepthNormalsReady = false;
+            frameCtx.DepthCoverage = default;
             frameCtx.UrpDepthPrepassReady = false;
             frameCtx.UrpSplitCameraTextureOpaques = false;
             frameCtx.UrpRenderingLayersReady = false;
@@ -644,28 +617,7 @@ internal sealed partial class ShaderPreviewRenderer
 
             if (needsDepthNormals)
             {
-                bool writeRenderingLayers = urpSettings is { DecalLayers: true } or { LightLayers: true };
-                EnsureUrpDepthNormalsTargets(frameCtx.Width, frameCtx.Height, writeRenderingLayers);
-                _device.ClearBindings();
-                _device.ClearColor(_urpCameraNormalsTexture, Vec4.Zero);
-                if (writeRenderingLayers)
-                {
-                    _device.ClearColor(_urpRenderingLayersTexture, Vec4.Zero);
-                }
-
-                Span<Vec4> frustumPlanes = stackalloc Vec4[6];
-                SceneVisibility.ExtractFrustumPlanes6(in frameCtx.ViewProj, IsReversedZProjection(in frameCtx.RenderProjection), frustumPlanes);
-                bool wroteAnyRenderingLayers = false;
-                wroteAnyRenderingLayers |= DrawUrpDepthNormalsPrepass(opaqueLinear, frameCtx, token, writeRenderingLayers, frustumPlanes);
-                wroteAnyRenderingLayers |= DrawUrpDepthNormalsPrepass(opaqueDeferred, frameCtx, token, writeRenderingLayers, frustumPlanes);
-                if (opaqueGamma is { Count: > 0 })
-                {
-                    wroteAnyRenderingLayers |= DrawUrpDepthNormalsPrepass(opaqueGamma, frameCtx, token, writeRenderingLayers, frustumPlanes);
-                }
-                _device.ClearBindings();
-
-                frameCtx.UrpDepthNormalsReady = true;
-                frameCtx.UrpRenderingLayersReady = wroteAnyRenderingLayers;
+                RenderUrpDepthNormals(frameCtx, token, opaqueLinear, opaqueDeferred, opaqueGamma);
             }
 
             bool preOpaqueFeatureNeedsDepth = HasUrpFullScreenRequirementInWindow(
@@ -744,17 +696,48 @@ internal sealed partial class ShaderPreviewRenderer
             }
         }
 
-        private bool DrawUrpDepthNormalsPrepass(
+        private void RenderUrpDepthNormals(SceneFrameContext frame, CancellationToken token,
+            List<Scene3DShaderDraw> linear, List<Scene3DShaderDraw> deferred, List<Scene3DShaderDraw>? gamma)
+        {
+            bool writeLayers = frame.ResolvedUrpSettings is { DecalLayers: true } or { LightLayers: true };
+            frame.DepthCoverage = default;
+            try
+            {
+                EnsureUrpDepthNormalsTargets(frame.Width, frame.Height, writeLayers);
+                _device.ClearBindings();
+                _device.ClearColor(_urpCameraNormalsTexture, Vec4.Zero);
+                if (writeLayers)
+                {
+                    frame.UrpRenderingLayersReady = false;
+                    _device.ClearColor(_urpRenderingLayersTexture, Vec4.Zero);
+                }
+                frame.DepthCoverage.Clear();
+                Span<Vec4> planes = stackalloc Vec4[6];
+                SceneVisibility.ExtractFrustumPlanes6(in frame.ViewProj,
+                    IsReversedZProjection(in frame.RenderProjection), planes);
+                DrawUrpDepthNormalsPrepass(linear, frame, token, writeLayers, planes);
+                DrawUrpDepthNormalsPrepass(deferred, frame, token, writeLayers, planes);
+                if (gamma is { Count: > 0 })
+                    DrawUrpDepthNormalsPrepass(gamma, frame, token, writeLayers, planes);
+                _device.ClearBindings();
+                frame.DepthCoverage.Complete();
+                if (writeLayers) frame.UrpRenderingLayersReady = frame.DepthCoverage.LayersValid;
+            }
+            catch (Exception error)
+            {
+                frame.DepthCoverage.Fail(error);
+                throw;
+            }
+        }
+
+        private void DrawUrpDepthNormalsPrepass(
             List<Scene3DShaderDraw> items,
             SceneFrameContext frameCtx,
             CancellationToken token,
             bool writeRenderingLayers,
             ReadOnlySpan<Vec4> frustumPlanes)
         {
-            if (items.Count == 0)
-            {
-                return false;
-            }
+            if (items.Count == 0) return;
 
             var span = CollectionsMarshal.AsSpan(items);
             _urpDepthNormalsIndicesScratch.Clear();
@@ -773,10 +756,8 @@ internal sealed partial class ShaderPreviewRenderer
                 _urpDepthNormalsIndicesScratch.Add(i);
             }
 
-            if (_urpDepthNormalsIndicesScratch.Count == 0)
-            {
-                return false;
-            }
+            if (_urpDepthNormalsIndicesScratch.Count == 0) return;
+            frameCtx.DepthCoverage.Include(_urpDepthNormalsIndicesScratch.Count);
 
             var idxSpan = CollectionsMarshal.AsSpan(_urpDepthNormalsIndicesScratch);
             var bindState = default(PassBindState);
@@ -784,7 +765,6 @@ internal sealed partial class ShaderPreviewRenderer
             bindState.LastFallbackMaterialKey = int.MinValue;
             bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
-            bool wroteAnyRenderingLayers = false;
 
             for (int ci = 0; ci < idxSpan.Length; ci++)
             {
@@ -835,19 +815,14 @@ internal sealed partial class ShaderPreviewRenderer
                                 useRingSlices: false,
                                 ref unusedSlice,
                                 indexMap: idxSpan);
-                            wroteAnyRenderingLayers |= secondaryTarget.IsValid;
+                            frameCtx.DepthCoverage.Record(batchCount, secondaryTarget.IsValid);
                             ci += batchCount - 1;
                             continue;
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception error)
                         {
-                            bindState = default;
-                            bindState.LastLightmapIndex = int.MinValue;
-                            bindState.LastFallbackMaterialKey = int.MinValue;
-                            if (_warnedPassErrors.Add((item.MaterialKey, "UrpDepthNormals")))
-                            {
-                                Logger.Warning($"URP DepthNormals pass skipped: {ex.Message}");
-                            }
+                            AnnotateDepthFailure(error, in item, batchCount, drawSeq);
+                            throw;
                         }
                     }
                 }
@@ -875,21 +850,23 @@ internal sealed partial class ShaderPreviewRenderer
                         additionalColorTargets: null,
                         drawSeq: drawSeq,
                         depthOnly: false);
-                    wroteAnyRenderingLayers |= secondaryTarget.IsValid;
+                    frameCtx.DepthCoverage.Record(1, secondaryTarget.IsValid);
                 }
-                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                catch (Exception error)
                 {
-                    bindState = default;
-                    bindState.LastLightmapIndex = int.MinValue;
-                    bindState.LastFallbackMaterialKey = int.MinValue;
-                    if (_warnedPassErrors.Add((item.MaterialKey, "UrpDepthNormals")))
-                    {
-                        Logger.Warning($"URP DepthNormals pass skipped: {ex.Message}");
-                    }
+                    AnnotateDepthFailure(error, in item, 1, drawSeq);
+                    throw;
                 }
             }
+        }
 
-            return wroteAnyRenderingLayers;
+        internal static void AnnotateDepthFailure(Exception error, in Scene3DShaderDraw item, int count, long sequence)
+        {
+            error.Data["DepthNormals.Draw"] = sequence;
+            error.Data["DepthNormals.Item"] = item.ItemIndex;
+            error.Data["DepthNormals.Material"] = item.MaterialKey;
+            error.Data["DepthNormals.Mesh"] = item.MeshKey;
+            error.Data["DepthNormals.Instances"] = count;
         }
 
         private void DrawVisibleUrpDBufferDecalProjectors(SceneFrameContext frameCtx, CancellationToken token, int mrtCount)
@@ -949,7 +926,7 @@ internal sealed partial class ShaderPreviewRenderer
                         drawSeq: drawSeq,
                         depthOnly: false);
                 }
-                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                catch (Exception ex) when (UrpDepthCoverage.IsContentFailure(ex))
                 {
                     bindState = default;
                     bindState.LastLightmapIndex = int.MinValue;
@@ -1017,7 +994,7 @@ internal sealed partial class ShaderPreviewRenderer
                             drawSeq: drawSeq,
                             depthOnly: false);
                     }
-                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    catch (Exception ex) when (UrpDepthCoverage.IsContentFailure(ex))
                     {
                         bindState = default;
                         bindState.LastLightmapIndex = int.MinValue;
@@ -1083,7 +1060,7 @@ internal sealed partial class ShaderPreviewRenderer
                             drawSeq: ++_drawSeq,
                             depthOnly: false);
                     }
-                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    catch (Exception ex) when (UrpDepthCoverage.IsContentFailure(ex))
                     {
                         bindState = default;
                         bindState.LastLightmapIndex = int.MinValue;
@@ -1142,7 +1119,7 @@ internal sealed partial class ShaderPreviewRenderer
                             drawSeq: drawSeq, depthOnly: false);
                         drawn = true;
                     }
-                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    catch (Exception ex) when (UrpDepthCoverage.IsContentFailure(ex))
                     {
                         bindState = default;
                         bindState.LastLightmapIndex = int.MinValue;
@@ -1221,7 +1198,7 @@ internal sealed partial class ShaderPreviewRenderer
                             drawSeq: drawSeq,
                             depthOnly: false);
                     }
-                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    catch (Exception ex) when (UrpDepthCoverage.IsContentFailure(ex))
                     {
                         bindState = default;
                         bindState.LastLightmapIndex = int.MinValue;
@@ -1281,7 +1258,7 @@ internal sealed partial class ShaderPreviewRenderer
                             drawSeq: drawSeq,
                             depthOnly: false);
                     }
-                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    catch (Exception ex) when (UrpDepthCoverage.IsContentFailure(ex))
                     {
                         bindState = default;
                         bindState.LastLightmapIndex = int.MinValue;
@@ -1613,21 +1590,7 @@ internal sealed partial class ShaderPreviewRenderer
             }
             if ((req & 2) != 0 && !frameCtx.UrpDepthNormalsReady && anyUrpDepthNormalsMaterial)
             {
-                var urpSettings = frameCtx.ResolvedUrpSettings;
-                bool writeLayers = urpSettings is { DecalLayers: true } or { LightLayers: true };
-                EnsureUrpDepthNormalsTargets(frameCtx.Width, frameCtx.Height, writeLayers);
-                _device.ClearBindings();
-                _device.ClearColor(_urpCameraNormalsTexture, Vec4.Zero);
-                if (writeLayers) _device.ClearColor(_urpRenderingLayersTexture, Vec4.Zero);
-                Span<Vec4> planes = stackalloc Vec4[6];
-                SceneVisibility.ExtractFrustumPlanes6(in frameCtx.ViewProj, IsReversedZProjection(in frameCtx.RenderProjection), planes);
-                bool wroteAnyLayers = false;
-                wroteAnyLayers |= DrawUrpDepthNormalsPrepass(_opaqueLinearScratch, frameCtx, token, writeLayers, planes);
-                wroteAnyLayers |= DrawUrpDepthNormalsPrepass(_opaqueDeferredScratch, frameCtx, token, writeLayers, planes);
-                wroteAnyLayers |= DrawUrpDepthNormalsPrepass(_opaqueGammaScratch, frameCtx, token, writeLayers, planes);
-                _device.ClearBindings();
-                frameCtx.UrpDepthNormalsReady = true;
-                frameCtx.UrpRenderingLayersReady |= wroteAnyLayers;
+                RenderUrpDepthNormals(frameCtx, token, _opaqueLinearScratch, _opaqueDeferredScratch, _opaqueGammaScratch);
             }
             int passIdx = Math.Clamp(feature.FullScreenPassIndex, 0, fsMat.Passes.Length - 1);
             var compiledPass = fsMat.Passes[passIdx];

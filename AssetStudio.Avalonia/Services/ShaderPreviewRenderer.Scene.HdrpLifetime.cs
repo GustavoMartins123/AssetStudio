@@ -214,14 +214,7 @@ internal sealed partial class ShaderPreviewRenderer
             _urpDBufferHeight = 0;
             _urpDBufferCount = 0;
             _urpDBufferDirty = false;
-            ReleaseTexture(_urpCameraNormalsTexture);
-            ReleaseTexture(_urpRenderingLayersTexture);
-            _urpCameraNormalsTexture = default;
-            _urpCameraNormalsWidth = 0;
-            _urpCameraNormalsHeight = 0;
-            _urpRenderingLayersTexture = default;
-            _urpRenderingLayersWidth = 0;
-            _urpRenderingLayersHeight = 0;
+            _urpDepthTargets.Release(_device);
         }
 
         private void DisposeHdrpShadowAndDecalProjectorResources()

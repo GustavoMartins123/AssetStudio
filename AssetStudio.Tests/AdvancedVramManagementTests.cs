@@ -155,6 +155,60 @@ public sealed class AdvancedVramManagementTests(ITestOutputHelper output)
         public void Dispose() { }
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void DepthNormalsResizeCannotPublishOrLeakHalfAPair(int failingTarget)
+    {
+        using var device = new CountingRenderGraphDevice();
+        var targets = new UrpDepthTargets();
+        targets.Ensure(device, 1280, 720, true);
+        var previous = targets.Normals;
+        targets.Ensure(device, 1280, 720, true);
+        Assert.Equal(2, device.CreatedTextures);
+
+        var cause = new GpuMemoryAllocationException("injected", GpuAllocationFailureKind.OutOfDeviceMemory, "Vulkan", 4194304, -2);
+        device.FailTexture = failingTarget + 2;
+        device.Failure = cause;
+        var failure = Assert.Throws<GpuMemoryAllocationException>(() => targets.Ensure(device, 1920, 1080, true));
+        Assert.Same(cause, failure);
+        Assert.Equal(failingTarget == 1 ? PreviewTextureFormat.Rgba16Float : PreviewTextureFormat.R8Unorm,
+            failure.Data["DepthNormals.Target"]);
+        Assert.False(targets.Normals.IsValid);
+        Assert.False(targets.Layers.IsValid);
+        Assert.Equal(0, targets.Width);
+        Assert.Equal(1 + failingTarget, device.DestroyedTextures);
+
+        device.Failure = null;
+        targets.Ensure(device, 1920, 1080, true);
+        Assert.True(targets.Normals.IsValid && targets.Layers.IsValid);
+        Assert.NotEqual(previous, targets.Normals);
+        targets.Release(device);
+        targets.Release(device);
+        Assert.Equal(device.CreatedTextures, device.DestroyedTextures);
+    }
+
+    [Fact]
+    public void DepthNormalsFailedLayerExtensionKeepsTheMatchingNormals()
+    {
+        using var device = new CountingRenderGraphDevice();
+        var targets = new UrpDepthTargets();
+        targets.Ensure(device, 2560, 1440, false);
+        var existing = targets.Normals;
+        device.FailTexture = 2;
+        device.Failure = new GpuMemoryAllocationException("injected", GpuAllocationFailureKind.DeviceRemoved, "Vulkan", 0, -4);
+        Assert.Throws<GpuMemoryAllocationException>(() => targets.Ensure(device, 2560, 1440, true));
+        Assert.Equal(existing, targets.Normals);
+        Assert.False(targets.Layers.IsValid);
+        Assert.Equal(0, device.DestroyedTextures);
+        device.Failure = null;
+        targets.Ensure(device, 2560, 1440, true);
+        Assert.Equal(existing, targets.Normals);
+        Assert.True(targets.Layers.IsValid);
+        targets.Release(device);
+        Assert.Equal(2, device.DestroyedTextures);
+    }
+
     private sealed class CountingRenderGraphDevice : IShaderPreviewDevice
     {
         private int _nextId = 1;
@@ -172,6 +226,8 @@ public sealed class AdvancedVramManagementTests(ITestOutputHelper output)
             MaxMsaaSamples: 4,
             IsSoftwareRenderer: true);
 
+        public int FailTexture { get; set; }
+        public Exception? Failure { get; set; }
         public int CreatedTextures { get; private set; }
         public int DestroyedTextures { get; private set; }
         public int CreatedComputeBuffers { get; private set; }
@@ -224,6 +280,7 @@ public sealed class AdvancedVramManagementTests(ITestOutputHelper output)
 
         public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default, ReadOnlySpan<PreviewTextureSubresource> subresources = default)
         {
+            if (Failure != null && CreatedTextures + 1 == FailTexture) throw Failure;
             CreatedTextures++;
             return new GpuTextureHandle(_nextId++);
         }
