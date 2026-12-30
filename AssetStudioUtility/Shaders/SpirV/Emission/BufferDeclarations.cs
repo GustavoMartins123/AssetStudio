@@ -181,7 +181,10 @@ internal sealed partial class SourceWriter
             if (IsGl)
             {
                 var clauses = new List<string>();
-                if (!IsEs) clauses.Add($"offset = {field.Offset}");
+                // std430 already places an unsized tail at the aligned cursor. Some
+                // compilers reject the redundant member qualifier on that array.
+                if (!IsEs && (!runtime || field.Offset != offset))
+                    clauses.Add($"offset = {field.Offset}");
                 if (field.RowMajor) clauses.Add("row_major");
                 string qualifiers = clauses.Count == 0 ? "" : $"layout({string.Join(", ", clauses)}) ";
                 Line(qualifiers + declaration + ";");
