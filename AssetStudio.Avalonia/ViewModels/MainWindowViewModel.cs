@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Threading.Tasks;
@@ -448,6 +448,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             var effectiveProductivityStore = productivityStore ?? workspaceLayout?.Store ?? new WorkspaceProductivityStore();
             LocalizationService = localizationService ?? new LocalizationService(Options.PreferredCulture);
+            Graphics = new GraphicsSettingsViewModel(LocalizationService);
             PreviewSession.ShaderInspection.Configure(_dialogService, LocalizationService);
             Scene3DPreview.AttachEffectsLocalization(LocalizationService);
             KeyboardShortcuts = keyboardShortcuts ?? new KeyboardShortcutRegistry();
@@ -768,6 +769,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public LocalizationService LocalizationService { get; }
 
         public LocalizationViewModel Localization { get; }
+        public GraphicsSettingsViewModel Graphics { get; }
 
         public WorkspaceLayoutViewModel WorkspaceLayout { get; }
 
@@ -3287,6 +3289,7 @@ namespace AssetStudio.Avalonia.ViewModels
             Options.DisplayInfoChanged -= OnOptionsDisplayInfoChanged;
             Options.SpecifyUnityVersionChanged -= OnOptionsSpecifyUnityVersionChanged;
             Options.PreferredCultureChanged -= OnOptionsPreferredCultureChanged;
+            Graphics.Dispose();
             Localization.CulturePreferenceChanged -= OnLocalizationCulturePreferenceChanged;
             WorkspaceLayout.LayoutApplied -= OnWorkspaceLayoutApplied;
             WorkspaceTabs.BeforeActiveTabDeactivating -= OnBeforeWorkspaceTabDeactivating;

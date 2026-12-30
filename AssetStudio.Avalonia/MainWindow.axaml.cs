@@ -551,8 +551,8 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             uiCanvasPreview: null,
             particleSystemPreview: null,
             unreadableFiles: null);
+        GraphicsSettingsDialog.Connect(this, ViewModel, appSettings, compositionRoot.ProjectManagerStore, projectContext, () => _sceneRenderingCoordinator);
         DataContext = ViewModel;
-
         ViewModel.Options.LoadFromSettings(appSettings);
         if (projectContext?.Project != null)
         {

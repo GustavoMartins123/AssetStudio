@@ -84,6 +84,8 @@
                     </MenuItem>
                 </MenuItem>
             <MenuItem Header="{Binding Localization.MenuOptions}">
+                <MenuItem Header="{Binding Graphics.Title}" Command="{Binding Graphics.OpenCommand}"/>
+                <Separator/>
                 <MenuItem x:Name="displayAll" Header="Display all assets" ToggleType="CheckBox" IsChecked="{Binding Options.DisplayAll, Mode=TwoWay}">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_eye}" Width="16" Height="16" />
