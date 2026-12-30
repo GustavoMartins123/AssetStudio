@@ -99,29 +99,13 @@ internal sealed class OpenGlSourceBindings
         _slots.TryGetValue((stage, bank, slot), out var mapping) ? mapping
             : throw new InvalidDataException($"GLSL {stage} {bank} {slot} has no source binding.");
 
-    internal void Validate(GlDispatchTable gl, GlslTargetProfile profile)
+    internal void Validate(OpenGlDesktopProfile profile)
     {
-        const uint maxUniformBlocks = 0x8A2F, maxStorageBlocks = 0x90DD, maxImages = 0x8F38, maxComputeTextures = 0x91BC;
         foreach (var group in _slots.GroupBy(static s => s.Key.Item2))
         {
-            int limit = group.Key switch
-            {
-                "uniform" => gl.GetInteger(maxUniformBlocks),
-                "storage" => gl.GetInteger(maxStorageBlocks),
-                "texture" => gl.GetInteger(GlDispatchTable.GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS),
-                "image" => gl.GetInteger(maxImages),
-                _ => throw new NotSupportedException($"Unknown OpenGL resource bank {group.Key}.")
-            };
-            if (group.Sum(static b => (long)b.Value.Count) > limit)
-                throw new NotSupportedException($"OpenGL {group.Key} binding count exceeds {limit}.");
-            if (group.Key != "texture" || profile.TextureLimits == null) continue;
+            profile.ValidateResources(null, group.Key, group.Sum(static b => (long)b.Value.Count));
             foreach (var stage in group.GroupBy(static b => b.Key.Item1))
-            {
-                int units = stage.Key == DxbcShaderStage.Compute
-                    ? gl.GetInteger(maxComputeTextures) : profile.TextureLimits.ForStage(stage.Key);
-                if (stage.Sum(static b => (long)b.Value.Count) > units)
-                    throw new NotSupportedException($"OpenGL {stage.Key} texture count exceeds {units}.");
-            }
+                profile.ValidateResources(stage.Key, group.Key, stage.Sum(static b => (long)b.Value.Count));
         }
     }
 

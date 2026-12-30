@@ -473,7 +473,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
                 ref nextUniformBinding,
                 ref nextTextureUnit,
                 ref nextStorageBinding,
-                ref nextImageUnit);
+                ref nextImageUnit, out _);
         }
 
         bool writesDepth = false;
@@ -555,7 +555,8 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         uint program,
         IReadOnlyList<GlslUniformBufferBinding> uniformBuffers,
         IReadOnlyList<GlslCombinedSamplerBinding> combinedSamplers,
-        IReadOnlyList<GlslStorageBufferBinding> storageBuffers, bool generated = false)
+        IReadOnlyList<GlslStorageBufferBinding> storageBuffers, bool generated = false,
+        IReadOnlyList<GlslImageBinding>? images = null)
     {
         if (generated)
         {
@@ -584,6 +585,16 @@ internal sealed unsafe class OpenGlPipelineCompiler(
                 else
                     _gl.Uniform1i(loc, sampler.TextureUnit);
             }
+            if (images != null)
+            {
+                // GLSL uniforms default to unit zero when a binding is omitted. Apply
+                // our reflection plan after linking or loading a program binary.
+                foreach (var image in images)
+                {
+                    int loc = _gl.GetUniformLocationUtf8(program, image.GlslName);
+                    if (loc >= 0) _gl.Uniform1i(loc, image.ImageUnit);
+                }
+            }
             foreach (var sb in storageBuffers)
             {
                 if (sb.UsesTextureBuffer)
@@ -600,7 +611,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         {
             _gl.UseProgram(0);
         }
-        if (generated) _gl.CheckError("Assign generated program bindings");
+        if (generated || images is { Count: > 0 }) _gl.CheckError("Assign OpenGL program bindings");
         return bindless?.ToArray();
     }
 
@@ -704,6 +715,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Pipeline);
 
         TranslatedComputeProgram translated;
+        HashSet<int>? readOnlyImages = null;
         if (pipeline.IsNativeGlsl)
         {
             string glslSource = Encoding.UTF8.GetString(pipeline.Desc.NativeCompute!.Bytecode);
@@ -711,7 +723,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
             {
                 throw new System.IO.InvalidDataException("Native GLSL compute shader source is empty.");
             }
-            translated = ReflectNativeGlslCompute(glslSource, _profile);
+            translated = ReflectNativeGlslCompute(glslSource, _profile, out readOnlyImages);
             if (pipeline.Generated != null)
                 translated = pipeline.Generated.Apply(translated);
         }
@@ -775,7 +787,8 @@ internal sealed unsafe class OpenGlPipelineCompiler(
             }
 
             programBindingsInitialized = true;
-            ConfigureProgramBindings(program, translated.UniformBuffers, translated.CombinedSamplers, translated.StorageBuffers, pipeline.Generated != null);
+            ConfigureProgramBindings(program, translated.UniformBuffers, translated.CombinedSamplers,
+                translated.StorageBuffers, pipeline.Generated != null, pipeline.IsNativeGlsl ? translated.Images : null);
             long programBytes = _gl.MeasureProgramBytes(program, fallbackSourceBytes);
 
             if (!loadedFromBinary && _useProgramBinaryDiskCache)
@@ -792,7 +805,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
                 Translated: translated,
                 OutputFormats: uavFormats,
                 ProgramBytes: programBytes,
-                SharedProgram: program);
+                SharedProgram: program) { ReadOnlyImages = readOnlyImages };
             _computeProgramCache.Add(variantKey, compiled);
             long addedBytes = Math.Max(0L, programBytes);
             _cachedProgramBytes = OpenGlMemoryMath.SaturatingAdd(_cachedProgramBytes, addedBytes);
@@ -862,7 +875,8 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         @"(?<prefix>(?:layout\s*\([^)]*\)\s*|\b(?:flat|smooth|noperspective|centroid|sample|highp|mediump|lowp)\b\s+)*)\bout\s+(?<mid>(?:layout\s*\([^)]*\)\s*|\b(?:flat|smooth|noperspective|centroid|sample|highp|mediump|lowp)\b\s+)*)(?:[iu]?vec[234]|float|int|uint)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\[(?<count>\d+)\])?\s*;",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    private static TranslatedComputeProgram ReflectNativeGlslCompute(string glslSource, GlslTargetProfile profile)
+    private static TranslatedComputeProgram ReflectNativeGlslCompute(string glslSource, GlslTargetProfile profile,
+        out HashSet<int>? readOnlyImages)
     {
         string stripped = StripGlslComments(glslSource);
 
@@ -921,7 +935,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
             ref nextUniformBinding,
             ref nextTextureUnit,
             ref nextStorageBinding,
-            ref nextImageUnit);
+            ref nextImageUnit, out readOnlyImages);
 
         return new TranslatedComputeProgram(
             profile,
@@ -984,8 +998,9 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         ref int nextUniformBinding,
         ref int nextTextureUnit,
         ref int nextStorageBinding,
-        ref int nextImageUnit)
+        ref int nextImageUnit, out HashSet<int>? readOnlyImages)
     {
+        readOnlyImages = null;
         var seenUniformBlocks = new HashSet<string>(StringComparer.Ordinal);
         foreach (Match ubMatch in GlslUniformBlockRegex.Matches(stripped))
         {
@@ -1075,7 +1090,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
             string type = resMatch.Groups["type"].Value;
             string quals = $"{prefix} {mid}";
 
-            DxbcReturnType returnType = type[0] switch
+            DxbcReturnType returnType = type.StartsWith("image", StringComparison.Ordinal) ? DxbcReturnType.Float : type[0] switch
             {
                 'i' => DxbcReturnType.SInt,
                 'u' => DxbcReturnType.UInt,
@@ -1101,6 +1116,24 @@ internal sealed unsafe class OpenGlPipelineCompiler(
                 var fmt = ParseGlslImageFormat(layout, returnType, out string explicitFormat);
                 bool isReadOnly = HasGlslQualifierToken(quals, "readonly");
                 bool isWriteOnly = HasGlslQualifierToken(quals, "writeonly");
+                // Access is a property of the unit bound by glBindImageTexture. All
+                // uniforms on that unit must see the union of the declared permissions.
+                for (int i = 0; i < images.Count; i++)
+                {
+                    var other = images[i];
+                    if (other.ImageUnit != imageUnit) continue;
+                    if (other.Dimension != dim || other.ReturnType != returnType || other.Format != fmt ||
+                        other.ExplicitGlslFormat != explicitFormat)
+                        throw new NotSupportedException($"OpenGL image unit {imageUnit} has incompatible declarations for '{other.GlslName}' and '{name}'.");
+                    bool wasReadOnly = readOnlyImages?.Contains(imageUnit) == true;
+                    if (other.IsReadWrite || wasReadOnly != isReadOnly || !isReadOnly && !isWriteOnly)
+                    {
+                        isReadOnly = isWriteOnly = false;
+                        if (!other.IsReadWrite) images[i] = other with { IsReadWrite = true };
+                    }
+                }
+                if (isReadOnly) (readOnlyImages ??= []).Add(imageUnit);
+                else readOnlyImages?.Remove(imageUnit);
                 images.Add(new GlslImageBinding(
                     DxbcUavSlot: imageUnit,
                     ImageUnit: imageUnit,

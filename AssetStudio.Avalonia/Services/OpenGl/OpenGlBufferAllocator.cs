@@ -7,9 +7,13 @@ namespace AssetStudio.Avalonia.Services.OpenGl;
 internal sealed unsafe class OpenGlBufferAllocator(
     GlDispatchTable _gl, GlslTargetProfile _profile, OpenGlResourceTable resources, bool supportsAppend)
 {
+    internal long UploadBytes { get; private set; }
+    internal long StorageReplacements { get; private set; }
+
     public GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0)
     {
         resources.Profiler?.RecordUpload(initialData.Length);
+        UploadBytes += initialData.Length;
         uint target = MapBufferTarget(kind);
         uint usage = mutable ? GlDispatchTable.GL_DYNAMIC_DRAW : GlDispatchTable.GL_STATIC_DRAW;
         long byteSize = initialData.Length;
@@ -141,12 +145,16 @@ internal sealed unsafe class OpenGlBufferAllocator(
 
     public void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data)
     {
-        resources.Profiler?.RecordUpload(data.Length);
         var resource = resources.GetBuffer(buffer);
+        bool sparseConstants = resource.Mutable && resource.Kind == PreviewBufferKind.Constant;
+        int prefix = sparseConstants ? data.LastIndexOfAnyExcept((byte)0) + 1 : data.Length;
+        int uploadBytes = data.Length;
         uint target = MapBufferTarget(resource.Kind);
         uint usage = resource.Mutable ? GlDispatchTable.GL_DYNAMIC_DRAW : GlDispatchTable.GL_STATIC_DRAW;
         long requested = data.Length;
-        long prevLogical = resource.ByteSize;
+        long prevLogical = sparseConstants
+            ? Math.Max(resource.ByteSize, resource.ConstantPrefixBytes)
+            : resource.ByteSize;
         long capacity = Math.Max(resource.ByteSize, resource.AllocatedCapacityBytes);
 
         if (requested > capacity)
@@ -223,6 +231,7 @@ internal sealed unsafe class OpenGlBufferAllocator(
                             resource.PeakRecentUsedBytes = requested;
                             replacement = 0;
                             shrank = true;
+                            StorageReplacements++;
                             resources.DeferRawBuffer(oldBuffer, capacity);
                         }
                         catch
@@ -255,14 +264,18 @@ internal sealed unsafe class OpenGlBufferAllocator(
 
             if (!shrank)
             {
+                // Full instance arrays often end in unused zeroed entries. Cover the
+                // previous prefix too so shortening a batch clears every old value.
+                if (sparseConstants)
+                    uploadBytes = (int)Math.Min(data.Length, Math.Max(prefix, resource.ConstantPrefixBytes));
                 _gl.BindBuffer(target, resource.GlBuffer);
                 try
                 {
-                    if (!data.IsEmpty)
+                    if (uploadBytes != 0)
                     {
                         fixed (byte* ptr = data)
                         {
-                            _gl.BufferSubData(target, 0, (nint)requested, ptr);
+                            _gl.BufferSubData(target, 0, uploadBytes, ptr);
                         }
                     }
                     if (resource.Kind == PreviewBufferKind.Constant && requested < prevLogical)
@@ -279,7 +292,16 @@ internal sealed unsafe class OpenGlBufferAllocator(
             resource.ByteSize = requested;
         }
 
-        resource.ConstantReadbackCache = null;
+        resource.ConstantPrefixBytes = prefix;
+        resources.Profiler?.RecordUpload(uploadBytes);
+        UploadBytes += uploadBytes;
+
+        // Stride-zero vertex streams are consumed as generic attributes. Once a
+        // stream has been read, the next CPU update can refresh it without a GL readback.
+        if (resource.ConstantReadbackCache is { } cached && cached.Length == data.Length)
+            data.CopyTo(cached);
+        else
+            resource.ConstantReadbackCache = null;
 
         if (resource.CpuShadow != null || (!_profile.SupportsComputeShaders && resource.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource))
         {
@@ -364,7 +386,10 @@ internal sealed unsafe class OpenGlBufferAllocator(
         resource.ByteSize = requested;
         resource.ConsecutiveUndersizedUpdates = 0;
         resource.PeakRecentUsedBytes = requested;
-        resources.GlBufferInvalidatedCallback?.Invoke(resource.GlBuffer);
+        StorageReplacements++;
+        // Redefining a store leaves the buffer name captured by existing VAOs intact.
+        if (resource.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource)
+            resources.GlBufferInvalidatedCallback?.Invoke(resource.GlBuffer);
     }
 
     public nint MapDynamicBuffer(GpuBufferHandle buffer, bool noOverwrite = false)
@@ -387,7 +412,10 @@ internal sealed unsafe class OpenGlBufferAllocator(
                 // Queued draws can finish reading the previous store when the ring wraps.
                 _gl.BufferData(target, (nint)orphanBytes, null, GlDispatchTable.GL_DYNAMIC_DRAW);
                 _gl.CheckError("MapDynamicBuffer orphan", orphanBytes);
-                resources.GlBufferInvalidatedCallback?.Invoke(resource.GlBuffer);
+                resource.CpuShadow = null;
+                resource.ConstantReadbackCache = null;
+                resource.ConstantPrefixBytes = orphanBytes;
+                StorageReplacements++;
             }
             const uint flags = GlDispatchTable.GL_MAP_WRITE_BIT | GlDispatchTable.GL_MAP_UNSYNCHRONIZED_BIT;
             mapped = _gl.MapBufferRange(target, 0, (nint)mapBytes, flags);
@@ -398,9 +426,11 @@ internal sealed unsafe class OpenGlBufferAllocator(
         }
         if (mapped == null)
         {
+            _gl.CheckError("MapDynamicBuffer", mapBytes);
             throw new InvalidOperationException("OpenGL glMapBufferRange returned a null pointer.");
         }
         // A mapped write bypasses UpdateBuffer. Only CPU readers need a fresh copy.
+        resource.ConstantPrefixBytes = Math.Max(resource.ConstantPrefixBytes, mapBytes);
         resource.CpuShadow = null;
         resource.ConstantReadbackCache = null;
         return (nint)mapped;
@@ -583,7 +613,8 @@ internal sealed unsafe class OpenGlBufferAllocator(
     private uint MapBufferTarget(PreviewBufferKind kind) => kind switch
     {
         PreviewBufferKind.Vertex => GlDispatchTable.GL_ARRAY_BUFFER,
-        PreviewBufferKind.Index or PreviewBufferKind.Index16 => GlDispatchTable.GL_ELEMENT_ARRAY_BUFFER,
+        // GL_ELEMENT_ARRAY_BUFFER changes the current VAO and requires one in core contexts.
+        PreviewBufferKind.Index or PreviewBufferKind.Index16 => GlDispatchTable.GL_COPY_WRITE_BUFFER,
         PreviewBufferKind.Constant => GlDispatchTable.GL_UNIFORM_BUFFER,
         PreviewBufferKind.StructuredShaderResource => _profile.SupportsShaderStorageBuffers
             ? GlDispatchTable.GL_SHADER_STORAGE_BUFFER

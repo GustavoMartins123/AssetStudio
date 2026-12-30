@@ -106,6 +106,7 @@ internal sealed class GlBufferResource
         CpuShadow = cpuShadow;
         Category = category ?? OpenGlMemoryCategoryInference.InferBufferCategory(kind);
         PeakRecentUsedBytes = byteSize;
+        ConstantPrefixBytes = byteSize;
     }
 
     internal uint GlBuffer { get; set; }
@@ -118,6 +119,8 @@ internal sealed class GlBufferResource
     internal GpuMemoryCategory Category { get; set; }
     internal int ConsecutiveUndersizedUpdates { get; set; }
     internal long PeakRecentUsedBytes { get; set; }
+    // Bytes at and past this offset are known zero in a mutable constant store.
+    internal long ConstantPrefixBytes { get; set; }
     internal byte[]? CpuShadow { get; set; }
     internal byte[]? ConstantReadbackCache { get; set; }
 }
@@ -265,6 +268,14 @@ internal sealed record GlCompiledComputeVariant(
     uint SharedProgram = 0u)
 {
     internal uint EffectiveProgram => SharedProgram != 0u ? SharedProgram : Program;
+
+    // Native GLSL permits readonly images in the image unit namespace. DXBC UAVs
+    // already distinguish read/write from write-only and have no such units.
+    internal HashSet<int>? ReadOnlyImages { get; init; }
+
+    internal uint ImageAccess(GlslImageBinding binding) => ReadOnlyImages?.Contains(binding.ImageUnit) == true
+        ? GlDispatchTable.GL_READ_ONLY
+        : binding.IsReadWrite ? GlDispatchTable.GL_READ_WRITE : GlDispatchTable.GL_WRITE_ONLY;
 }
 
 internal sealed class GlComputePipelineResource
