@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -399,6 +399,8 @@ internal sealed record ShaderPreviewScene(
     IReadOnlyDictionary<string, ShaderPreviewTexture> Textures, IReadOnlyList<string> UnusedMaterialKeywords,
     BuiltInLightingPass LightingPass, ImageEffectPass? ImageEffect, IReadOnlySet<string> CameraTextures)
 {
+    internal IReadOnlyList<PreviewSpecializationConstantOverride>? PreviewOverrides { get; init; }
+    internal LegacyShaderPreviewPass? OverridePass { get; init; }
     internal NoisePreviewSettings? NoiseSettings { get; init; }
     internal HdrpLitPreview? HdrpLitPreview { get; init; }
     internal bool SerializedShader { get; init; }

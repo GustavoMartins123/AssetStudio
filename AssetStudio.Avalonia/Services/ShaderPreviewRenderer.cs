@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
@@ -774,7 +774,8 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                     uiElements, explicitOutputCount, draw.Output?.Format, draw.AdditionalOutputs, draw.ColorTargetBlends);
                 if (!_passes.TryGetValue(passKey, out var gpu))
                 {
-                    PreviewSpirv.ValidatePass(pass);
+                    var overrides = ReferenceEquals(_scene.OverridePass, pass) ? _scene.PreviewOverrides : null;
+                    PreviewSpirv.ValidatePass(pass, overrides);
                     ValidateStage(pass.Vertex, ShaderPreviewProgramKind.Vertex, draw);
                     ValidateStage(pass.Fragment, ShaderPreviewProgramKind.Pixel, draw);
                     if (outputArraySize > 1)
@@ -792,13 +793,13 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                     ValidateTessellationStage(pass.Hull, ShaderPreviewProgramKind.Hull, draw);
                     ValidateTessellationStage(pass.Domain, ShaderPreviewProgramKind.Domain, draw);
 
-                    var attributes = ExtractVertexAttributes(pass.Vertex, usesSecondaryUv, uiElements);
+                    var attributes = ExtractVertexAttributes(pass.Vertex, usesSecondaryUv, uiElements, overrides);
                     if (draw.ProceduralVertexCount != 0 && (attributes.Length != 0 || pass.Hull != null || pass.Geometry != null))
                     {
                         throw new NotSupportedException("The procedural preview draw requires a vertex-ID triangle list.");
                     }
 
-                    int pixelColorTargets = CountPixelColorTargets(pass.Fragment);
+                    int pixelColorTargets = CountPixelColorTargets(pass.Fragment, overrides);
                     int effectiveColorTargets = Math.Max(pixelColorTargets, temporal ? 2 : explicitOutputCount);
                     bool depthOnly = IsSpirV(pass.Fragment.Bytecode) && effectiveColorTargets == 0;
                     if (!depthOnly)
@@ -843,7 +844,8 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                         DepthBlitSamples: checked((int)_scene.DepthBlitSamples),
                         ColorTargetCount: effectiveColorTargets,
                         ColorTargetFormats: targetFormats,
-                        ColorTargetBlends: draw.ColorTargetBlends));
+                        ColorTargetBlends: draw.ColorTargetBlends,
+                        SpecializationConstants: overrides));
 
                     GpuGraphicsPipelineHandle depthBlitPipeline = default;
                     try
@@ -868,7 +870,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                                 Multisampled: _scene.DepthBlitSamples > 1,
                                 DepthOnly: true,
                                 IsDepthBlit: true,
-                                DepthBlitSamples: checked((int)_scene.DepthBlitSamples)));
+                                DepthBlitSamples: checked((int)_scene.DepthBlitSamples), SpecializationConstants: overrides));
                         }
 
                         gpu = new GpuPass(pipeline, depthBlitPipeline, pass.Hull != null, attributes.Length != 0,
@@ -1031,7 +1033,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 if (!_computeShaders.TryGetValue(kernel, out var pipeline))
                 {
                     ValidateStage(kernel.Stage, kind, dispatch);
-                    pipeline = _device.CreateComputePipeline(new PreviewComputePipelineDesc(kernel));
+                    pipeline = _device.CreateComputePipeline(new PreviewComputePipelineDesc(kernel, SpecializationConstants: _scene.PreviewOverrides));
                     _computeShaders.Add(kernel, pipeline);
                 }
                 _device.ClearBindings();
@@ -1662,12 +1664,12 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         return 0;
     }
 
-    internal static int CountPixelColorTargets(ShaderPreviewStage stage)
+    internal static int CountPixelColorTargets(ShaderPreviewStage stage, IReadOnlyList<PreviewSpecializationConstantOverride>? overrides = null)
     {
         var bytecode = stage.Bytecode;
         if (IsSpirV(bytecode))
         {
-            return PreviewSpirv.Attachments(PreviewSpirv.Resolve(stage, ShaderPreviewProgramKind.Pixel).Interface).Extent;
+            return PreviewSpirv.Attachments(PreviewSpirv.Resolve(stage, ShaderPreviewProgramKind.Pixel, overrides).Interface).Extent;
         }
         var signature = FindChunk(bytecode, "OSGN"u8);
         int outputs = ReadSignatureCount(signature);
@@ -1787,11 +1789,13 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         byte[] bytecode = stage.Bytecode;
         if (IsSpirV(bytecode))
         {
-            var info = PreviewSpirv.Resolve(stage, kind).Interface;
+            var values = operation is ShaderPreviewDraw current && !ReferenceEquals(current.Pass, _scene.OverridePass)
+                ? null : _scene.PreviewOverrides;
+            var info = PreviewSpirv.Resolve(stage, kind, values).Interface;
             if (stage.StructuredBuffers.Length > 0)
                 _stageStructuredDecls[(stage, kind)] = SceneStructuredBufferReflection.ExtractStructuredBufferStrides(info);
             if (!_device.Capabilities.SupportsNativeSpirV &&
-                !(_device.TranslatesSpirvGraphics && kind is ShaderPreviewProgramKind.Vertex or ShaderPreviewProgramKind.Pixel))
+                !(kind == ShaderPreviewProgramKind.Compute ? _device.TranslatesSpirvCompute : _device.TranslatesSpirvGraphics))
                 throw new NotSupportedException($"The selected device cannot execute SPIR-V {kind}.");
             if (kind == ShaderPreviewProgramKind.Pixel)
             {
@@ -2120,9 +2124,10 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         _ => throw new InvalidDataException($"Unsupported DXBC texture dimension '{dimension}'.")
     };
 
-    internal static PreviewVertexAttribute[] ExtractVertexAttributes(ShaderPreviewStage stage, bool usesSecondaryUv, bool uiElements) =>
+    internal static PreviewVertexAttribute[] ExtractVertexAttributes(ShaderPreviewStage stage, bool usesSecondaryUv, bool uiElements,
+        IReadOnlyList<PreviewSpecializationConstantOverride>? overrides = null) =>
         IsSpirV(stage.Bytecode)
-            ? PreviewSpirv.Attributes(PreviewSpirv.Resolve(stage, ShaderPreviewProgramKind.Vertex).Interface,
+            ? PreviewSpirv.Attributes(PreviewSpirv.Resolve(stage, ShaderPreviewProgramKind.Vertex, overrides).Interface,
                 stage.VertexChannels, usesSecondaryUv, uiElements)
             : ExtractVertexAttributes(stage.Bytecode, usesSecondaryUv, uiElements);
 
