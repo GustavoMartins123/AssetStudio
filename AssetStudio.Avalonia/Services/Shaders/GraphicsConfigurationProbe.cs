@@ -8,7 +8,10 @@ using AssetStudio.Avalonia.Services.Vulkan;
 namespace AssetStudio.Avalonia.Services;
 
 internal sealed record GraphicsProbeResult(ShaderPreviewBackendKind Backend, string Adapter, string Api,
-    string Profile, PreviewDeviceCapabilities Capabilities, byte[] Pixels, int Size);
+    string Profile, PreviewDeviceCapabilities Capabilities, byte[] Pixels, int Size)
+{
+    internal OpenGlDesktopProfile? OpenGl { get; init; }
+}
 
 internal static class GraphicsConfigurationProbe
 {
@@ -46,7 +49,9 @@ internal static class GraphicsConfigurationProbe
             _ => device.BackendName
         };
         if (translate && !device.TranslatesSpirvGraphics)
-            throw new NotSupportedException($"{device.BackendName} cannot execute translated graphics.");
+            throw new NotSupportedException(device is OpenGlPreviewDevice
+                ? $"{device.BackendName} requires OpenGL 4.5, GLSL 4.50 and zero-to-one clip control for generated graphics."
+                : $"{device.BackendName} cannot execute translated graphics.");
         var desc = Program(backend, translate, out var profile);
         cancellation.ThrowIfCancellationRequested();
         var pipeline = device.CreateGraphicsPipeline(desc);
@@ -62,7 +67,10 @@ internal static class GraphicsConfigurationProbe
         var pixels = device.ReadPixels(target, Size, Size, PreviewTextureFormat.Rgba8Unorm);
         cancellation.ThrowIfCancellationRequested();
         Verify(pixels);
-        return new(backend, adapter, device.BackendName, profile, device.Capabilities, pixels, Size);
+        return new(backend, adapter, device.BackendName, profile, device.Capabilities, pixels, Size)
+        {
+            OpenGl = (device as OpenGlPreviewDevice)?.ContextCapabilities.Profile
+        };
     }
 
     internal static void Verify(ReadOnlySpan<byte> pixels)

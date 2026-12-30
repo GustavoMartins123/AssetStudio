@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.ProjectStorage;
 
@@ -30,6 +31,7 @@ public sealed class GraphicsSettingsViewModel : ViewModelBase, IDisposable
     internal Func<ShaderPreviewBackendKind, CancellationToken, Task>? ApplySceneAsync { get; set; }
     internal Action? RestoreScene { get; set; }
     internal Func<SceneShaderRoutes?>? GetSceneRoutes { get; set; }
+    internal Func<(OpenGlDesktopProfile Profile, Scene3DShaderPresentationPath Path, long Frames)?>? GetSceneOpenGl { get; set; }
     internal event Action? CloseRequested;
     private int _cause;
     public bool HasScene => GetSceneRoutes?.Invoke() != null;
@@ -43,7 +45,11 @@ public sealed class GraphicsSettingsViewModel : ViewModelBase, IDisposable
             if (GetSceneRoutes?.Invoke() is not { } routes) return "";
             var counts = routes.Counts;
             int[] totals = [counts.NotDrawn, counts.Direct, counts.Translated, counts.Approximate, counts.Rejected, counts.Unconfirmed];
-            return L("Cena · desenhos preparados", "Scene · prepared draws") + Environment.NewLine +
+            string presentation = GetSceneOpenGl?.Invoke() is { } gl
+                ? $"{DescribeContext(gl.Profile)}\n{L("Apresentação da cena", "Scene presentation")} · {gl.Path} · " +
+                    (gl.Frames == 0 ? L("aguardando imagem", "awaiting frame") : $"{gl.Frames} {L("quadros", "frames")}") + Environment.NewLine
+                : "";
+            return presentation + L("Cena · desenhos preparados", "Scene · prepared draws") + Environment.NewLine +
                 string.Join(" · ", Causes.Select((label, i) => $"{label} {totals[i]}"));
         }
     }
@@ -141,8 +147,18 @@ public sealed class GraphicsSettingsViewModel : ViewModelBase, IDisposable
         _ => kind.ToString()!
     };
 
-    private string Describe(GraphicsProbeResult result) =>
-        $"{result.Api} · {result.Adapter} · {(result.Capabilities.IsSoftwareRenderer ? "Software" : "Hardware")} · {result.Profile}";
+    private string Describe(GraphicsProbeResult result) => result.OpenGl is { } gl
+        ? $"{DescribeContext(gl)}\n{L("Teste", "Probe")} · {result.Profile}"
+        : $"{result.Api} · {result.Adapter} · {(result.Capabilities.IsSoftwareRenderer ? "Software" : "Hardware")} · {result.Profile}";
+
+    private string DescribeContext(OpenGlDesktopProfile gl)
+    {
+        string translation = gl.GeneratedGraphics ? L("disponível", "available") : L("requer OpenGL 4.5, GLSL 4.50 e clip control", "requires OpenGL 4.5, GLSL 4.50 and clip control");
+        string compute = gl.NativeCompute ? L("disponível", "available") : L("indisponível", "unavailable");
+        return $"{gl.Renderer} · {(gl.IsSoftware ? "Software" : "Hardware")}\n" +
+            $"{gl.Api} · OpenGL {gl.Major}.{gl.Minor} {gl.ContextProfile} · GLSL {gl.ShadingLanguage}\n" +
+            $"SPIR-V → GLSL · {translation} · {L("Compute nativo", "Native compute")} · {compute}";
+    }
 
     internal void Configure(AppSettings settings, Action<GraphicsPreferences> persist, Action refresh)
     {
@@ -276,6 +292,7 @@ public sealed class GraphicsSettingsViewModel : ViewModelBase, IDisposable
         PresentAsync = null;
         ValidatePreviewAsync = null;
         GetSceneRoutes = null;
+        GetSceneOpenGl = null;
         _persist = null;
         _refresh = null;
     }

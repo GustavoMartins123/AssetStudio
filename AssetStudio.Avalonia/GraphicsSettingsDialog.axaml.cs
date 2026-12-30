@@ -31,6 +31,13 @@ public sealed partial class GraphicsSettingsDialog : Window
             scene()?.ApplyGraphicsConfigurationAsync(backend, token) ?? Task.CompletedTask;
         model.RestoreScene = () => scene()?.ChangeGraphicsConfiguration();
         model.GetSceneRoutes = () => scene()?.State.Snapshot != null ? scene()?.State.Routes : null;
+        model.GetSceneOpenGl = () =>
+        {
+            if (scene()?.State.Worker is not { } worker || worker.OpenGlCapabilities?.Profile is not { } profile)
+                return null;
+            var stats = worker.CapturePresentationStats();
+            return (profile, stats.Path, stats.ZeroCopyFrames + stats.ReadbackFramesPresented);
+        };
         model.ShowDialogAsync = () =>
         {
             var dialog = new GraphicsSettingsDialog { DataContext = model };
