@@ -584,7 +584,7 @@ internal sealed partial class ShaderPreviewRenderer
                         {
                             hdrpDistortionPass = CompileCameraPass(distortionDraw, depthOnly: false, targetFormatsOverride: HdrpDistortionFormats, deferPipelineCreation: true);
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             hdrpDistortionPass = null;
                         }
@@ -597,7 +597,7 @@ internal sealed partial class ShaderPreviewRenderer
                         {
                             hdrpDecalBufferDepthPass = CompileCameraPass(decalDepthDraw, depthOnly: false, targetFormatsOverride: HdrpDecalPrepassFormats, forceColorWriteMask: true, deferPipelineCreation: true);
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             hdrpDecalBufferDepthPass = null;
                         }
@@ -608,7 +608,7 @@ internal sealed partial class ShaderPreviewRenderer
                         {
                             hdrpDecalEmissivePass = CompileCameraPass(decalEmissiveDraw, depthOnly: false, targetFormatsOverride: null, clearTargetFormats: true, deferPipelineCreation: true);
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             hdrpDecalEmissivePass = null;
                         }
@@ -619,7 +619,7 @@ internal sealed partial class ShaderPreviewRenderer
                         {
                             hdrpTransparentBackfacePass = CompileCameraPass(transBackDraw, depthOnly: false, targetFormatsOverride: null, clearTargetFormats: true, deferPipelineCreation: true);
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             hdrpTransparentBackfacePass = null;
                         }
@@ -630,7 +630,7 @@ internal sealed partial class ShaderPreviewRenderer
                         {
                             hdrpTransparentDepthPrepassPass = CompileCameraPass(transDepthPreDraw, depthOnly: true, deferPipelineCreation: true);
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             hdrpTransparentDepthPrepassPass = null;
                         }
@@ -641,7 +641,7 @@ internal sealed partial class ShaderPreviewRenderer
                         {
                             hdrpTransparentDepthPostpassPass = CompileCameraPass(transDepthPostDraw, depthOnly: true, deferPipelineCreation: true);
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             hdrpTransparentDepthPostpassPass = null;
                         }
@@ -652,7 +652,7 @@ internal sealed partial class ShaderPreviewRenderer
                         {
                             hdrpMotionVectorsPass = CompileCameraPass(motionVecDraw, depthOnly: false, targetFormatsOverride: HdrpMotionVectorsFormats, deferPipelineCreation: true);
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             hdrpMotionVectorsPass = null;
                         }
@@ -669,7 +669,7 @@ internal sealed partial class ShaderPreviewRenderer
                                 : UrpDepthNormalsFormats;
                             urpDepthNormalsPass = CompileCameraPass(urpDepthNormalsDraw, depthOnly: false, targetFormatsOverride: dnFormats, deferPipelineCreation: true);
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             urpDepthNormalsPass = null;
                             urpDepthNormalsWritesRenderingLayers = false;
@@ -684,7 +684,7 @@ internal sealed partial class ShaderPreviewRenderer
                                 var compiledAdd = CompileCameraPass(deferredAddDraws[dai], depthOnly: false, clearTargetFormats: true, deferPipelineCreation: true);
                                 (postDeferredAddPasses ??= []).Add(compiledAdd);
                             }
-                            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                            catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                             {
                                 Logger.Warning($"URP deferred add pass '{deferredAddDraws[dai].Pass.PassName}' skipped: {ex.Message}");
                             }
@@ -696,7 +696,7 @@ internal sealed partial class ShaderPreviewRenderer
                         {
                             urpDecalEmissivePass = CompileCameraPass(urpDecalEmissiveDraw, depthOnly: false, targetFormatsOverride: null, clearTargetFormats: true, deferPipelineCreation: true);
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             urpDecalEmissivePass = null;
                         }
@@ -965,7 +965,7 @@ internal sealed partial class ShaderPreviewRenderer
                             shadowCasterFrameValues = scFrameValues;
                             ownedConstantBuffers.AddRange(shadowCbs);
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             foreach (var cb in shadowCbs) ReleaseBuffer(cb);
                             shadowCasterPass = null;
@@ -1060,7 +1060,7 @@ internal sealed partial class ShaderPreviewRenderer
                             ownedConstantBuffers.AddRange(addCbs);
                             return compiledAdd;
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             foreach (var cb in addCbs) ReleaseBuffer(cb);
                             return null;
@@ -1106,7 +1106,7 @@ internal sealed partial class ShaderPreviewRenderer
                             ownedConstantBuffers.AddRange(scCbs);
                             return compiled;
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             foreach (var cb in scCbs) ReleaseBuffer(cb);
                             return null;
@@ -1154,7 +1154,7 @@ internal sealed partial class ShaderPreviewRenderer
                         {
                             depthOnlyPass = CompileCameraPass(rawDepthOnlyDraw, depthOnly: true, trackScreenSpaceShadow: false);
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             depthOnlyPass = null;
                         }
@@ -1165,7 +1165,7 @@ internal sealed partial class ShaderPreviewRenderer
                         {
                             depthNormalsPass = CompileCameraPass(rawDepthNormalsDraw, depthOnly: false, targetFormatsOverride: UrpDepthNormalsFormats, deferPipelineCreation: true, trackScreenSpaceShadow: false);
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             depthNormalsPass = null;
                         }
@@ -1821,7 +1821,7 @@ internal sealed partial class ShaderPreviewRenderer
                         _ = GetOpaquePipeline(pass.Operation.Pass, pass.Gpu, frontCounterClockwise: true, layout);
                     }
                 }
-                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                 {
                 }
             }
@@ -1832,7 +1832,7 @@ internal sealed partial class ShaderPreviewRenderer
                 {
                     _ = GetForwardAddPipeline(pass.Operation.Pass, pass.Gpu, frontCounterClockwise: true, layout);
                 }
-                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                 {
                 }
             }
@@ -1843,7 +1843,7 @@ internal sealed partial class ShaderPreviewRenderer
                 {
                     _ = GetDepthOnlyPipeline(pass.Operation.Pass, pass.Gpu, frontCounterClockwise: true, layout);
                 }
-                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                 {
                 }
             }

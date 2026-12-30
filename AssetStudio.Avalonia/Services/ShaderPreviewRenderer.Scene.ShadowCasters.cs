@@ -203,7 +203,7 @@ internal sealed partial class ShaderPreviewRenderer
                                 idx += batchCount - 1;
                                 continue;
                             }
-                            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                            catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                             {
                                 bindState = default;
                                 lastFallbackAlphaTex = default;
@@ -315,7 +315,7 @@ internal sealed partial class ShaderPreviewRenderer
                                 passFrameId, countAsDirShadowDraw, rebindPerDrawCbSlot, ref bindState, ref lastFallbackAlphaTex);
                         }
                     }
-                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                     {
                         bindState = default;
                         lastFallbackAlphaTex = default;
@@ -542,7 +542,7 @@ internal sealed partial class ShaderPreviewRenderer
                                 lightView, lightProjRev, frameCtx.Eye, viewportWidth, viewportHeight,
                                 frameCtx.Time, frameCtx.DeltaTime, passFrameId, frameCtx);
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             if (isVulkanMdiBatch)
                             {
@@ -842,7 +842,7 @@ internal sealed partial class ShaderPreviewRenderer
                         }
                         drewReal = true;
                     }
-                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                     {
                         bindState = default;
                         lastFallbackAlphaTex = default;
@@ -995,7 +995,7 @@ internal sealed partial class ShaderPreviewRenderer
                     if (countAsDirShadowDraw) LastFrameDirShadowDrawCount++;
                     LastFrameDrawCallCount++;
                 }
-                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                 {
                     bindState = default;
                     lastFallbackAlphaTex = default;

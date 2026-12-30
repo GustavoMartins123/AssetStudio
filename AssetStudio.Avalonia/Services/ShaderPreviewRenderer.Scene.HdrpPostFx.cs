@@ -158,7 +158,7 @@ internal sealed partial class ShaderPreviewRenderer
                     rendered.Add(item.ItemIndex);
                     anyDrawn = true;
                 }
-                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                 {
                     bindState = default;
                     bindState.LastLightmapIndex = int.MinValue;

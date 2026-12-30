@@ -278,7 +278,7 @@ internal sealed partial class ShaderPreviewRenderer
                             ci += batchCount - 1;
                             continue;
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                         {
                             bindState = default;
                             bindState.LastLightmapIndex = int.MinValue;
@@ -313,7 +313,7 @@ internal sealed partial class ShaderPreviewRenderer
                         drawSeq: drawSeq,
                         depthOnly: !useWdb);
                 }
-                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                 {
                     bindState = default;
                     bindState.LastLightmapIndex = int.MinValue;
@@ -375,7 +375,7 @@ internal sealed partial class ShaderPreviewRenderer
                         drawSeq: drawSeq,
                         depthOnly: false);
                 }
-                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                 {
                     bindState = default;
                     bindState.LastLightmapIndex = int.MinValue;
@@ -454,7 +454,7 @@ internal sealed partial class ShaderPreviewRenderer
                             drawSeq: drawSeq,
                             depthOnly: false);
                     }
-                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                     {
                         bindState = default;
                         bindState.LastLightmapIndex = int.MinValue;
@@ -504,7 +504,7 @@ internal sealed partial class ShaderPreviewRenderer
                             drawSeq: drawSeq,
                             depthOnly: false);
                     }
-                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                     {
                         bindState = default;
                         bindState.LastLightmapIndex = int.MinValue;

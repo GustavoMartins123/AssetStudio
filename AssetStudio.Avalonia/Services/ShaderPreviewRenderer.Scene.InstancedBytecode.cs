@@ -126,7 +126,7 @@ internal sealed partial class ShaderPreviewRenderer
                     HasScalarBuiltInVertexLights = analysis.HasScalarBuiltInVertexLights
                 };
             }
-            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+            catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
             {
                 foreach (var cb in instCbs) ReleaseBuffer(cb);
                 return null;

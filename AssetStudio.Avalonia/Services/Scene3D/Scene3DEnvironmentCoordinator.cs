@@ -1498,6 +1498,7 @@ internal sealed class Scene3DEnvironmentCoordinator
 
     public static bool IsFatalShaderDeviceException(Exception ex)
     {
+        if (SceneRenderFailure.FindDeviceError(ex) != null) return true;
         for (Exception? current = ex; current != null; current = current.InnerException)
         {
             if (current is Scene3DShaderDeviceInitializationException

@@ -838,7 +838,7 @@ internal sealed partial class ShaderPreviewRenderer
                         DrawRealObject(_hdrpMotionVectorsTexture, mat, mvPass, in mesh, ref matrixCache, ref bindState,
                             frameCtx, ref drawCtx, useOverlayTransparentBlend: false, rebindPerDrawCbSlot, drawSeq: ++_drawSeq, depthOnly: false);
                     }
-                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                     {
                         bindState = default;
                         bindState.LastLightmapIndex = int.MinValue;
@@ -900,7 +900,7 @@ internal sealed partial class ShaderPreviewRenderer
                         rendered.Add(item.ItemIndex);
                     }
                 }
-                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                 {
                     bindState = default;
                     bindState.LastLightmapIndex = int.MinValue;
@@ -1054,7 +1054,7 @@ internal sealed partial class ShaderPreviewRenderer
                         }
                     }
                 }
-                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                catch (Exception ex) when (SceneRenderFailure.IsPassError(ex))
                 {
                     if (_warnedPassErrors.Add((entry.MaterialKey, $"CustomPass_{injectionPoint}_{entry.OrderIndex}")))
                     {
