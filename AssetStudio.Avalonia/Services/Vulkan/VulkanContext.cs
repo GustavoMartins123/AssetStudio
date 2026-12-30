@@ -24,8 +24,17 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     private readonly nint _device;
     private readonly nint _queue;
     private readonly uint _queueFamilyIndex;
+    private readonly nint _asyncComputeQueue;
+    private readonly uint _asyncComputeQueueFamilyIndex;
+    private readonly nint _transferQueue;
+    private readonly uint _transferQueueFamilyIndex;
     private readonly ulong _commandPool;
     private readonly nint[] _commandBuffers;
+    private readonly ulong[] _slotCommandPools;
+    private readonly nint[] _slotCommandBuffers;
+    private readonly ulong[] _transferCommandPools;
+    private readonly nint[] _transferCommandBuffers;
+    private readonly ulong _asyncComputeCommandPool;
     private readonly ulong[] _submitFences;
     private readonly bool[] _slotInFlight = new bool[CommandRingSlots];
     private readonly ulong[] _slotBatchSeq = new ulong[CommandRingSlots];
@@ -62,16 +71,56 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     internal nint Device => _device;
     internal nint Queue => _queue;
     internal uint QueueFamilyIndex => _queueFamilyIndex;
+    internal nint AsyncComputeQueue => _asyncComputeQueue;
+    internal uint AsyncComputeQueueFamilyIndex => _asyncComputeQueueFamilyIndex;
+    internal nint TransferQueue => _transferQueue;
+    internal uint TransferQueueFamilyIndex => _transferQueueFamilyIndex;
+    internal bool HasDedicatedTransferQueue => _transferQueue != 0;
+    internal ulong AsyncComputeCommandPool => _asyncComputeCommandPool;
     internal uint TimestampValidBits { get; init; }
+
+    internal ulong GetCommandPool(int slot) => _slotCommandPools[slot];
+    internal nint GetSlotCommandBuffer(int slot) => _slotCommandBuffers[slot];
+
+    internal void ResetSlotCommandPool(int slot)
+    {
+        ulong pool = _slotCommandPools[slot];
+        if (pool != 0)
+        {
+            CheckResult(_dev.ResetCommandPool(_device, pool, 0), "vkResetCommandPool(slot)");
+        }
+    }
+
+    internal ulong GetTransferCommandPool(int slot) => _transferCommandPools[slot];
+    internal nint GetTransferCommandBuffer(int slot) => _transferCommandBuffers[slot];
+
+    internal void ResetTransferCommandPool(int slot)
+    {
+        ulong pool = _transferCommandPools[slot];
+        if (pool != 0)
+        {
+            CheckResult(_dev.ResetCommandPool(_device, pool, 0), "vkResetCommandPool(transfer)");
+        }
+    }
     internal GpuFrameProfiler? ActiveProfiler { get; set; }
     internal ulong PipelineCache => _pipelineCache;
     internal PersistentShaderDiskCache? PipelineDiskCache => _pipelineDiskCache;
     internal IShaderArtifactShareHub? PipelineDiskHub => _pipelineDiskHub;
-    internal bool IsPipelineCacheDirty => Volatile.Read(ref _pipelineCacheDirty) != 0;
-    internal void MarkPipelineCacheDirty() => Volatile.Write(ref _pipelineCacheDirty, 1);
-    internal int TrimEmptyMemorySlabs() => _memoryAllocator.TrimEmptySlabs(includeLastSlab: true);
-    internal (int FreedCount, long ReclaimedBytes) TrimEmptyMemorySlabsWithBytes(bool includeLastSlab = true) =>
-        _memoryAllocator.TrimEmptySlabsWithBytes(includeLastSlab);
+    internal bool IsPipelineCacheDirty => IsPipelineCacheDirtyCore();
+    internal void MarkPipelineCacheDirty() => MarkPipelineCacheDirtyCore();
+    internal int TrimEmptyMemorySlabs()
+    {
+        int freed = _memoryAllocator.TrimEmptySlabs(includeLastSlab: true);
+        InvalidateHeapBudgetCache();
+        return freed;
+    }
+
+    internal (int FreedCount, long ReclaimedBytes) TrimEmptyMemorySlabsWithBytes(bool includeLastSlab = true)
+    {
+        var result = _memoryAllocator.TrimEmptySlabsWithBytes(includeLastSlab);
+        InvalidateHeapBudgetCache();
+        return result;
+    }
     internal long AllocatedMemoryBytes => _memoryAllocator.TotalAllocatedBytes;
     internal VkPhysicalDeviceMemoryProperties MemoryProperties => _memoryProperties;
     internal VkPhysicalDeviceLimits Limits => _limits;
@@ -115,7 +164,16 @@ internal sealed unsafe partial class VulkanContext : IDisposable
         bool ownsPipelineDiskCache = false,
         string? pipelineCacheBlobName = null,
         ShaderContentDigest pipelineCacheStampDigest = default,
-        IShaderArtifactShareHub? pipelineDiskHub = null)
+        IShaderArtifactShareHub? pipelineDiskHub = null,
+        nint asyncComputeQueue = 0,
+        uint asyncComputeQueueFamilyIndex = 0,
+        nint transferQueue = 0,
+        uint transferQueueFamilyIndex = 0,
+        ulong[]? slotCommandPools = null,
+        nint[]? slotCommandBuffers = null,
+        ulong[]? transferCommandPools = null,
+        nint[]? transferCommandBuffers = null,
+        ulong asyncComputeCommandPool = 0)
     {
         _instance = instance;
         _inst = inst;
@@ -124,8 +182,17 @@ internal sealed unsafe partial class VulkanContext : IDisposable
         _dev = dev;
         _queue = queue;
         _queueFamilyIndex = queueFamilyIndex;
+        _asyncComputeQueue = asyncComputeQueue;
+        _asyncComputeQueueFamilyIndex = asyncComputeQueue != 0 ? asyncComputeQueueFamilyIndex : queueFamilyIndex;
+        _transferQueue = transferQueue;
+        _transferQueueFamilyIndex = transferQueue != 0 ? transferQueueFamilyIndex : queueFamilyIndex;
         _commandPool = commandPool;
         _commandBuffers = commandBuffers;
+        _slotCommandPools = slotCommandPools ?? new ulong[CommandRingSlots];
+        _slotCommandBuffers = slotCommandBuffers ?? new nint[CommandRingSlots];
+        _transferCommandPools = transferCommandPools ?? new ulong[CommandRingSlots];
+        _transferCommandBuffers = transferCommandBuffers ?? new nint[CommandRingSlots];
+        _asyncComputeCommandPool = asyncComputeCommandPool;
         _submitFences = submitFences;
         _pipelineCache = pipelineCache;
         _pipelineDiskCache = pipelineDiskCache;
@@ -139,10 +206,18 @@ internal sealed unsafe partial class VulkanContext : IDisposable
         _pipelineCacheUuid = pipelineCacheUuid;
         _memoryProperties = memoryProperties;
         _limits = limits;
-        _memoryAllocator = new VulkanMemoryAllocator(device, dev, memoryProperties: memoryProperties, limits: limits);
         Capabilities = capabilities;
         ZeroCopyCapabilities = zeroCopyCapabilities;
+        _memoryAllocator = new VulkanMemoryAllocator(
+            device,
+            dev,
+            memoryProperties: memoryProperties,
+            limits: limits,
+            heapBudgetProvider: GetHeapBudget,
+            supportsMemoryPriority: capabilities.SupportsMemoryPriority,
+            supportsBufferDeviceAddress: capabilities.SupportsBufferDeviceAddress);
         _pools = new VulkanDescriptorPools(device, dev);
+        EnableTimelineSync();
     }
 
     internal static bool IsAvailable(out string? reason, bool? forceSoftware = null)
@@ -250,6 +325,7 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     public void Dispose()
     {
         byte[]? pipelineCacheBytesToSave = null;
+        int snapshotDirtyVersion = 0;
         lock (_sync)
         {
             if (_disposed)
@@ -261,7 +337,12 @@ internal sealed unsafe partial class VulkanContext : IDisposable
             if (_device != 0)
             {
                 if (!_idleForDisposal) _ = _dev.DeviceWaitIdle(_device);
-                if (!_submissionFailed) pipelineCacheBytesToSave = ExtractPipelineCacheData(onlyIfDirtyOrGrown: true);
+                if (!_submissionFailed)
+                {
+                    snapshotDirtyVersion = SnapshotPipelineCacheDirtyVersion();
+                    pipelineCacheBytesToSave = ExtractPipelineCacheData(onlyIfDirtyOrGrown: true);
+                }
+                ReleaseSubmissionSyncObjectsAfterDeviceIdle();
                 _memoryAllocator.Dispose();
                 _pools.Dispose();
                 if (_pipelineCache != 0) _dev.DestroyPipelineCache(_device, _pipelineCache, null);
@@ -269,6 +350,15 @@ internal sealed unsafe partial class VulkanContext : IDisposable
                 {
                     if (_submitFences[i] != 0) _dev.DestroyFence(_device, _submitFences[i], null);
                 }
+                for (int i = 0; i < _slotCommandPools.Length; i++)
+                {
+                    if (_slotCommandPools[i] != 0) _dev.DestroyCommandPool(_device, _slotCommandPools[i], null);
+                }
+                for (int i = 0; i < _transferCommandPools.Length; i++)
+                {
+                    if (_transferCommandPools[i] != 0) _dev.DestroyCommandPool(_device, _transferCommandPools[i], null);
+                }
+                if (_asyncComputeCommandPool != 0) _dev.DestroyCommandPool(_device, _asyncComputeCommandPool, null);
                 if (_commandPool != 0) _dev.DestroyCommandPool(_device, _commandPool, null);
                 _dev.DestroyDevice(_device, null);
             }
@@ -279,19 +369,21 @@ internal sealed unsafe partial class VulkanContext : IDisposable
             }
         }
 
-        if (pipelineCacheBytesToSave != null)
+        // Drain all detached background pipeline cache writes before writing the final
+        // synchronous snapshot or disposing/flushing the underlying disk cache/hub.
+        VulkanPipelineCacheStorage.FlushPendingWrites();
+
+        if (pipelineCacheBytesToSave != null &&
+            (IsPipelineCacheDirty || (nuint)pipelineCacheBytesToSave.Length > EffectiveLoadedPipelineCacheSize))
         {
+            bool saved;
             if (_pipelineDiskCache != null && !string.IsNullOrEmpty(_pipelineCacheBlobName))
             {
-                bool saved = _pipelineDiskCache.WriteNamedBlobSynchronous(
+                saved = _pipelineDiskCache.WriteNamedBlobSynchronous(
                     _pipelineCacheBlobName,
                     _pipelineCacheStampDigest,
                     pipelineCacheBytesToSave,
                     ShaderDiskArtifactKind.VulkanPipelineCache);
-                if (saved)
-                {
-                    Interlocked.Exchange(ref _pipelineCacheDirty, 0);
-                }
             }
             else if (_pipelineDiskHub != null && !string.IsNullOrEmpty(_pipelineCacheBlobName))
             {
@@ -299,12 +391,16 @@ internal sealed unsafe partial class VulkanContext : IDisposable
                     _pipelineCacheBlobName,
                     _pipelineCacheStampDigest,
                     pipelineCacheBytesToSave);
-                Interlocked.Exchange(ref _pipelineCacheDirty, 0);
+                saved = true;
             }
             else
             {
                 string targetPath = GetDefaultPipelineCachePath();
-                _ = VulkanPipelineCacheStorage.WriteAtomically(pipelineCacheBytesToSave, targetPath);
+                saved = VulkanPipelineCacheStorage.WriteAtomically(pipelineCacheBytesToSave, targetPath);
+            }
+            if (saved)
+            {
+                RecordPipelineCachePersisted(snapshotDirtyVersion, pipelineCacheBytesToSave.Length);
             }
         }
 
@@ -320,7 +416,5 @@ internal sealed unsafe partial class VulkanContext : IDisposable
         {
             _pipelineDiskHub?.FlushDiskCache();
         }
-
-        VulkanPipelineCacheStorage.FlushPendingWrites();
     }
 }

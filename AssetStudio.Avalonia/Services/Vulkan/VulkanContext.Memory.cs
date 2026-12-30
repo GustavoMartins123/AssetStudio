@@ -5,11 +5,74 @@ using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
+internal enum VulkanMemoryDomain : byte
+{
+    DeviceLocal = 0,
+    HostUpload = 1,
+    BarDynamic = 2,
+    HostCachedReadback = 3
+}
+
+internal readonly record struct VulkanHeapBudgetSnapshot(
+    uint HeapIndex,
+    ulong Size,
+    ulong Usage,
+    ulong Budget,
+    bool IsDeviceLocal,
+    bool IsHostVisible,
+    bool BudgetQuerySupported)
+{
+    internal ulong EffectiveLimit => BudgetQuerySupported && Budget > 0UL ? Budget : Size;
+    internal ulong AvailableBytes => EffectiveLimit > Usage ? EffectiveLimit - Usage : 0UL;
+}
+
 internal sealed unsafe partial class VulkanContext
 {
+    private const uint DisallowedAmdUncachedFlags =
+        VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+    private const long HeapBudgetCacheRefreshMs = 250L;
+    private readonly object _heapBudgetCacheLock = new();
+    private readonly VulkanHeapBudgetSnapshot[] _cachedHeapBudgets = new VulkanHeapBudgetSnapshot[16];
+    private readonly ulong[] _cachedHeapTrackedBaseline = new ulong[16];
+    private uint _cachedHeapBudgetCount;
+    private long _cachedHeapBudgetTickMs = long.MinValue;
+
+    internal void InvalidateHeapBudgetCache()
+    {
+        lock (_heapBudgetCacheLock)
+        {
+            _cachedHeapBudgetTickMs = long.MinValue;
+        }
+    }
+
     internal uint FindMemoryType(uint typeFilter, uint requiredProperties, uint preferredProperties = 0)
     {
-        uint count = _memoryProperties.MemoryTypeCount;
+        uint count = Math.Min(_memoryProperties.MemoryTypeCount, 32u);
+
+        if (preferredProperties != 0)
+        {
+            uint wanted = requiredProperties | preferredProperties;
+            for (uint i = 0; i < count; i++)
+            {
+                if ((typeFilter & (1u << (int)i)) == 0) continue;
+                uint flags = _memoryProperties.MemoryTypes[(int)i].PropertyFlags;
+                if ((flags & DisallowedAmdUncachedFlags) == 0 && (flags & wanted) == wanted)
+                {
+                    return i;
+                }
+            }
+        }
+
+        for (uint i = 0; i < count; i++)
+        {
+            if ((typeFilter & (1u << (int)i)) == 0) continue;
+            uint flags = _memoryProperties.MemoryTypes[(int)i].PropertyFlags;
+            if ((flags & DisallowedAmdUncachedFlags) == 0 && (flags & requiredProperties) == requiredProperties)
+            {
+                return i;
+            }
+        }
+
         if (preferredProperties != 0)
         {
             uint wanted = requiredProperties | preferredProperties;
@@ -36,6 +99,330 @@ internal sealed unsafe partial class VulkanContext
             $"No Vulkan memory type matched filter=0x{typeFilter:X} requiredProperties=0x{requiredProperties:X}.");
     }
 
+    internal VulkanHeapBudgetSnapshot GetHeapBudget(uint heapIndex)
+    {
+        lock (_heapBudgetCacheLock)
+        {
+            long now = Environment.TickCount64;
+            if (_cachedHeapBudgetTickMs == long.MinValue || now - _cachedHeapBudgetTickMs >= HeapBudgetCacheRefreshMs)
+            {
+                VkPhysicalDeviceMemoryProperties memProps = _memoryProperties;
+                VkPhysicalDeviceMemoryBudgetPropertiesEXT budgetProps = default;
+                bool hasBudget = false;
+
+                if (Capabilities.SupportsMemoryBudget && _inst.GetPhysicalDeviceMemoryProperties2 != null && _physicalDevice != 0)
+                {
+                    budgetProps = new VkPhysicalDeviceMemoryBudgetPropertiesEXT
+                    {
+                        SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT
+                    };
+                    var props2 = new VkPhysicalDeviceMemoryProperties2
+                    {
+                        SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                        PNext = &budgetProps
+                    };
+                    _inst.GetPhysicalDeviceMemoryProperties2(_physicalDevice, &props2);
+                    memProps = props2.MemoryProperties;
+                    hasBudget = true;
+                }
+
+                PopulateHeapBudgetCacheLocked(in memProps, in budgetProps, hasBudget, now);
+            }
+
+            if (heapIndex >= _cachedHeapBudgetCount)
+            {
+                return default;
+            }
+
+            var cached = _cachedHeapBudgets[heapIndex];
+            ulong trackedNow = _memoryAllocator.GetTrackedHeapUsageBytes(heapIndex);
+            ulong baseTracked = _cachedHeapTrackedBaseline[heapIndex];
+            ulong adjustedUsage;
+            if (trackedNow >= baseTracked)
+            {
+                adjustedUsage = SaturatingAddU64(cached.Usage, trackedNow - baseTracked);
+            }
+            else
+            {
+                ulong freed = baseTracked - trackedNow;
+                adjustedUsage = cached.Usage > freed ? cached.Usage - freed : 0UL;
+            }
+
+            return cached with { Usage = adjustedUsage };
+        }
+    }
+
+    private void PopulateHeapBudgetCacheLocked(
+        in VkPhysicalDeviceMemoryProperties memProps,
+        in VkPhysicalDeviceMemoryBudgetPropertiesEXT budgetProps,
+        bool hasBudget,
+        long nowMs)
+    {
+        uint heapCount = Math.Min(memProps.MemoryHeapCount, 16u);
+        uint typeCount = Math.Min(memProps.MemoryTypeCount, 32u);
+        for (uint h = 0u; h < heapCount; h++)
+        {
+            var heap = memProps.MemoryHeaps[(int)h];
+            bool isDeviceLocal = (heap.Flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+            bool isHostVisible = false;
+            for (uint t = 0u; t < typeCount; t++)
+            {
+                var mt = memProps.MemoryTypes[(int)t];
+                if (mt.HeapIndex == h && (mt.PropertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0)
+                {
+                    isHostVisible = true;
+                    break;
+                }
+            }
+
+            ulong tracked = _memoryAllocator.GetTrackedHeapUsageBytes(h);
+            ulong usage = hasBudget ? budgetProps.HeapUsage[(int)h] : tracked;
+            _cachedHeapTrackedBaseline[h] = tracked;
+            _cachedHeapBudgets[h] = new VulkanHeapBudgetSnapshot(
+                HeapIndex: h,
+                Size: heap.Size,
+                Usage: usage,
+                Budget: hasBudget ? budgetProps.HeapBudget[(int)h] : 0UL,
+                IsDeviceLocal: isDeviceLocal,
+                IsHostVisible: isHostVisible,
+                BudgetQuerySupported: hasBudget);
+        }
+        _cachedHeapBudgetCount = heapCount;
+        _cachedHeapBudgetTickMs = nowMs;
+    }
+
+    internal bool IsMemoryTypeOnBarHeap(uint memoryTypeIndex)
+    {
+        uint typeCount = Math.Min(_memoryProperties.MemoryTypeCount, 32u);
+        uint heapCount = Math.Min(_memoryProperties.MemoryHeapCount, 16u);
+        if (memoryTypeIndex >= typeCount)
+        {
+            return false;
+        }
+        const uint barFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        var mt = _memoryProperties.MemoryTypes[(int)memoryTypeIndex];
+        return (mt.PropertyFlags & DisallowedAmdUncachedFlags) == 0 &&
+               (mt.PropertyFlags & barFlags) == barFlags &&
+               mt.HeapIndex < heapCount;
+    }
+
+    internal bool TryFindBarMemoryType(uint typeFilter, out uint memoryTypeIndex, out uint heapIndex)
+    {
+        uint typeCount = Math.Min(_memoryProperties.MemoryTypeCount, 32u);
+        uint heapCount = Math.Min(_memoryProperties.MemoryHeapCount, 16u);
+        const uint barFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (uint i = 0; i < typeCount; i++)
+        {
+            if ((typeFilter & (1u << (int)i)) == 0) continue;
+            var mt = _memoryProperties.MemoryTypes[(int)i];
+            if ((mt.PropertyFlags & DisallowedAmdUncachedFlags) != 0) continue;
+            if ((mt.PropertyFlags & barFlags) == barFlags && mt.HeapIndex < heapCount)
+            {
+                memoryTypeIndex = i;
+                heapIndex = mt.HeapIndex;
+                return true;
+            }
+        }
+        memoryTypeIndex = 0u;
+        heapIndex = 0u;
+        return false;
+    }
+
+    internal bool HasBarHeadroom(ulong requestedBytes)
+    {
+        if (!TryFindBarMemoryType(uint.MaxValue, out _, out uint barHeapIndex))
+        {
+            return false;
+        }
+        return HasHeapHeadroomForBar(barHeapIndex, requestedBytes);
+    }
+
+    private bool HasHeapHeadroomForBar(uint barHeapIndex, ulong requestedBytes)
+    {
+        VulkanHeapBudgetSnapshot snapshot = GetHeapBudget(barHeapIndex);
+        if (snapshot.Size == 0UL)
+        {
+            return false;
+        }
+        ulong effectiveLimit = snapshot.EffectiveLimit;
+        ulong maxSingleBarChunk = Math.Max(4096UL, effectiveLimit / 8UL);
+        if (requestedBytes > maxSingleBarChunk)
+        {
+            return false;
+        }
+        ulong reserve = effectiveLimit / 4UL;
+        return snapshot.AvailableBytes > reserve && snapshot.AvailableBytes - reserve > requestedBytes;
+    }
+
+    internal uint FindMemoryTypeForDomain(uint typeFilter, VulkanMemoryDomain domain, ulong requestedBytes = 0UL)
+    {
+        uint count = Math.Min(_memoryProperties.MemoryTypeCount, 32u);
+        switch (domain)
+        {
+            case VulkanMemoryDomain.DeviceLocal:
+            {
+                if (!Capabilities.IsUnifiedMemory)
+                {
+                    for (uint i = 0; i < count; i++)
+                    {
+                        if ((typeFilter & (1u << (int)i)) == 0) continue;
+                        uint flags = _memoryProperties.MemoryTypes[(int)i].PropertyFlags;
+                        if ((flags & DisallowedAmdUncachedFlags) == 0 &&
+                            (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 &&
+                            (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0)
+                        {
+                            return i;
+                        }
+                    }
+                }
+                return FindMemoryType(typeFilter, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            }
+
+            case VulkanMemoryDomain.HostUpload:
+            {
+                const uint coherentHost = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                if (!Capabilities.IsUnifiedMemory)
+                {
+                    for (uint i = 0; i < count; i++)
+                    {
+                        if ((typeFilter & (1u << (int)i)) == 0) continue;
+                        uint flags = _memoryProperties.MemoryTypes[(int)i].PropertyFlags;
+                        if ((flags & DisallowedAmdUncachedFlags) == 0 &&
+                            (flags & coherentHost) == coherentHost &&
+                            (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0 &&
+                            (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) == 0)
+                        {
+                            return i;
+                        }
+                    }
+                    for (uint i = 0; i < count; i++)
+                    {
+                        if ((typeFilter & (1u << (int)i)) == 0) continue;
+                        uint flags = _memoryProperties.MemoryTypes[(int)i].PropertyFlags;
+                        if ((flags & DisallowedAmdUncachedFlags) == 0 &&
+                            (flags & coherentHost) == coherentHost &&
+                            (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0)
+                        {
+                            return i;
+                        }
+                    }
+                }
+                return FindMemoryType(typeFilter, coherentHost);
+            }
+
+            case VulkanMemoryDomain.BarDynamic:
+            {
+                if (TryFindBarMemoryType(typeFilter, out uint barType, out uint barHeapIndex) &&
+                    HasHeapHeadroomForBar(barHeapIndex, Math.Max(4096UL, requestedBytes)))
+                {
+                    return barType;
+                }
+                return FindMemoryTypeForDomain(typeFilter, VulkanMemoryDomain.HostUpload, requestedBytes);
+            }
+
+            case VulkanMemoryDomain.HostCachedReadback:
+            {
+                const uint cachedCoherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+                for (uint i = 0; i < count; i++)
+                {
+                    if ((typeFilter & (1u << (int)i)) == 0) continue;
+                    uint flags = _memoryProperties.MemoryTypes[(int)i].PropertyFlags;
+                    if ((flags & DisallowedAmdUncachedFlags) == 0 && (flags & cachedCoherent) == cachedCoherent)
+                    {
+                        return i;
+                    }
+                }
+                const uint cachedOnly = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+                for (uint i = 0; i < count; i++)
+                {
+                    if ((typeFilter & (1u << (int)i)) == 0) continue;
+                    uint flags = _memoryProperties.MemoryTypes[(int)i].PropertyFlags;
+                    if ((flags & DisallowedAmdUncachedFlags) == 0 && (flags & cachedOnly) == cachedOnly)
+                    {
+                        return i;
+                    }
+                }
+                return FindMemoryType(typeFilter, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            }
+
+            default:
+                return FindMemoryType(typeFilter, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        }
+    }
+
+    internal bool IsMemoryTypeHostCoherent(uint memoryTypeIndex)
+    {
+        if (memoryTypeIndex >= Math.Min(_memoryProperties.MemoryTypeCount, 32u))
+        {
+            return true;
+        }
+        return (_memoryProperties.MemoryTypes[(int)memoryTypeIndex].PropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    }
+
+    internal void InvalidateHostMemoryRange(in VulkanMemoryAllocation allocation, ulong offset = 0UL, ulong size = VK_WHOLE_SIZE)
+    {
+        if (!allocation.IsValid || IsMemoryTypeHostCoherent(allocation.MemoryTypeIndex))
+        {
+            return;
+        }
+        var range = BuildAlignedMappedRange(in allocation, offset, size);
+        CheckResult(_dev.InvalidateMappedMemoryRanges(_device, 1, &range), "vkInvalidateMappedMemoryRanges");
+    }
+
+    internal void FlushHostMemoryRange(in VulkanMemoryAllocation allocation, ulong offset = 0UL, ulong size = VK_WHOLE_SIZE)
+    {
+        if (!allocation.IsValid || IsMemoryTypeHostCoherent(allocation.MemoryTypeIndex))
+        {
+            return;
+        }
+        var range = BuildAlignedMappedRange(in allocation, offset, size);
+        CheckResult(_dev.FlushMappedMemoryRanges(_device, 1, &range), "vkFlushMappedMemoryRanges");
+    }
+
+    private VkMappedMemoryRange BuildAlignedMappedRange(in VulkanMemoryAllocation allocation, ulong offset, ulong size)
+    {
+        ulong atom = Math.Max(1UL, _memoryAllocator.NonCoherentAtomSize);
+        ulong backingSize = allocation.BackingSize > 0UL ? allocation.BackingSize : allocation.Offset + allocation.Size;
+        ulong start = allocation.Offset + offset;
+        ulong alignedStart = (start / atom) * atom;
+        if (allocation.IsDedicated && size == VK_WHOLE_SIZE)
+        {
+            return new VkMappedMemoryRange
+            {
+                SType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                Memory = allocation.Memory,
+                Offset = alignedStart,
+                Size = VK_WHOLE_SIZE
+            };
+        }
+        ulong end = size == VK_WHOLE_SIZE ? allocation.Offset + allocation.Size : start + size;
+        ulong alignedEnd = VulkanMemoryAllocator.AlignUp(end, atom);
+        ulong rangeSize = alignedEnd >= backingSize
+            ? VK_WHOLE_SIZE
+            : (alignedEnd > alignedStart ? alignedEnd - alignedStart : atom);
+        return new VkMappedMemoryRange
+        {
+            SType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            Memory = allocation.Memory,
+            Offset = alignedStart,
+            Size = rangeSize
+        };
+    }
+
+    internal ulong GetBufferDeviceAddress(ulong buffer)
+    {
+        if (!Capabilities.SupportsBufferDeviceAddress || _dev.GetBufferDeviceAddress == null)
+        {
+            throw new NotSupportedException("Vulkan buffer device address is not supported or enabled on this device.");
+        }
+        var info = new VkBufferDeviceAddressInfo
+        {
+            SType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            Buffer = buffer
+        };
+        return _dev.GetBufferDeviceAddress(_device, &info);
+    }
+
     internal bool QueryFormatFeatures(uint vkFormat, out VkFormatProperties props)
     {
         VkFormatProperties fp = default;
@@ -50,20 +437,25 @@ internal sealed unsafe partial class VulkanContext
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budgetProps = default;
         bool hasBudget = false;
 
-        if (Capabilities.SupportsMemoryBudget && _inst.GetPhysicalDeviceMemoryProperties2 != null && _physicalDevice != 0)
+        lock (_heapBudgetCacheLock)
         {
-            budgetProps = new VkPhysicalDeviceMemoryBudgetPropertiesEXT
+            if (Capabilities.SupportsMemoryBudget && _inst.GetPhysicalDeviceMemoryProperties2 != null && _physicalDevice != 0)
             {
-                SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT
-            };
-            var props2 = new VkPhysicalDeviceMemoryProperties2
-            {
-                SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
-                PNext = &budgetProps
-            };
-            _inst.GetPhysicalDeviceMemoryProperties2(_physicalDevice, &props2);
-            memProps = props2.MemoryProperties;
-            hasBudget = true;
+                budgetProps = new VkPhysicalDeviceMemoryBudgetPropertiesEXT
+                {
+                    SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT
+                };
+                var props2 = new VkPhysicalDeviceMemoryProperties2
+                {
+                    SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                    PNext = &budgetProps
+                };
+                _inst.GetPhysicalDeviceMemoryProperties2(_physicalDevice, &props2);
+                memProps = props2.MemoryProperties;
+                hasBudget = true;
+            }
+
+            PopulateHeapBudgetCacheLocked(in memProps, in budgetProps, hasBudget, Environment.TickCount64);
         }
 
         uint heapCount = Math.Min(memProps.MemoryHeapCount, 16u);
@@ -234,10 +626,62 @@ internal sealed unsafe partial class VulkanContext
         try
         {
             QueryBufferMemoryRequirements(buf, out var req, out bool requiresOrPrefersDedicated);
-            uint memType = FindMemoryType(req.MemoryTypeBits, requiredMemoryProperties, preferredMemoryProperties);
+            uint memType = ResolveMemoryTypeForLegacyFlags(req.MemoryTypeBits, requiredMemoryProperties, preferredMemoryProperties);
             bool mapMemory = (requiredMemoryProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
             alloc = _memoryAllocator.AllocateDedicated(req.Size, memType, mapMemory, dedicatedBuffer: requiresOrPrefersDedicated ? buf : 0UL);
             CheckResult(_dev.BindBufferMemory(_device, buf, alloc.Memory, alloc.Offset), "vkBindBufferMemory(Dedicated)");
+        }
+        catch
+        {
+            if (alloc.IsValid) _memoryAllocator.Free(alloc);
+            _dev.DestroyBuffer(_device, buf, null);
+            throw;
+        }
+
+        buffer = buf;
+        allocation = alloc;
+    }
+
+    internal void CreateBufferDedicated(
+        ulong size,
+        uint usage,
+        VulkanMemoryDomain domain,
+        out ulong buffer,
+        out VulkanMemoryAllocation allocation,
+        float priority = 0.5f,
+        bool deviceAddress = false)
+    {
+        if (deviceAddress && !Capabilities.SupportsBufferDeviceAddress)
+        {
+            throw new NotSupportedException("Vulkan buffer device address is not supported on this device.");
+        }
+
+        uint effectiveUsage = deviceAddress ? usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : usage;
+        var createInfo = new VkBufferCreateInfo
+        {
+            SType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            Size = Math.Max(4UL, size),
+            Usage = effectiveUsage,
+            SharingMode = VK_SHARING_MODE_EXCLUSIVE
+        };
+
+        ulong buf = 0;
+        CheckResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer(DedicatedDomain)");
+
+        VulkanMemoryAllocation alloc = default;
+        try
+        {
+            QueryBufferMemoryRequirements(buf, out var req, out bool requiresOrPrefersDedicated);
+            uint memType = FindMemoryTypeForDomain(req.MemoryTypeBits, domain, req.Size);
+            bool mapMemory = domain != VulkanMemoryDomain.DeviceLocal;
+            alloc = _memoryAllocator.AllocateDedicated(
+                req.Size,
+                memType,
+                mapMemory,
+                dedicatedBuffer: requiresOrPrefersDedicated ? buf : 0UL,
+                priority: priority,
+                deviceAddress: deviceAddress);
+            CheckResult(_dev.BindBufferMemory(_device, buf, alloc.Memory, alloc.Offset), "vkBindBufferMemory(DedicatedDomain)");
         }
         catch
         {
@@ -273,7 +717,7 @@ internal sealed unsafe partial class VulkanContext
         try
         {
             QueryBufferMemoryRequirements(buf, out var req, out bool prefersDedicated);
-            uint memType = FindMemoryType(req.MemoryTypeBits, requiredMemoryProperties, preferredMemoryProperties);
+            uint memType = ResolveMemoryTypeForLegacyFlags(req.MemoryTypeBits, requiredMemoryProperties, preferredMemoryProperties);
             bool mapMemory = (requiredMemoryProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
             ulong align = Math.Max(1UL, req.Alignment);
             if ((usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) != 0)
@@ -305,11 +749,129 @@ internal sealed unsafe partial class VulkanContext
         allocation = alloc;
     }
 
+    internal void CreateBufferSuballocated(
+        ulong size,
+        uint usage,
+        VulkanMemoryDomain domain,
+        out ulong buffer,
+        out VulkanMemoryAllocation allocation,
+        float priority = 0.5f,
+        bool deviceAddress = false,
+        ReadOnlySpan<uint> concurrentFamilies = default)
+    {
+        if (deviceAddress && !Capabilities.SupportsBufferDeviceAddress)
+        {
+            throw new NotSupportedException("Vulkan buffer device address is not supported on this device.");
+        }
+
+        uint effectiveUsage = deviceAddress ? usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : usage;
+        uint* distinctFamilies = stackalloc uint[8];
+        int distinctCount = 0;
+        for (int i = 0; i < concurrentFamilies.Length && distinctCount < 8; i++)
+        {
+            uint family = concurrentFamilies[i];
+            bool exists = false;
+            for (int j = 0; j < distinctCount; j++)
+            {
+                if (distinctFamilies[j] == family)
+                {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists)
+            {
+                distinctFamilies[distinctCount++] = family;
+            }
+        }
+
+        bool useConcurrent = distinctCount >= 2;
+        var createInfo = new VkBufferCreateInfo
+        {
+            SType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            Size = Math.Max(4UL, size),
+            Usage = effectiveUsage,
+            SharingMode = useConcurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+            QueueFamilyIndexCount = useConcurrent ? (uint)distinctCount : 0u,
+            PQueueFamilyIndices = useConcurrent ? distinctFamilies : null
+        };
+
+        ulong buf = 0;
+        CheckResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer(SuballocDomain)");
+
+        VulkanMemoryAllocation alloc = default;
+        try
+        {
+            QueryBufferMemoryRequirements(buf, out var req, out bool prefersDedicated);
+            uint memType = FindMemoryTypeForDomain(req.MemoryTypeBits, domain, req.Size);
+            bool mapMemory = domain != VulkanMemoryDomain.DeviceLocal;
+            ulong align = Math.Max(1UL, req.Alignment);
+            if ((effectiveUsage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) != 0)
+            {
+                align = Math.Max(align, _memoryAllocator.MinUniformBufferOffsetAlignment);
+            }
+            if ((effectiveUsage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0)
+            {
+                align = Math.Max(align, _memoryAllocator.MinStorageBufferOffsetAlignment);
+            }
+            alloc = _memoryAllocator.Allocate(
+                req.Size,
+                align,
+                memType,
+                mapMemory: mapMemory,
+                isOptimalImage: false,
+                forceDedicated: prefersDedicated,
+                dedicatedBuffer: prefersDedicated ? buf : 0UL,
+                priority: priority,
+                deviceAddress: deviceAddress);
+            CheckResult(_dev.BindBufferMemory(_device, buf, alloc.Memory, alloc.Offset), "vkBindBufferMemory(SuballocDomain)");
+        }
+        catch
+        {
+            if (alloc.IsValid) _memoryAllocator.Free(alloc);
+            _dev.DestroyBuffer(_device, buf, null);
+            throw;
+        }
+
+        buffer = buf;
+        allocation = alloc;
+    }
+
+    private uint ResolveMemoryTypeForLegacyFlags(uint typeFilter, uint requiredProperties, uint preferredProperties)
+    {
+        if (preferredProperties == 0)
+        {
+            if (requiredProperties == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+            {
+                return FindMemoryTypeForDomain(typeFilter, VulkanMemoryDomain.DeviceLocal);
+            }
+            if (requiredProperties == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            {
+                return FindMemoryTypeForDomain(typeFilter, VulkanMemoryDomain.HostUpload);
+            }
+        }
+        else if ((preferredProperties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0 &&
+                 (requiredProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0)
+        {
+            return FindMemoryTypeForDomain(typeFilter, VulkanMemoryDomain.HostCachedReadback);
+        }
+
+        return FindMemoryType(typeFilter, requiredProperties, preferredProperties);
+    }
+
     internal void CreateImageSuballocated(
         in VkImageCreateInfo createInfo,
         uint requiredMemoryProperties,
         out ulong image,
-        out VulkanMemoryAllocation allocation)
+        out VulkanMemoryAllocation allocation) =>
+        CreateImageSuballocated(in createInfo, requiredMemoryProperties, out image, out allocation, priority: 0.8f);
+
+    internal void CreateImageSuballocated(
+        in VkImageCreateInfo createInfo,
+        uint requiredMemoryProperties,
+        out ulong image,
+        out VulkanMemoryAllocation allocation,
+        float priority)
     {
         VkImageCreateInfo copy = createInfo;
         ulong img = 0;
@@ -319,7 +881,7 @@ internal sealed unsafe partial class VulkanContext
         try
         {
             QueryImageMemoryRequirements(img, out var req, out bool prefersDedicated);
-            uint memType = FindMemoryType(req.MemoryTypeBits, requiredMemoryProperties);
+            uint memType = ResolveMemoryTypeForLegacyFlags(req.MemoryTypeBits, requiredMemoryProperties, preferredProperties: 0);
             bool mapMemory = (requiredMemoryProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
             bool isOptimal = copy.Tiling == VK_IMAGE_TILING_OPTIMAL;
             alloc = _memoryAllocator.Allocate(
@@ -329,7 +891,8 @@ internal sealed unsafe partial class VulkanContext
                 mapMemory: mapMemory,
                 isOptimalImage: isOptimal,
                 forceDedicated: prefersDedicated,
-                dedicatedImage: prefersDedicated ? img : 0UL);
+                dedicatedImage: prefersDedicated ? img : 0UL,
+                priority: priority);
             CheckResult(_dev.BindImageMemory(_device, img, alloc.Memory, alloc.Offset), "vkBindImageMemory(Suballoc)");
         }
         catch

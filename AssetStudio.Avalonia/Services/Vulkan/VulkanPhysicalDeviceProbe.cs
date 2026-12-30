@@ -5,6 +5,47 @@ using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
+internal readonly record struct VulkanQueueFamilySelection(
+    uint GraphicsQueueFamilyIndex,
+    bool HasDedicatedComputeFamily,
+    uint ComputeQueueFamilyIndex,
+    bool HasSecondaryGraphicsQueue,
+    bool HasDedicatedTransferFamily,
+    uint TransferQueueFamilyIndex);
+
+internal readonly record struct VulkanModernDeviceCapabilities(
+    uint EffectiveApiVersion,
+    uint MaxSpirVVersion,
+    bool SupportsDynamicRendering,
+    bool SupportsDynamicRenderingUnusedAttachments,
+    bool SupportsSynchronization2,
+    bool SupportsTimelineSemaphore,
+    bool SupportsBufferDeviceAddress,
+    bool SupportsScalarBlockLayout,
+    bool SupportsDemoteToHelperInvocation,
+    bool SupportsHostQueryReset,
+    bool SupportsPipelineCreationCacheControl,
+    bool SupportsPushDescriptor,
+    uint MaxPushDescriptors,
+    bool SupportsExtendedDynamicState,
+    bool SupportsExtendedDynamicState2,
+    bool SupportsExtendedDynamicState3,
+    bool SupportsExtendedDynamicState3PolygonMode,
+    bool SupportsExtendedDynamicState3DepthClampEnable,
+    bool SupportsExtendedDynamicState3ColorBlendEnable,
+    bool SupportsExtendedDynamicState3ColorBlendEquation,
+    bool SupportsExtendedDynamicState3ColorWriteMask,
+    bool SupportsExtendedDynamicState3AlphaToCoverageEnable,
+    bool SupportsRobustness2NullDescriptor,
+    bool SupportsCustomBorderColor,
+    bool SupportsMemoryPriority,
+    bool SupportsPageableDeviceLocalMemory,
+    bool SupportsStorageBufferUpdateAfterBind,
+    bool HasDedicatedComputeFamily,
+    uint ComputeQueueFamilyIndex,
+    bool HasDedicatedTransferFamily,
+    uint TransferQueueFamilyIndex);
+
 internal readonly record struct VulkanContextCapabilities(
     int ApiMajor,
     int ApiMinor,
@@ -68,7 +109,48 @@ internal readonly record struct VulkanContextCapabilities(
     bool SupportsMutableComparisonSamplers = true,
     bool SupportsPointPolygons = true,
     bool SupportsImageViewFormatReinterpretation = true,
-    uint MinVertexInputBindingStrideAlignment = 1u);
+    uint MinVertexInputBindingStrideAlignment = 1u,
+    uint EffectiveApiVersion = 0u,
+    uint MaxSpirVVersion = 0x00010300u,
+    bool SupportsDynamicRendering = false,
+    bool SupportsDynamicRenderingUnusedAttachments = false,
+    bool SupportsSynchronization2 = false,
+    bool SupportsTimelineSemaphore = false,
+    bool SupportsBufferDeviceAddress = false,
+    bool SupportsScalarBlockLayout = false,
+    bool SupportsDemoteToHelperInvocation = false,
+    bool SupportsHostQueryReset = false,
+    bool SupportsPipelineCreationCacheControl = false,
+    bool SupportsPushDescriptor = false,
+    uint MaxPushDescriptors = 0u,
+    uint MaxPushConstantsSize = 128u,
+    bool SupportsExtendedDynamicState = false,
+    bool SupportsExtendedDynamicState2 = false,
+    bool SupportsExtendedDynamicState3 = false,
+    bool SupportsExtendedDynamicState3PolygonMode = false,
+    bool SupportsExtendedDynamicState3DepthClampEnable = false,
+    bool SupportsExtendedDynamicState3ColorBlendEnable = false,
+    bool SupportsExtendedDynamicState3ColorBlendEquation = false,
+    bool SupportsExtendedDynamicState3ColorWriteMask = false,
+    bool SupportsExtendedDynamicState3AlphaToCoverageEnable = false,
+    bool SupportsRobustness2NullDescriptor = false,
+    bool SupportsCustomBorderColor = false,
+    bool SupportsMemoryPriority = false,
+    bool SupportsPageableDeviceLocalMemory = false,
+    bool SupportsStorageBufferUpdateAfterBind = false,
+    bool SupportsImageCubeArray = false,
+    bool HasDedicatedComputeFamily = false,
+    uint ComputeQueueFamilyIndex = 0u,
+    bool HasDedicatedTransferFamily = false,
+    uint TransferQueueFamilyIndex = 0u,
+    bool SupportsEtc23D = false,
+    bool SupportsAstcLdr3D = false)
+{
+    public bool SupportsDrawIndirectCount => DrawIndirectCount;
+    public bool SupportsShaderClipDistance => SupportsClipDistance;
+    public bool SupportsShaderCullDistance => SupportsCullDistance;
+    public bool SupportsShaderImageGatherExtended => SupportsImageGatherExtended;
+}
 
 internal static unsafe class VulkanPhysicalDeviceProbe
 {
@@ -157,7 +239,9 @@ internal static unsafe class VulkanPhysicalDeviceProbe
                 _ => 100
             };
 
-            if (props.ApiVersion >= VK_API_VERSION_1_2) score += 250;
+            if (props.ApiVersion >= VK_API_VERSION_1_4) score += 350;
+            else if (props.ApiVersion >= VK_API_VERSION_1_3) score += 300;
+            else if (props.ApiVersion >= VK_API_VERSION_1_2) score += 250;
             else if (props.ApiVersion >= VK_API_VERSION_1_1) score += 200;
             if (queueHasCompute) score += 100;
             if (features.TextureCompressionBC != 0) score += 50;
@@ -217,6 +301,60 @@ internal static unsafe class VulkanPhysicalDeviceProbe
         return result;
     }
 
+    internal static VulkanQueueFamilySelection DiscoverQueueFamilies(
+        ReadOnlySpan<VkQueueFamilyProperties> families,
+        uint graphicsQueueFamilyIndex,
+        bool disableAsyncCompute)
+    {
+        bool hasDedicatedCompute = false;
+        uint computeFamily = graphicsQueueFamilyIndex;
+        bool hasDedicatedTransfer = false;
+        uint transferFamily = graphicsQueueFamilyIndex;
+
+        for (uint i = 0; i < (uint)families.Length; i++)
+        {
+            if (i == graphicsQueueFamilyIndex || families[(int)i].QueueCount == 0)
+            {
+                continue;
+            }
+            uint flags = families[(int)i].QueueFlags;
+            bool hasGraphics = (flags & VK_QUEUE_GRAPHICS_BIT) != 0;
+            bool hasCompute = (flags & VK_QUEUE_COMPUTE_BIT) != 0;
+            bool hasTransfer = (flags & VK_QUEUE_TRANSFER_BIT) != 0;
+
+            if (!disableAsyncCompute && !hasDedicatedCompute && hasCompute && !hasGraphics)
+            {
+                hasDedicatedCompute = true;
+                computeFamily = i;
+            }
+            else if (!hasDedicatedTransfer && hasTransfer && !hasGraphics && !hasCompute)
+            {
+                hasDedicatedTransfer = true;
+                transferFamily = i;
+            }
+        }
+
+        bool hasSecondaryGraphics = !disableAsyncCompute
+            && graphicsQueueFamilyIndex < (uint)families.Length
+            && families[(int)graphicsQueueFamilyIndex].QueueCount >= 2;
+
+        return new VulkanQueueFamilySelection(
+            GraphicsQueueFamilyIndex: graphicsQueueFamilyIndex,
+            HasDedicatedComputeFamily: hasDedicatedCompute,
+            ComputeQueueFamilyIndex: computeFamily,
+            HasSecondaryGraphicsQueue: hasSecondaryGraphics,
+            HasDedicatedTransferFamily: hasDedicatedTransfer,
+            TransferQueueFamilyIndex: transferFamily);
+    }
+
+    internal static uint ResolveMaxSpirVVersion(uint effectiveApiVersion)
+    {
+        if (effectiveApiVersion >= VK_API_VERSION_1_3) return 0x00010600u;
+        if (effectiveApiVersion >= VK_API_VERSION_1_2) return 0x00010500u;
+        if (effectiveApiVersion >= VK_API_VERSION_1_1) return 0x00010300u;
+        return 0x00010000u;
+    }
+
     internal static VulkanContextCapabilities BuildCapabilities(
         InstanceDispatch inst,
         nint physicalDevice,
@@ -239,7 +377,8 @@ internal static unsafe class VulkanPhysicalDeviceProbe
         bool supportsMutableComparisonSamplers = true,
         bool supportsPointPolygons = true,
         bool supportsImageViewFormatReinterpretation = true,
-        uint minVertexInputBindingStrideAlignment = 1u)
+        uint minVertexInputBindingStrideAlignment = 1u,
+        in VulkanModernDeviceCapabilities modern = default)
     {
         string deviceName = ReadFixedUtf8(props.DeviceName, 256);
         bool isSoftware = IsSoftwareDevice(props.DeviceType, deviceName);
@@ -259,6 +398,35 @@ internal static unsafe class VulkanPhysicalDeviceProbe
             return (fp.OptimalTilingFeatures & requiredFlags) == requiredFlags;
         }
 
+        bool Supports3DSampledFormat(uint format)
+        {
+            VkImageFormatProperties imgProps = default;
+            int res = inst.GetPhysicalDeviceImageFormatProperties(
+                physicalDevice,
+                format,
+                VK_IMAGE_TYPE_3D,
+                VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                0u,
+                &imgProps);
+            return res == VK_SUCCESS && imgProps.MaxExtent.Depth >= 1;
+        }
+
+        const uint compressedSampleFlags = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        bool supportsEtc2 = enabledFeatures.TextureCompressionETC2 != 0
+            && HasOptimalFeature(VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, compressedSampleFlags)
+            && HasOptimalFeature(VK_FORMAT_EAC_R11_UNORM_BLOCK, compressedSampleFlags);
+        bool supportsAstcLdr = enabledFeatures.TextureCompressionASTC_LDR != 0
+            && HasOptimalFeature(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, compressedSampleFlags);
+        bool supportsEtc23D = supportsEtc2
+            && Supports3DSampledFormat(VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK)
+            && Supports3DSampledFormat(VK_FORMAT_EAC_R11_UNORM_BLOCK);
+        bool supportsAstcLdr3D = supportsAstcLdr
+            && Supports3DSampledFormat(VK_FORMAT_ASTC_4x4_UNORM_BLOCK);
+
+        uint effectiveApiVersion = modern.EffectiveApiVersion != 0u ? modern.EffectiveApiVersion : props.ApiVersion;
+        uint maxSpirVVersion = modern.MaxSpirVVersion != 0u ? modern.MaxSpirVVersion : ResolveMaxSpirVVersion(effectiveApiVersion);
+
         uint maxDrawIndirectCount = enabledFeatures.MultiDrawIndirect != 0 && props.Limits.MaxDrawIndirectCount > 1
             ? props.Limits.MaxDrawIndirectCount
             : 0u;
@@ -266,9 +434,9 @@ internal static unsafe class VulkanPhysicalDeviceProbe
         bool effectiveBindless = bindless && maxBindlessTextures > 0;
 
         return new VulkanContextCapabilities(
-            ApiMajor: (int)ApiVersionMajor(props.ApiVersion),
-            ApiMinor: (int)ApiVersionMinor(props.ApiVersion),
-            ApiPatch: (int)ApiVersionPatch(props.ApiVersion),
+            ApiMajor: (int)ApiVersionMajor(effectiveApiVersion),
+            ApiMinor: (int)ApiVersionMinor(effectiveApiVersion),
+            ApiPatch: (int)ApiVersionPatch(effectiveApiVersion),
             DeviceName: deviceName,
             VendorId: props.VendorID,
             DeviceId: props.DeviceID,
@@ -307,8 +475,8 @@ internal static unsafe class VulkanPhysicalDeviceProbe
             ZeroCopyHandleType: zeroCopyCaps.PrimaryHandleType,
             SupportsZeroCopyExternalSemaphores: zeroCopyCaps.SupportsExternalSemaphores,
             SupportsDmaBufExport: zeroCopyCaps.SupportsDmaBufExport,
-            SupportsTextureCompressionEtc2: enabledFeatures.TextureCompressionETC2 != 0,
-            SupportsTextureCompressionAstcLdr: enabledFeatures.TextureCompressionASTC_LDR != 0,
+            SupportsTextureCompressionEtc2: supportsEtc2,
+            SupportsTextureCompressionAstcLdr: supportsAstcLdr,
             SupportsMemoryBudget: supportsMemoryBudget,
             IsUnifiedMemory: isUnifiedMemory,
             MemoryArchitecture: architecture,
@@ -328,7 +496,42 @@ internal static unsafe class VulkanPhysicalDeviceProbe
             SupportsMutableComparisonSamplers: supportsMutableComparisonSamplers,
             SupportsPointPolygons: supportsPointPolygons,
             SupportsImageViewFormatReinterpretation: supportsImageViewFormatReinterpretation,
-            MinVertexInputBindingStrideAlignment: Math.Max(1u, minVertexInputBindingStrideAlignment));
+            MinVertexInputBindingStrideAlignment: Math.Max(1u, minVertexInputBindingStrideAlignment),
+            EffectiveApiVersion: effectiveApiVersion,
+            MaxSpirVVersion: maxSpirVVersion,
+            SupportsDynamicRendering: modern.SupportsDynamicRendering,
+            SupportsDynamicRenderingUnusedAttachments: modern.SupportsDynamicRenderingUnusedAttachments,
+            SupportsSynchronization2: modern.SupportsSynchronization2,
+            SupportsTimelineSemaphore: modern.SupportsTimelineSemaphore,
+            SupportsBufferDeviceAddress: modern.SupportsBufferDeviceAddress,
+            SupportsScalarBlockLayout: modern.SupportsScalarBlockLayout,
+            SupportsDemoteToHelperInvocation: modern.SupportsDemoteToHelperInvocation,
+            SupportsHostQueryReset: modern.SupportsHostQueryReset,
+            SupportsPipelineCreationCacheControl: modern.SupportsPipelineCreationCacheControl,
+            SupportsPushDescriptor: modern.SupportsPushDescriptor,
+            MaxPushDescriptors: modern.MaxPushDescriptors,
+            MaxPushConstantsSize: props.Limits.MaxPushConstantsSize,
+            SupportsExtendedDynamicState: modern.SupportsExtendedDynamicState,
+            SupportsExtendedDynamicState2: modern.SupportsExtendedDynamicState2,
+            SupportsExtendedDynamicState3: modern.SupportsExtendedDynamicState3,
+            SupportsExtendedDynamicState3PolygonMode: modern.SupportsExtendedDynamicState3PolygonMode,
+            SupportsExtendedDynamicState3DepthClampEnable: modern.SupportsExtendedDynamicState3DepthClampEnable,
+            SupportsExtendedDynamicState3ColorBlendEnable: modern.SupportsExtendedDynamicState3ColorBlendEnable,
+            SupportsExtendedDynamicState3ColorBlendEquation: modern.SupportsExtendedDynamicState3ColorBlendEquation,
+            SupportsExtendedDynamicState3ColorWriteMask: modern.SupportsExtendedDynamicState3ColorWriteMask,
+            SupportsExtendedDynamicState3AlphaToCoverageEnable: modern.SupportsExtendedDynamicState3AlphaToCoverageEnable,
+            SupportsRobustness2NullDescriptor: modern.SupportsRobustness2NullDescriptor,
+            SupportsCustomBorderColor: modern.SupportsCustomBorderColor,
+            SupportsMemoryPriority: modern.SupportsMemoryPriority,
+            SupportsPageableDeviceLocalMemory: modern.SupportsPageableDeviceLocalMemory,
+            SupportsStorageBufferUpdateAfterBind: modern.SupportsStorageBufferUpdateAfterBind,
+            SupportsImageCubeArray: enabledFeatures.ImageCubeArray != 0,
+            HasDedicatedComputeFamily: modern.HasDedicatedComputeFamily,
+            ComputeQueueFamilyIndex: modern.ComputeQueueFamilyIndex,
+            HasDedicatedTransferFamily: modern.HasDedicatedTransferFamily,
+            TransferQueueFamilyIndex: modern.TransferQueueFamilyIndex,
+            SupportsEtc23D: supportsEtc23D,
+            SupportsAstcLdr3D: supportsAstcLdr3D);
     }
 
     internal static (GpuMemoryArchitecture Architecture, bool IsUnifiedMemory) ClassifyMemoryArchitecture(

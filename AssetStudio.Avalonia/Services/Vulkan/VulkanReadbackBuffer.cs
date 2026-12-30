@@ -39,10 +39,10 @@ internal sealed unsafe class VulkanReadbackBuffer
         context.CreateBufferDedicated(
             (ulong)nextBacking,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VulkanMemoryDomain.HostCachedReadback,
             out ulong buffer,
             out var allocation,
-            preferredMemoryProperties: VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            priority: 0.3f);
         if (allocation.MappedPtr == null)
         {
             context.Api.DestroyBuffer(context.Device, buffer, null);
@@ -56,6 +56,14 @@ internal sealed unsafe class VulkanReadbackBuffer
         BackingCapacity = nextBacking;
         _peakRecentBytes = bytes;
         _consecutiveUndersizedUses = 0;
+    }
+
+    internal void InvalidateAfterGpuWrite(VulkanContext context, ulong offset = 0UL, ulong size = VK_WHOLE_SIZE)
+    {
+        if (_allocation.IsValid)
+        {
+            context.InvalidateHostMemoryRange(in _allocation, offset, size);
+        }
     }
 
     internal void RecordCompletedUse(VulkanContext context, long bytesUsed, string operation)
@@ -132,10 +140,10 @@ internal sealed unsafe class VulkanReadbackBuffer
         context.CreateBufferDedicated(
             (ulong)newBackingBytes,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VulkanMemoryDomain.HostCachedReadback,
             out ulong buffer,
             out var allocation,
-            preferredMemoryProperties: VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            priority: 0.3f);
         if (allocation.MappedPtr == null)
         {
             context.Api.DestroyBuffer(context.Device, buffer, null);

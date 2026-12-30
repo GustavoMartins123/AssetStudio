@@ -36,17 +36,21 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
         ShaderPreviewTextureDimension dimension = ShaderPreviewTextureDimension.Texture2D,
         bool includeStencil = false)
     {
-        if (dimension == ShaderPreviewTextureDimension.Texture3D
-            && (PreviewTextureFormatInfo.IsEtc2OrEac(format) || PreviewTextureFormatInfo.IsAstcLdr(format)))
+        if (dimension == ShaderPreviewTextureDimension.Texture3D)
         {
-            return format switch
+            bool unsupportedEtc3D = PreviewTextureFormatInfo.IsEtc2OrEac(format) && !caps.SupportsEtc23D;
+            bool unsupportedAstc3D = PreviewTextureFormatInfo.IsAstcLdr(format) && !caps.SupportsAstcLdr3D;
+            if (unsupportedEtc3D || unsupportedAstc3D)
             {
-                PreviewTextureFormat.EacR11Unorm => new(VK_FORMAT_R16_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacR11ToR16Unorm),
-                PreviewTextureFormat.EacR11Snorm => new(VK_FORMAT_R16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacR11SnormToR16Float),
-                PreviewTextureFormat.EacRg11Unorm => new(VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacRg11ToRg16Float),
-                PreviewTextureFormat.EacRg11Snorm => new(VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacRg11SnormToRg16Float),
-                _ => new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8)
-            };
+                return format switch
+                {
+                    PreviewTextureFormat.EacR11Unorm => new(VK_FORMAT_R16_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacR11ToR16Unorm),
+                    PreviewTextureFormat.EacR11Snorm => new(VK_FORMAT_R16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacR11SnormToR16Float),
+                    PreviewTextureFormat.EacRg11Unorm => new(VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacRg11ToRg16Float),
+                    PreviewTextureFormat.EacRg11Snorm => new(VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacRg11SnormToRg16Float),
+                    _ => new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8)
+                };
+            }
         }
 
         return format switch
@@ -533,6 +537,30 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
     internal static void DecodeCompressedBlockSlice(PreviewTextureFormat format, ReadOnlySpan<byte> compressed,
         int width, int height, Span<byte> bgraOut) =>
         PreviewTextureFormatInfo.DecodeCompressedSliceToBgra8(format, compressed, width, height, bgraOut);
+
+    internal bool IsHardwareCompressed(
+        PreviewTextureFormat format,
+        ShaderPreviewTextureDimension dimension = ShaderPreviewTextureDimension.Texture2D)
+    {
+        ResolvedVkFormat resolved = ResolveTextureFormat(format, srgb: false, dimension: dimension);
+        return resolved.IsCompressed && resolved.UploadTransform == CpuUploadTransform.None;
+    }
+
+    internal static uint ResolveTexelBufferFormat(PreviewTextureFormat format) => format switch
+    {
+        PreviewTextureFormat.Rgba32Float => VK_FORMAT_R32G32B32A32_SFLOAT,
+        PreviewTextureFormat.Rgba16Float => VK_FORMAT_R16G16B16A16_SFLOAT,
+        PreviewTextureFormat.R11G11B10Float => VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+        PreviewTextureFormat.Rgba8Unorm => VK_FORMAT_R8G8B8A8_UNORM,
+        PreviewTextureFormat.Bgra8Unorm => VK_FORMAT_B8G8R8A8_UNORM,
+        PreviewTextureFormat.Rg16Float => VK_FORMAT_R16G16_SFLOAT,
+        PreviewTextureFormat.R32Float => VK_FORMAT_R32_SFLOAT,
+        PreviewTextureFormat.Rg8Unorm => VK_FORMAT_R8G8_UNORM,
+        PreviewTextureFormat.R16Float => VK_FORMAT_R16_SFLOAT,
+        PreviewTextureFormat.R16Unorm => VK_FORMAT_R16_UNORM,
+        PreviewTextureFormat.R8Unorm => VK_FORMAT_R8_UNORM,
+        _ => throw new NotSupportedException($"Preview texture format {format} cannot be bound as a Vulkan texel buffer.")
+    };
 
     internal static ulong AlignUp(ulong value, ulong alignment) => (value + alignment - 1UL) & ~(alignment - 1UL);
 }

@@ -7,16 +7,12 @@ using System.Text;
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
 /// <summary>
-/// Minimal, zero-dependency Vulkan 1.1/1.2 native loader, ABI structs, constants, and
+/// Minimal, zero-dependency Vulkan 1.1-1.4 native loader, ABI structs, constants, and
 /// per-instance / per-device function-pointer dispatch tables.
 /// Loads the platform Vulkan loader dynamically via <see cref="NativeLibrary.TryLoad"/>.
 /// </summary>
 internal static unsafe class VulkanApi
 {
-    // -------------------------------------------------------------------------
-    // API version helpers & core constants
-    // -------------------------------------------------------------------------
-
     internal static uint MakeApiVersion(uint variant, uint major, uint minor, uint patch) =>
         (variant << 29) | (major << 22) | (minor << 12) | patch;
 
@@ -27,6 +23,8 @@ internal static unsafe class VulkanApi
     internal static readonly uint VK_API_VERSION_1_0 = MakeApiVersion(0, 1, 0, 0);
     internal static readonly uint VK_API_VERSION_1_1 = MakeApiVersion(0, 1, 1, 0);
     internal static readonly uint VK_API_VERSION_1_2 = MakeApiVersion(0, 1, 2, 0);
+    internal static readonly uint VK_API_VERSION_1_3 = MakeApiVersion(0, 1, 3, 0);
+    internal static readonly uint VK_API_VERSION_1_4 = MakeApiVersion(0, 1, 4, 0);
 
     internal const uint VK_TRUE = 1;
     internal const uint VK_FALSE = 0;
@@ -54,6 +52,7 @@ internal static unsafe class VulkanApi
     internal const int VK_ERROR_FORMAT_NOT_SUPPORTED = -11;
     internal const int VK_ERROR_FRAGMENTED_POOL = -12;
     internal const int VK_ERROR_OUT_OF_POOL_MEMORY = -1000069000;
+    internal const int VK_PIPELINE_COMPILE_REQUIRED = 1000297000;
 
     // VkStructureType
     internal const uint VK_STRUCTURE_TYPE_APPLICATION_INFO = 0;
@@ -68,6 +67,7 @@ internal static unsafe class VulkanApi
     internal const uint VK_QUERY_TYPE_TIMESTAMP = 2;
     internal const uint VK_QUERY_RESULT_64_BIT = 1;
     internal const uint VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12;
+    internal const uint VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO = 13;
     internal const uint VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO = 14;
     internal const uint VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO = 15;
     internal const uint VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16;
@@ -103,11 +103,20 @@ internal static unsafe class VulkanApi
     internal const uint VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO = 41;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES = 51;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES = 52;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES = 53;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES = 54;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES = 55;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES = 56;
+    internal const uint VK_STRUCTURE_TYPE_RENDERING_INFO = 1000044000;
+    internal const uint VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO = 1000044001;
+    internal const uint VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO = 1000044002;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES = 1000044003;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001;
     internal const uint VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 = 1000059003;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2 = 1000059004;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 = 1000059006;
+    internal const uint VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO = 1000060000;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO = 1000071000;
     internal const uint VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES = 1000071001;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES = 1000071004;
@@ -120,18 +129,47 @@ internal static unsafe class VulkanApi
     internal const uint VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO = 1000077000;
     internal const uint VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR = 1000078003;
     internal const uint VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR = 1000079001;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES = 1000080000;
+    internal const uint VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO = 1000085000;
     internal const uint VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS = 1000127000;
     internal const uint VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO = 1000127001;
     internal const uint VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 = 1000146000;
     internal const uint VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2 = 1000146001;
     internal const uint VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 = 1000146003;
-    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT = 1000237000;
     internal const uint VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO = 1000161000;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES = 1000161001;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES = 1000161002;
     internal const uint VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO = 1000161003;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR = 1000163000;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_PROPERTIES_KHR = 1000163001;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES = 1000207000;
+    internal const uint VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO = 1000207002;
+    internal const uint VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO = 1000207004;
+    internal const uint VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO = 1000207005;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES = 1000221000;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT = 1000237000;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT = 1000238000;
+    internal const uint VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT = 1000238001;
+    internal const uint VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO = 1000244001;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES = 1000257000;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES = 1000261000;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT = 1000267000;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES = 1000276000;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT = 1000286000;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT = 1000287002;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES = 1000297000;
+    internal const uint VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 = 1000314000;
+    internal const uint VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 = 1000314001;
+    internal const uint VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 = 1000314002;
+    internal const uint VK_STRUCTURE_TYPE_DEPENDENCY_INFO = 1000314003;
+    internal const uint VK_STRUCTURE_TYPE_SUBMIT_INFO_2 = 1000314004;
+    internal const uint VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO = 1000314005;
+    internal const uint VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO = 1000314006;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES = 1000314007;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT = 1000377000;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT = 1000412000;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT = 1000455000;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT = 1000499000;
 
     // Instance flags & extension names
     internal const uint VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR = 0x00000001;
@@ -152,10 +190,31 @@ internal static unsafe class VulkanApi
     internal const string VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME = "VK_KHR_get_memory_requirements2";
     internal const string VK_KHR_MAINTENANCE_1_EXTENSION_NAME = "VK_KHR_maintenance1";
     internal const string VK_KHR_MAINTENANCE_3_EXTENSION_NAME = "VK_KHR_maintenance3";
+    internal const string VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME = "VK_KHR_create_renderpass2";
+    internal const string VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME = "VK_KHR_depth_stencil_resolve";
+    internal const string VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME = "VK_KHR_dynamic_rendering";
+    internal const string VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME = "VK_KHR_synchronization2";
+    internal const string VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME = "VK_KHR_timeline_semaphore";
+    internal const string VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME = "VK_KHR_buffer_device_address";
+    internal const string VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME = "VK_KHR_push_descriptor";
+    internal const string VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME = "VK_KHR_descriptor_update_template";
     internal const string VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME = "VK_EXT_descriptor_indexing";
     internal const string VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME = "VK_KHR_draw_indirect_count";
     internal const string VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME = "VK_EXT_shader_viewport_index_layer";
+    internal const string VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME = "VK_EXT_scalar_block_layout";
+    internal const string VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME = "VK_EXT_host_query_reset";
+    internal const string VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME = "VK_EXT_shader_demote_to_helper_invocation";
+    internal const string VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME = "VK_EXT_pipeline_creation_cache_control";
     internal const string VK_EXT_MEMORY_BUDGET_EXTENSION_NAME = "VK_EXT_memory_budget";
+    internal const string VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME = "VK_EXT_memory_priority";
+    internal const string VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME = "VK_EXT_pageable_device_local_memory";
+    internal const string VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME = "VK_EXT_extended_dynamic_state";
+    internal const string VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME = "VK_EXT_extended_dynamic_state2";
+    internal const string VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME = "VK_EXT_extended_dynamic_state3";
+    internal const string VK_EXT_ROBUSTNESS_2_EXTENSION_NAME = "VK_EXT_robustness2";
+    internal const string VK_KHR_ROBUSTNESS_2_EXTENSION_NAME = "VK_KHR_robustness2";
+    internal const string VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME = "VK_EXT_custom_border_color";
+    internal const string VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME = "VK_EXT_dynamic_rendering_unused_attachments";
 
     // External memory & external semaphore handle/feature flags
     internal const uint VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT = 0x00000001;
@@ -194,6 +253,10 @@ internal static unsafe class VulkanApi
     internal const uint VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002;
     internal const uint VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x00000004;
     internal const uint VK_MEMORY_PROPERTY_HOST_CACHED_BIT = 0x00000008;
+    internal const uint VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD = 0x00000040;
+    internal const uint VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD = 0x00000080;
+
+    internal const uint VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT = 0x00000002;
 
     // VkFormat
     internal const uint VK_FORMAT_UNDEFINED = 0;
@@ -327,14 +390,18 @@ internal static unsafe class VulkanApi
     // VkBufferUsageFlagBits
     internal const uint VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x00000001;
     internal const uint VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x00000002;
+    internal const uint VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT = 0x00000004;
+    internal const uint VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT = 0x00000008;
     internal const uint VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT = 0x00000010;
     internal const uint VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT = 0x00000100;
     internal const uint VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = 0x00000020;
     internal const uint VK_BUFFER_USAGE_INDEX_BUFFER_BIT = 0x00000040;
     internal const uint VK_BUFFER_USAGE_VERTEX_BUFFER_BIT = 0x00000080;
+    internal const uint VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT = 0x00020000;
 
     // VkSharingMode
     internal const uint VK_SHARING_MODE_EXCLUSIVE = 0;
+    internal const uint VK_SHARING_MODE_CONCURRENT = 1;
 
     // VkSampleCountFlagBits
     internal const uint VK_SAMPLE_COUNT_1_BIT = 0x00000001;
@@ -368,11 +435,15 @@ internal static unsafe class VulkanApi
     // VkDescriptorPoolCreateFlagBits / VkDescriptorSetLayoutCreateFlagBits / VkDescriptorBindingFlagBits
     internal const uint VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT = 0x00000001;
     internal const uint VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT = 0x00000002;
+    internal const uint VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT = 0x00000001;
     internal const uint VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT = 0x00000002;
     internal const uint VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT = 0x00000001;
     internal const uint VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT = 0x00000002;
     internal const uint VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT = 0x00000004;
     internal const uint VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT = 0x00000008;
+    internal const uint VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET = 0;
+    internal const uint VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS = 1;
+    internal const uint VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT = 0x00000100;
 
     // VkPipelineBindPoint
     internal const uint VK_PIPELINE_BIND_POINT_GRAPHICS = 0;
@@ -383,11 +454,17 @@ internal static unsafe class VulkanApi
 
     // VkPrimitiveTopology
     internal const uint VK_PRIMITIVE_TOPOLOGY_POINT_LIST = 0;
+    internal const uint VK_PRIMITIVE_TOPOLOGY_LINE_LIST = 1;
+    internal const uint VK_PRIMITIVE_TOPOLOGY_LINE_STRIP = 2;
     internal const uint VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST = 3;
+    internal const uint VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP = 4;
+    internal const uint VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN = 5;
     internal const uint VK_PRIMITIVE_TOPOLOGY_PATCH_LIST = 10;
 
     // VkPolygonMode / VkCullModeFlagBits / VkFrontFace
     internal const uint VK_POLYGON_MODE_FILL = 0;
+    internal const uint VK_POLYGON_MODE_LINE = 1;
+    internal const uint VK_POLYGON_MODE_POINT = 2;
     internal const uint VK_CULL_MODE_NONE = 0;
     internal const uint VK_CULL_MODE_FRONT_BIT = 0x00000001;
     internal const uint VK_CULL_MODE_BACK_BIT = 0x00000002;
@@ -446,6 +523,23 @@ internal static unsafe class VulkanApi
     internal const uint VK_DYNAMIC_STATE_SCISSOR = 1;
     internal const uint VK_DYNAMIC_STATE_DEPTH_BIAS = 3;
     internal const uint VK_DYNAMIC_STATE_STENCIL_REFERENCE = 8;
+    internal const uint VK_DYNAMIC_STATE_CULL_MODE = 1000267000;
+    internal const uint VK_DYNAMIC_STATE_FRONT_FACE = 1000267001;
+    internal const uint VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY = 1000267002;
+    internal const uint VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE = 1000267006;
+    internal const uint VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE = 1000267007;
+    internal const uint VK_DYNAMIC_STATE_DEPTH_COMPARE_OP = 1000267008;
+    internal const uint VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE = 1000267010;
+    internal const uint VK_DYNAMIC_STATE_STENCIL_OP = 1000267011;
+    internal const uint VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE = 1000377001;
+    internal const uint VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE = 1000377002;
+    internal const uint VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE = 1000377004;
+    internal const uint VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT = 1000455003;
+    internal const uint VK_DYNAMIC_STATE_POLYGON_MODE_EXT = 1000455004;
+    internal const uint VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT = 1000455007;
+    internal const uint VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT = 1000455010;
+    internal const uint VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT = 1000455011;
+    internal const uint VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT = 1000455012;
 
     // VkFilter / VkSamplerMipmapMode / VkSamplerAddressMode / VkBorderColor
     internal const uint VK_FILTER_NEAREST = 0;
@@ -459,16 +553,24 @@ internal static unsafe class VulkanApi
     internal const uint VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE = 4;
     internal const uint VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK = 0;
 
-    // VkAttachmentLoadOp / VkAttachmentStoreOp / VkSubpassContents
+    // VkAttachmentLoadOp / VkAttachmentStoreOp / VkSubpassContents / Dynamic Rendering
     internal const uint VK_ATTACHMENT_LOAD_OP_LOAD = 0;
     internal const uint VK_ATTACHMENT_LOAD_OP_CLEAR = 1;
     internal const uint VK_ATTACHMENT_LOAD_OP_DONT_CARE = 2;
     internal const uint VK_ATTACHMENT_STORE_OP_STORE = 0;
     internal const uint VK_ATTACHMENT_STORE_OP_DONT_CARE = 1;
+    internal const uint VK_RESOLVE_MODE_NONE = 0;
+    internal const uint VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT = 0x00000001;
     internal const uint VK_SUBPASS_CONTENTS_INLINE = 0;
     internal const uint VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS = 1;
 
+    // VkSemaphoreType / VkSemaphoreWaitFlagBits
+    internal const uint VK_SEMAPHORE_TYPE_BINARY = 0;
+    internal const uint VK_SEMAPHORE_TYPE_TIMELINE = 1;
+    internal const uint VK_SEMAPHORE_WAIT_ANY_BIT = 0x00000001;
+
     // VkCommandPoolCreateFlagBits / VkCommandBufferLevel / VkCommandBufferUsageFlagBits
+    internal const uint VK_COMMAND_POOL_CREATE_TRANSIENT_BIT = 0x00000001;
     internal const uint VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 0x00000002;
     internal const uint VK_COMMAND_BUFFER_LEVEL_PRIMARY = 0;
     internal const uint VK_COMMAND_BUFFER_LEVEL_SECONDARY = 1;
@@ -516,6 +618,57 @@ internal static unsafe class VulkanApi
     internal const uint VK_ACCESS_HOST_WRITE_BIT = 0x00004000;
     internal const uint VK_ACCESS_MEMORY_READ_BIT = 0x00008000;
     internal const uint VK_ACCESS_MEMORY_WRITE_BIT = 0x00010000;
+
+    // VkPipelineStageFlagBits2
+    internal const ulong VK_PIPELINE_STAGE_2_NONE = 0UL;
+    internal const ulong VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT = 0x00000001UL;
+    internal const ulong VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT = 0x00000002UL;
+    internal const ulong VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT = 0x00000004UL;
+    internal const ulong VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT = 0x00000008UL;
+    internal const ulong VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT = 0x00000010UL;
+    internal const ulong VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT = 0x00000020UL;
+    internal const ulong VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT = 0x00000040UL;
+    internal const ulong VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT = 0x00000080UL;
+    internal const ulong VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT = 0x00000100UL;
+    internal const ulong VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT = 0x00000200UL;
+    internal const ulong VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT = 0x00000400UL;
+    internal const ulong VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT = 0x00000800UL;
+    internal const ulong VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT = 0x00001000UL;
+    internal const ulong VK_PIPELINE_STAGE_2_TRANSFER_BIT = 0x00001000UL;
+    internal const ulong VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT = 0x00002000UL;
+    internal const ulong VK_PIPELINE_STAGE_2_HOST_BIT = 0x00004000UL;
+    internal const ulong VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT = 0x00008000UL;
+    internal const ulong VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT = 0x00010000UL;
+    internal const ulong VK_PIPELINE_STAGE_2_COPY_BIT = 0x100000000UL;
+    internal const ulong VK_PIPELINE_STAGE_2_RESOLVE_BIT = 0x200000000UL;
+    internal const ulong VK_PIPELINE_STAGE_2_BLIT_BIT = 0x400000000UL;
+    internal const ulong VK_PIPELINE_STAGE_2_CLEAR_BIT = 0x800000000UL;
+    internal const ulong VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT = 0x1000000000UL;
+    internal const ulong VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT = 0x2000000000UL;
+    internal const ulong VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT = 0x4000000000UL;
+
+    // VkAccessFlagBits2
+    internal const ulong VK_ACCESS_2_NONE = 0UL;
+    internal const ulong VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT = 0x00000001UL;
+    internal const ulong VK_ACCESS_2_INDEX_READ_BIT = 0x00000002UL;
+    internal const ulong VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT = 0x00000004UL;
+    internal const ulong VK_ACCESS_2_UNIFORM_READ_BIT = 0x00000008UL;
+    internal const ulong VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT = 0x00000010UL;
+    internal const ulong VK_ACCESS_2_SHADER_READ_BIT = 0x00000020UL;
+    internal const ulong VK_ACCESS_2_SHADER_WRITE_BIT = 0x00000040UL;
+    internal const ulong VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT = 0x00000080UL;
+    internal const ulong VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT = 0x00000100UL;
+    internal const ulong VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT = 0x00000200UL;
+    internal const ulong VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT = 0x00000400UL;
+    internal const ulong VK_ACCESS_2_TRANSFER_READ_BIT = 0x00000800UL;
+    internal const ulong VK_ACCESS_2_TRANSFER_WRITE_BIT = 0x00001000UL;
+    internal const ulong VK_ACCESS_2_HOST_READ_BIT = 0x00002000UL;
+    internal const ulong VK_ACCESS_2_HOST_WRITE_BIT = 0x00004000UL;
+    internal const ulong VK_ACCESS_2_MEMORY_READ_BIT = 0x00008000UL;
+    internal const ulong VK_ACCESS_2_MEMORY_WRITE_BIT = 0x00010000UL;
+    internal const ulong VK_ACCESS_2_SHADER_SAMPLED_READ_BIT = 0x100000000UL;
+    internal const ulong VK_ACCESS_2_SHADER_STORAGE_READ_BIT = 0x200000000UL;
+    internal const ulong VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT = 0x400000000UL;
 
     // -------------------------------------------------------------------------
     // Dynamic library loader
@@ -614,6 +767,7 @@ internal static unsafe class VulkanApi
         VK_ERROR_FORMAT_NOT_SUPPORTED => "VK_ERROR_FORMAT_NOT_SUPPORTED",
         VK_ERROR_FRAGMENTED_POOL => "VK_ERROR_FRAGMENTED_POOL",
         VK_ERROR_OUT_OF_POOL_MEMORY => "VK_ERROR_OUT_OF_POOL_MEMORY",
+        VK_PIPELINE_COMPILE_REQUIRED => "VK_PIPELINE_COMPILE_REQUIRED",
         _ => $"VK_RESULT_{result}"
     };
 
@@ -689,6 +843,7 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, void*, void> DestroyDevice;
         internal readonly delegate* unmanaged<nint, uint, uint, nint*, void> GetDeviceQueue;
         internal readonly delegate* unmanaged<nint, uint, VkSubmitInfo*, ulong, int> QueueSubmit;
+        internal readonly delegate* unmanaged<nint, uint, VkSubmitInfo2*, ulong, int> QueueSubmit2;
         internal readonly delegate* unmanaged<nint, int> QueueWaitIdle;
         internal readonly delegate* unmanaged<nint, int> DeviceWaitIdle;
 
@@ -699,13 +854,17 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, ulong, void> UnmapMemory;
         internal readonly delegate* unmanaged<nint, uint, VkMappedMemoryRange*, int> FlushMappedMemoryRanges;
         internal readonly delegate* unmanaged<nint, uint, VkMappedMemoryRange*, int> InvalidateMappedMemoryRanges;
+        internal readonly delegate* unmanaged<nint, ulong, float, void> SetDeviceMemoryPriorityEXT;
 
         // Buffers
         internal readonly delegate* unmanaged<nint, VkBufferCreateInfo*, void*, ulong*, int> CreateBuffer;
         internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroyBuffer;
+        internal readonly delegate* unmanaged<nint, VkBufferViewCreateInfo*, void*, ulong*, int> CreateBufferView;
+        internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroyBufferView;
         internal readonly delegate* unmanaged<nint, ulong, VkMemoryRequirements*, void> GetBufferMemoryRequirements;
         internal readonly delegate* unmanaged<nint, VkBufferMemoryRequirementsInfo2*, VkMemoryRequirements2*, void> GetBufferMemoryRequirements2;
         internal readonly delegate* unmanaged<nint, ulong, ulong, ulong, int> BindBufferMemory;
+        internal readonly delegate* unmanaged<nint, VkBufferDeviceAddressInfo*, ulong> GetBufferDeviceAddress;
 
         // Images, Views & Samplers
         internal readonly delegate* unmanaged<nint, VkImageCreateInfo*, void*, ulong*, int> CreateImage;
@@ -736,6 +895,9 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, VkDescriptorSetAllocateInfo*, ulong*, int> AllocateDescriptorSets;
         internal readonly delegate* unmanaged<nint, ulong, uint, ulong*, int> FreeDescriptorSets;
         internal readonly delegate* unmanaged<nint, uint, VkWriteDescriptorSet*, uint, void*, void> UpdateDescriptorSets;
+        internal readonly delegate* unmanaged<nint, VkDescriptorUpdateTemplateCreateInfo*, void*, ulong*, int> CreateDescriptorUpdateTemplate;
+        internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroyDescriptorUpdateTemplate;
+        internal readonly delegate* unmanaged<nint, ulong, ulong, void*, void> UpdateDescriptorSetWithTemplate;
         internal readonly delegate* unmanaged<nint, VkRenderPassCreateInfo*, void*, ulong*, int> CreateRenderPass;
         internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroyRenderPass;
         internal readonly delegate* unmanaged<nint, VkFramebufferCreateInfo*, void*, ulong*, int> CreateFramebuffer;
@@ -758,6 +920,9 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, uint, int> ResetCommandBuffer;
         internal readonly delegate* unmanaged<nint, VkSemaphoreCreateInfo*, void*, ulong*, int> CreateSemaphore;
         internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroySemaphore;
+        internal readonly delegate* unmanaged<nint, ulong, ulong*, int> GetSemaphoreCounterValue;
+        internal readonly delegate* unmanaged<nint, VkSemaphoreWaitInfo*, ulong, int> WaitSemaphores;
+        internal readonly delegate* unmanaged<nint, VkSemaphoreSignalInfo*, int> SignalSemaphore;
         internal readonly delegate* unmanaged<nint, VkFenceCreateInfo*, void*, ulong*, int> CreateFence;
         internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroyFence;
         internal readonly delegate* unmanaged<nint, uint, ulong*, uint, ulong, int> WaitForFences;
@@ -765,6 +930,7 @@ internal static unsafe class VulkanApi
 
         // Command Recording
         internal readonly delegate* unmanaged<nint, uint, uint, uint, uint, VkMemoryBarrier*, uint, VkBufferMemoryBarrier*, uint, VkImageMemoryBarrier*, void> CmdPipelineBarrier;
+        internal readonly delegate* unmanaged<nint, VkDependencyInfo*, void> CmdPipelineBarrier2;
         internal readonly delegate* unmanaged<nint, ulong, uint, VkClearColorValue*, uint, VkImageSubresourceRange*, void> CmdClearColorImage;
         internal readonly delegate* unmanaged<nint, ulong, uint, VkClearDepthStencilValue*, uint, VkImageSubresourceRange*, void> CmdClearDepthStencilImage;
         internal readonly delegate* unmanaged<nint, uint, VkClearAttachment*, uint, VkClearRect*, void> CmdClearAttachments;
@@ -773,8 +939,10 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, ulong, uint, ulong, uint, VkBufferImageCopy*, void> CmdCopyImageToBuffer;
         internal readonly delegate* unmanaged<nint, VkQueryPoolCreateInfo*, void*, ulong*, int> CreateQueryPool;
         internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroyQueryPool;
+        internal readonly delegate* unmanaged<nint, ulong, uint, uint, void> ResetQueryPool;
         internal readonly delegate* unmanaged<nint, ulong, uint, uint, void> CmdResetQueryPool;
         internal readonly delegate* unmanaged<nint, uint, ulong, uint, void> CmdWriteTimestamp;
+        internal readonly delegate* unmanaged<nint, ulong, ulong, uint, void> CmdWriteTimestamp2;
         internal readonly delegate* unmanaged<nint, ulong, uint, uint, nuint, void*, ulong, uint, int> GetQueryPoolResults;
         internal readonly delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageCopy*, void> CmdCopyImage;
         internal readonly delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageBlit*, uint, void> CmdBlitImage;
@@ -783,11 +951,32 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, ulong, ulong, ulong, void*, void> CmdUpdateBuffer;
         internal readonly delegate* unmanaged<nint, VkRenderPassBeginInfo*, uint, void> CmdBeginRenderPass;
         internal readonly delegate* unmanaged<nint, void> CmdEndRenderPass;
+        internal readonly delegate* unmanaged<nint, VkRenderingInfo*, void> CmdBeginRendering;
+        internal readonly delegate* unmanaged<nint, void> CmdEndRendering;
         internal readonly delegate* unmanaged<nint, uint, ulong, void> CmdBindPipeline;
         internal readonly delegate* unmanaged<nint, uint, uint, VkViewport*, void> CmdSetViewport;
         internal readonly delegate* unmanaged<nint, uint, uint, VkRect2D*, void> CmdSetScissor;
         internal readonly delegate* unmanaged<nint, uint, uint, void> CmdSetStencilReference;
         internal readonly delegate* unmanaged<nint, float, float, float, void> CmdSetDepthBias;
+        internal readonly delegate* unmanaged<nint, uint, void> CmdSetCullMode;
+        internal readonly delegate* unmanaged<nint, uint, void> CmdSetFrontFace;
+        internal readonly delegate* unmanaged<nint, uint, void> CmdSetPrimitiveTopology;
+        internal readonly delegate* unmanaged<nint, uint, void> CmdSetDepthTestEnable;
+        internal readonly delegate* unmanaged<nint, uint, void> CmdSetDepthWriteEnable;
+        internal readonly delegate* unmanaged<nint, uint, void> CmdSetDepthCompareOp;
+        internal readonly delegate* unmanaged<nint, uint, void> CmdSetStencilTestEnable;
+        internal readonly delegate* unmanaged<nint, uint, uint, uint, uint, uint, void> CmdSetStencilOp;
+        internal readonly delegate* unmanaged<nint, uint, void> CmdSetDepthBiasEnable;
+        internal readonly delegate* unmanaged<nint, uint, void> CmdSetPrimitiveRestartEnable;
+        internal readonly delegate* unmanaged<nint, uint, void> CmdSetRasterizerDiscardEnable;
+        internal readonly delegate* unmanaged<nint, uint, void> CmdSetPolygonModeEXT;
+        internal readonly delegate* unmanaged<nint, uint, void> CmdSetDepthClampEnableEXT;
+        internal readonly delegate* unmanaged<nint, uint, uint, uint*, void> CmdSetColorBlendEnableEXT;
+        internal readonly delegate* unmanaged<nint, uint, uint, VkColorBlendEquationEXT*, void> CmdSetColorBlendEquationEXT;
+        internal readonly delegate* unmanaged<nint, uint, uint, uint*, void> CmdSetColorWriteMaskEXT;
+        internal readonly delegate* unmanaged<nint, uint, void> CmdSetAlphaToCoverageEnableEXT;
+        internal readonly delegate* unmanaged<nint, ulong, uint, uint, uint, void*, void> CmdPushConstants;
+        internal readonly delegate* unmanaged<nint, uint, ulong, uint, uint, VkWriteDescriptorSet*, void> CmdPushDescriptorSet;
         internal readonly delegate* unmanaged<nint, uint, ulong, uint, uint, ulong*, uint, uint*, void> CmdBindDescriptorSets;
         internal readonly delegate* unmanaged<nint, uint, uint, ulong*, ulong*, void> CmdBindVertexBuffers;
         internal readonly delegate* unmanaged<nint, ulong, ulong, uint, void> CmdBindIndexBuffer;
@@ -810,9 +999,20 @@ internal static unsafe class VulkanApi
                 return p;
             }
 
+            nint LoadOptional(string coreName, string? extName = null)
+            {
+                nint p = GetDeviceProc(getDeviceProcAddr, device, coreName);
+                if (p == 0 && extName != null)
+                {
+                    p = GetDeviceProc(getDeviceProcAddr, device, extName);
+                }
+                return p;
+            }
+
             DestroyDevice = (delegate* unmanaged<nint, void*, void>)Load("vkDestroyDevice");
             GetDeviceQueue = (delegate* unmanaged<nint, uint, uint, nint*, void>)Load("vkGetDeviceQueue");
             QueueSubmit = (delegate* unmanaged<nint, uint, VkSubmitInfo*, ulong, int>)Load("vkQueueSubmit");
+            QueueSubmit2 = (delegate* unmanaged<nint, uint, VkSubmitInfo2*, ulong, int>)LoadOptional("vkQueueSubmit2", "vkQueueSubmit2KHR");
             QueueWaitIdle = (delegate* unmanaged<nint, int>)Load("vkQueueWaitIdle");
             DeviceWaitIdle = (delegate* unmanaged<nint, int>)Load("vkDeviceWaitIdle");
 
@@ -822,14 +1022,16 @@ internal static unsafe class VulkanApi
             UnmapMemory = (delegate* unmanaged<nint, ulong, void>)Load("vkUnmapMemory");
             FlushMappedMemoryRanges = (delegate* unmanaged<nint, uint, VkMappedMemoryRange*, int>)Load("vkFlushMappedMemoryRanges");
             InvalidateMappedMemoryRanges = (delegate* unmanaged<nint, uint, VkMappedMemoryRange*, int>)Load("vkInvalidateMappedMemoryRanges");
+            SetDeviceMemoryPriorityEXT = (delegate* unmanaged<nint, ulong, float, void>)LoadOptional("vkSetDeviceMemoryPriorityEXT");
 
             CreateBuffer = (delegate* unmanaged<nint, VkBufferCreateInfo*, void*, ulong*, int>)Load("vkCreateBuffer");
             DestroyBuffer = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyBuffer");
+            CreateBufferView = (delegate* unmanaged<nint, VkBufferViewCreateInfo*, void*, ulong*, int>)Load("vkCreateBufferView");
+            DestroyBufferView = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyBufferView");
             GetBufferMemoryRequirements = (delegate* unmanaged<nint, ulong, VkMemoryRequirements*, void>)Load("vkGetBufferMemoryRequirements");
-            nint bufMemReq2 = GetDeviceProc(getDeviceProcAddr, device, "vkGetBufferMemoryRequirements2");
-            if (bufMemReq2 == 0) bufMemReq2 = GetDeviceProc(getDeviceProcAddr, device, "vkGetBufferMemoryRequirements2KHR");
-            GetBufferMemoryRequirements2 = (delegate* unmanaged<nint, VkBufferMemoryRequirementsInfo2*, VkMemoryRequirements2*, void>)bufMemReq2;
+            GetBufferMemoryRequirements2 = (delegate* unmanaged<nint, VkBufferMemoryRequirementsInfo2*, VkMemoryRequirements2*, void>)LoadOptional("vkGetBufferMemoryRequirements2", "vkGetBufferMemoryRequirements2KHR");
             BindBufferMemory = (delegate* unmanaged<nint, ulong, ulong, ulong, int>)Load("vkBindBufferMemory");
+            GetBufferDeviceAddress = (delegate* unmanaged<nint, VkBufferDeviceAddressInfo*, ulong>)LoadOptional("vkGetBufferDeviceAddress", "vkGetBufferDeviceAddressKHR");
 
             CreateImage = (delegate* unmanaged<nint, VkImageCreateInfo*, void*, ulong*, int>)Load("vkCreateImage");
             DestroyImage = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyImage");
@@ -860,6 +1062,9 @@ internal static unsafe class VulkanApi
             AllocateDescriptorSets = (delegate* unmanaged<nint, VkDescriptorSetAllocateInfo*, ulong*, int>)Load("vkAllocateDescriptorSets");
             FreeDescriptorSets = (delegate* unmanaged<nint, ulong, uint, ulong*, int>)Load("vkFreeDescriptorSets");
             UpdateDescriptorSets = (delegate* unmanaged<nint, uint, VkWriteDescriptorSet*, uint, void*, void>)Load("vkUpdateDescriptorSets");
+            CreateDescriptorUpdateTemplate = (delegate* unmanaged<nint, VkDescriptorUpdateTemplateCreateInfo*, void*, ulong*, int>)LoadOptional("vkCreateDescriptorUpdateTemplate", "vkCreateDescriptorUpdateTemplateKHR");
+            DestroyDescriptorUpdateTemplate = (delegate* unmanaged<nint, ulong, void*, void>)LoadOptional("vkDestroyDescriptorUpdateTemplate", "vkDestroyDescriptorUpdateTemplateKHR");
+            UpdateDescriptorSetWithTemplate = (delegate* unmanaged<nint, ulong, ulong, void*, void>)LoadOptional("vkUpdateDescriptorSetWithTemplate", "vkUpdateDescriptorSetWithTemplateKHR");
             CreateRenderPass = (delegate* unmanaged<nint, VkRenderPassCreateInfo*, void*, ulong*, int>)Load("vkCreateRenderPass");
             DestroyRenderPass = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyRenderPass");
             CreateFramebuffer = (delegate* unmanaged<nint, VkFramebufferCreateInfo*, void*, ulong*, int>)Load("vkCreateFramebuffer");
@@ -881,12 +1086,16 @@ internal static unsafe class VulkanApi
             ResetCommandBuffer = (delegate* unmanaged<nint, uint, int>)Load("vkResetCommandBuffer");
             CreateSemaphore = (delegate* unmanaged<nint, VkSemaphoreCreateInfo*, void*, ulong*, int>)Load("vkCreateSemaphore");
             DestroySemaphore = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroySemaphore");
+            GetSemaphoreCounterValue = (delegate* unmanaged<nint, ulong, ulong*, int>)LoadOptional("vkGetSemaphoreCounterValue", "vkGetSemaphoreCounterValueKHR");
+            WaitSemaphores = (delegate* unmanaged<nint, VkSemaphoreWaitInfo*, ulong, int>)LoadOptional("vkWaitSemaphores", "vkWaitSemaphoresKHR");
+            SignalSemaphore = (delegate* unmanaged<nint, VkSemaphoreSignalInfo*, int>)LoadOptional("vkSignalSemaphore", "vkSignalSemaphoreKHR");
             CreateFence = (delegate* unmanaged<nint, VkFenceCreateInfo*, void*, ulong*, int>)Load("vkCreateFence");
             DestroyFence = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyFence");
             WaitForFences = (delegate* unmanaged<nint, uint, ulong*, uint, ulong, int>)Load("vkWaitForFences");
             ResetFences = (delegate* unmanaged<nint, uint, ulong*, int>)Load("vkResetFences");
 
             CmdPipelineBarrier = (delegate* unmanaged<nint, uint, uint, uint, uint, VkMemoryBarrier*, uint, VkBufferMemoryBarrier*, uint, VkImageMemoryBarrier*, void>)Load("vkCmdPipelineBarrier");
+            CmdPipelineBarrier2 = (delegate* unmanaged<nint, VkDependencyInfo*, void>)LoadOptional("vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR");
             CmdClearColorImage = (delegate* unmanaged<nint, ulong, uint, VkClearColorValue*, uint, VkImageSubresourceRange*, void>)Load("vkCmdClearColorImage");
             CmdClearDepthStencilImage = (delegate* unmanaged<nint, ulong, uint, VkClearDepthStencilValue*, uint, VkImageSubresourceRange*, void>)Load("vkCmdClearDepthStencilImage");
             CmdClearAttachments = (delegate* unmanaged<nint, uint, VkClearAttachment*, uint, VkClearRect*, void>)Load("vkCmdClearAttachments");
@@ -895,8 +1104,10 @@ internal static unsafe class VulkanApi
             CmdCopyImageToBuffer = (delegate* unmanaged<nint, ulong, uint, ulong, uint, VkBufferImageCopy*, void>)Load("vkCmdCopyImageToBuffer");
             CreateQueryPool = (delegate* unmanaged<nint, VkQueryPoolCreateInfo*, void*, ulong*, int>)Load("vkCreateQueryPool");
             DestroyQueryPool = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyQueryPool");
+            ResetQueryPool = (delegate* unmanaged<nint, ulong, uint, uint, void>)LoadOptional("vkResetQueryPool", "vkResetQueryPoolEXT");
             CmdResetQueryPool = (delegate* unmanaged<nint, ulong, uint, uint, void>)Load("vkCmdResetQueryPool");
             CmdWriteTimestamp = (delegate* unmanaged<nint, uint, ulong, uint, void>)Load("vkCmdWriteTimestamp");
+            CmdWriteTimestamp2 = (delegate* unmanaged<nint, ulong, ulong, uint, void>)LoadOptional("vkCmdWriteTimestamp2", "vkCmdWriteTimestamp2KHR");
             GetQueryPoolResults = (delegate* unmanaged<nint, ulong, uint, uint, nuint, void*, ulong, uint, int>)Load("vkGetQueryPoolResults");
             CmdCopyImage = (delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageCopy*, void>)Load("vkCmdCopyImage");
             CmdBlitImage = (delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageBlit*, uint, void>)Load("vkCmdBlitImage");
@@ -905,11 +1116,32 @@ internal static unsafe class VulkanApi
             CmdUpdateBuffer = (delegate* unmanaged<nint, ulong, ulong, ulong, void*, void>)Load("vkCmdUpdateBuffer");
             CmdBeginRenderPass = (delegate* unmanaged<nint, VkRenderPassBeginInfo*, uint, void>)Load("vkCmdBeginRenderPass");
             CmdEndRenderPass = (delegate* unmanaged<nint, void>)Load("vkCmdEndRenderPass");
+            CmdBeginRendering = (delegate* unmanaged<nint, VkRenderingInfo*, void>)LoadOptional("vkCmdBeginRendering", "vkCmdBeginRenderingKHR");
+            CmdEndRendering = (delegate* unmanaged<nint, void>)LoadOptional("vkCmdEndRendering", "vkCmdEndRenderingKHR");
             CmdBindPipeline = (delegate* unmanaged<nint, uint, ulong, void>)Load("vkCmdBindPipeline");
             CmdSetViewport = (delegate* unmanaged<nint, uint, uint, VkViewport*, void>)Load("vkCmdSetViewport");
             CmdSetScissor = (delegate* unmanaged<nint, uint, uint, VkRect2D*, void>)Load("vkCmdSetScissor");
             CmdSetStencilReference = (delegate* unmanaged<nint, uint, uint, void>)Load("vkCmdSetStencilReference");
             CmdSetDepthBias = (delegate* unmanaged<nint, float, float, float, void>)Load("vkCmdSetDepthBias");
+            CmdSetCullMode = (delegate* unmanaged<nint, uint, void>)LoadOptional("vkCmdSetCullMode", "vkCmdSetCullModeEXT");
+            CmdSetFrontFace = (delegate* unmanaged<nint, uint, void>)LoadOptional("vkCmdSetFrontFace", "vkCmdSetFrontFaceEXT");
+            CmdSetPrimitiveTopology = (delegate* unmanaged<nint, uint, void>)LoadOptional("vkCmdSetPrimitiveTopology", "vkCmdSetPrimitiveTopologyEXT");
+            CmdSetDepthTestEnable = (delegate* unmanaged<nint, uint, void>)LoadOptional("vkCmdSetDepthTestEnable", "vkCmdSetDepthTestEnableEXT");
+            CmdSetDepthWriteEnable = (delegate* unmanaged<nint, uint, void>)LoadOptional("vkCmdSetDepthWriteEnable", "vkCmdSetDepthWriteEnableEXT");
+            CmdSetDepthCompareOp = (delegate* unmanaged<nint, uint, void>)LoadOptional("vkCmdSetDepthCompareOp", "vkCmdSetDepthCompareOpEXT");
+            CmdSetStencilTestEnable = (delegate* unmanaged<nint, uint, void>)LoadOptional("vkCmdSetStencilTestEnable", "vkCmdSetStencilTestEnableEXT");
+            CmdSetStencilOp = (delegate* unmanaged<nint, uint, uint, uint, uint, uint, void>)LoadOptional("vkCmdSetStencilOp", "vkCmdSetStencilOpEXT");
+            CmdSetDepthBiasEnable = (delegate* unmanaged<nint, uint, void>)LoadOptional("vkCmdSetDepthBiasEnable", "vkCmdSetDepthBiasEnableEXT");
+            CmdSetPrimitiveRestartEnable = (delegate* unmanaged<nint, uint, void>)LoadOptional("vkCmdSetPrimitiveRestartEnable", "vkCmdSetPrimitiveRestartEnableEXT");
+            CmdSetRasterizerDiscardEnable = (delegate* unmanaged<nint, uint, void>)LoadOptional("vkCmdSetRasterizerDiscardEnable", "vkCmdSetRasterizerDiscardEnableEXT");
+            CmdSetPolygonModeEXT = (delegate* unmanaged<nint, uint, void>)LoadOptional("vkCmdSetPolygonModeEXT");
+            CmdSetDepthClampEnableEXT = (delegate* unmanaged<nint, uint, void>)LoadOptional("vkCmdSetDepthClampEnableEXT");
+            CmdSetColorBlendEnableEXT = (delegate* unmanaged<nint, uint, uint, uint*, void>)LoadOptional("vkCmdSetColorBlendEnableEXT");
+            CmdSetColorBlendEquationEXT = (delegate* unmanaged<nint, uint, uint, VkColorBlendEquationEXT*, void>)LoadOptional("vkCmdSetColorBlendEquationEXT");
+            CmdSetColorWriteMaskEXT = (delegate* unmanaged<nint, uint, uint, uint*, void>)LoadOptional("vkCmdSetColorWriteMaskEXT");
+            CmdSetAlphaToCoverageEnableEXT = (delegate* unmanaged<nint, uint, void>)LoadOptional("vkCmdSetAlphaToCoverageEnableEXT");
+            CmdPushConstants = (delegate* unmanaged<nint, ulong, uint, uint, uint, void*, void>)Load("vkCmdPushConstants");
+            CmdPushDescriptorSet = (delegate* unmanaged<nint, uint, ulong, uint, uint, VkWriteDescriptorSet*, void>)LoadOptional("vkCmdPushDescriptorSet", "vkCmdPushDescriptorSetKHR");
             CmdBindDescriptorSets = (delegate* unmanaged<nint, uint, ulong, uint, uint, ulong*, uint, uint*, void>)Load("vkCmdBindDescriptorSets");
             CmdBindVertexBuffers = (delegate* unmanaged<nint, uint, uint, ulong*, ulong*, void>)Load("vkCmdBindVertexBuffers");
             CmdBindIndexBuffer = (delegate* unmanaged<nint, ulong, ulong, uint, void>)Load("vkCmdBindIndexBuffer");
@@ -1269,16 +1501,521 @@ internal static unsafe class VulkanApi
     {
         public uint SType;
         public void* PNext;
-        public uint SamplerMirrorClampToEdge, DrawIndirectCount;
-        public fixed uint StorageAndArithmeticFeatures[7];
+        public uint SamplerMirrorClampToEdge;
+        public uint DrawIndirectCount;
+        public uint StorageBuffer8BitAccess;
+        public uint UniformAndStorageBuffer8BitAccess;
+        public uint StoragePushConstant8;
+        public uint ShaderBufferInt64Atomics;
+        public uint ShaderSharedInt64Atomics;
+        public uint ShaderFloat16;
+        public uint ShaderInt8;
         public uint DescriptorIndexing;
-        public uint InputAttachmentDynamic, UniformTexelDynamic, StorageTexelDynamic;
-        public uint UniformBufferNonUniform, SampledImageNonUniform, StorageBufferNonUniform;
-        public uint StorageImageNonUniform, InputAttachmentNonUniform, UniformTexelNonUniform, StorageTexelNonUniform;
-        public uint UniformBufferUpdate, SampledImageUpdate, StorageImageUpdate, StorageBufferUpdate;
-        public uint UniformTexelUpdate, StorageTexelUpdate, UpdateUnused, PartiallyBound, VariableCount, RuntimeDescriptorArray;
-        public fixed uint PreOutputFeatures[14];
-        public uint ShaderOutputViewportIndex, ShaderOutputLayer, SubgroupBroadcastDynamicId;
+        public uint InputAttachmentDynamic;
+        public uint UniformTexelDynamic;
+        public uint StorageTexelDynamic;
+        public uint UniformBufferNonUniform;
+        public uint SampledImageNonUniform;
+        public uint StorageBufferNonUniform;
+        public uint StorageImageNonUniform;
+        public uint InputAttachmentNonUniform;
+        public uint UniformTexelNonUniform;
+        public uint StorageTexelNonUniform;
+        public uint UniformBufferUpdate;
+        public uint SampledImageUpdate;
+        public uint StorageImageUpdate;
+        public uint StorageBufferUpdate;
+        public uint UniformTexelUpdate;
+        public uint StorageTexelUpdate;
+        public uint UpdateUnused;
+        public uint PartiallyBound;
+        public uint VariableCount;
+        public uint RuntimeDescriptorArray;
+        public uint SamplerFilterMinmax;
+        public uint ScalarBlockLayout;
+        public uint ImagelessFramebuffer;
+        public uint UniformBufferStandardLayout;
+        public uint ShaderSubgroupExtendedTypes;
+        public uint SeparateDepthStencilLayouts;
+        public uint HostQueryReset;
+        public uint TimelineSemaphore;
+        public uint BufferDeviceAddress;
+        public uint BufferDeviceAddressCaptureReplay;
+        public uint BufferDeviceAddressMultiDevice;
+        public uint VulkanMemoryModel;
+        public uint VulkanMemoryModelDeviceScope;
+        public uint VulkanMemoryModelAvailabilityVisibilityChains;
+        public uint ShaderOutputViewportIndex;
+        public uint ShaderOutputLayer;
+        public uint SubgroupBroadcastDynamicId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceVulkan13Features
+    {
+        public uint SType;
+        public void* PNext;
+        public uint RobustImageAccess;
+        public uint InlineUniformBlock;
+        public uint DescriptorBindingInlineUniformBlockUpdateAfterBind;
+        public uint PipelineCreationCacheControl;
+        public uint PrivateData;
+        public uint ShaderDemoteToHelperInvocation;
+        public uint ShaderTerminateInvocation;
+        public uint SubgroupSizeControl;
+        public uint ComputeFullSubgroups;
+        public uint Synchronization2;
+        public uint TextureCompressionASTC_HDR;
+        public uint ShaderZeroInitializeWorkgroupMemory;
+        public uint DynamicRendering;
+        public uint ShaderIntegerDotProduct;
+        public uint Maintenance4;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceVulkan14Features
+    {
+        public uint SType;
+        public void* PNext;
+        public uint GlobalPriorityQuery;
+        public uint ShaderSubgroupRotate;
+        public uint ShaderSubgroupRotateClustered;
+        public uint ShaderFloatControls2;
+        public uint ShaderExpectAssume;
+        public uint RectangularLines;
+        public uint BresenhamLines;
+        public uint SmoothLines;
+        public uint StippledRectangularLines;
+        public uint StippledBresenhamLines;
+        public uint StippledSmoothLines;
+        public uint VertexAttributeInstanceRateDivisor;
+        public uint VertexAttributeInstanceRateZeroDivisor;
+        public uint IndexTypeUint8;
+        public uint DynamicRenderingLocalRead;
+        public uint Maintenance5;
+        public uint Maintenance6;
+        public uint PipelineProtectedAccess;
+        public uint PipelineRobustness;
+        public uint HostImageCopy;
+        public uint PushDescriptor;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDevicePushDescriptorProperties
+    {
+        public uint SType;
+        public void* PNext;
+        public uint MaxPushDescriptors;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceDynamicRenderingFeatures
+    {
+        public uint SType;
+        public void* PNext;
+        public uint DynamicRendering;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceSynchronization2Features
+    {
+        public uint SType;
+        public void* PNext;
+        public uint Synchronization2;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceTimelineSemaphoreFeatures
+    {
+        public uint SType;
+        public void* PNext;
+        public uint TimelineSemaphore;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceBufferDeviceAddressFeatures
+    {
+        public uint SType;
+        public void* PNext;
+        public uint BufferDeviceAddress;
+        public uint BufferDeviceAddressCaptureReplay;
+        public uint BufferDeviceAddressMultiDevice;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceScalarBlockLayoutFeatures
+    {
+        public uint SType;
+        public void* PNext;
+        public uint ScalarBlockLayout;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceHostQueryResetFeatures
+    {
+        public uint SType;
+        public void* PNext;
+        public uint HostQueryReset;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures
+    {
+        public uint SType;
+        public void* PNext;
+        public uint ShaderDemoteToHelperInvocation;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDevicePipelineCreationCacheControlFeatures
+    {
+        public uint SType;
+        public void* PNext;
+        public uint PipelineCreationCacheControl;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceExtendedDynamicStateFeaturesEXT
+    {
+        public uint SType;
+        public void* PNext;
+        public uint ExtendedDynamicState;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceExtendedDynamicState2FeaturesEXT
+    {
+        public uint SType;
+        public void* PNext;
+        public uint ExtendedDynamicState2;
+        public uint ExtendedDynamicState2LogicOp;
+        public uint ExtendedDynamicState2PatchControlPoints;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceExtendedDynamicState3FeaturesEXT
+    {
+        public uint SType;
+        public void* PNext;
+        public uint ExtendedDynamicState3TessellationDomainOrigin;
+        public uint ExtendedDynamicState3DepthClampEnable;
+        public uint ExtendedDynamicState3PolygonMode;
+        public uint ExtendedDynamicState3RasterizationSamples;
+        public uint ExtendedDynamicState3SampleMask;
+        public uint ExtendedDynamicState3AlphaToCoverageEnable;
+        public uint ExtendedDynamicState3AlphaToOneEnable;
+        public uint ExtendedDynamicState3LogicOpEnable;
+        public uint ExtendedDynamicState3ColorBlendEnable;
+        public uint ExtendedDynamicState3ColorBlendEquation;
+        public uint ExtendedDynamicState3ColorWriteMask;
+        public uint ExtendedDynamicState3RasterizationStream;
+        public uint ExtendedDynamicState3ConservativeRasterizationMode;
+        public uint ExtendedDynamicState3ExtraPrimitiveOverestimationSize;
+        public uint ExtendedDynamicState3DepthClipEnable;
+        public uint ExtendedDynamicState3SampleLocationsEnable;
+        public uint ExtendedDynamicState3ColorBlendAdvanced;
+        public uint ExtendedDynamicState3ProvokingVertexMode;
+        public uint ExtendedDynamicState3LineRasterizationMode;
+        public uint ExtendedDynamicState3LineStippleEnable;
+        public uint ExtendedDynamicState3DepthClipNegativeOneToOne;
+        public uint ExtendedDynamicState3ViewportWScalingEnable;
+        public uint ExtendedDynamicState3ViewportSwizzle;
+        public uint ExtendedDynamicState3CoverageToColorEnable;
+        public uint ExtendedDynamicState3CoverageToColorLocation;
+        public uint ExtendedDynamicState3CoverageModulationMode;
+        public uint ExtendedDynamicState3CoverageModulationTableEnable;
+        public uint ExtendedDynamicState3CoverageModulationTable;
+        public uint ExtendedDynamicState3CoverageReductionMode;
+        public uint ExtendedDynamicState3RepresentativeFragmentTestEnable;
+        public uint ExtendedDynamicState3ShadingRateImageEnable;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceRobustness2FeaturesEXT
+    {
+        public uint SType;
+        public void* PNext;
+        public uint RobustBufferAccess2;
+        public uint RobustImageAccess2;
+        public uint NullDescriptor;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceMemoryPriorityFeaturesEXT
+    {
+        public uint SType;
+        public void* PNext;
+        public uint MemoryPriority;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkMemoryPriorityAllocateInfoEXT
+    {
+        public uint SType;
+        public void* PNext;
+        public float Priority;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT
+    {
+        public uint SType;
+        public void* PNext;
+        public uint PageableDeviceLocalMemory;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceCustomBorderColorFeaturesEXT
+    {
+        public uint SType;
+        public void* PNext;
+        public uint CustomBorderColors;
+        public uint CustomBorderColorWithoutFormat;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT
+    {
+        public uint SType;
+        public void* PNext;
+        public uint DynamicRenderingUnusedAttachments;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkMemoryAllocateFlagsInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint Flags;
+        public uint DeviceMask;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkBufferDeviceAddressInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong Buffer;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkBufferViewCreateInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint Flags;
+        public ulong Buffer;
+        public uint Format;
+        public ulong Offset;
+        public ulong Range;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPushConstantRange
+    {
+        public uint StageFlags;
+        public uint Offset;
+        public uint Size;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkDescriptorUpdateTemplateEntry
+    {
+        public uint DstBinding;
+        public uint DstArrayElement;
+        public uint DescriptorCount;
+        public uint DescriptorType;
+        public nuint Offset;
+        public nuint Stride;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkDescriptorUpdateTemplateCreateInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint Flags;
+        public uint DescriptorUpdateEntryCount;
+        public VkDescriptorUpdateTemplateEntry* PDescriptorUpdateEntries;
+        public uint TemplateType;
+        public ulong DescriptorSetLayout;
+        public uint PipelineBindPoint;
+        public ulong PipelineLayout;
+        public uint Set;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkColorBlendEquationEXT
+    {
+        public uint SrcColorBlendFactor;
+        public uint DstColorBlendFactor;
+        public uint ColorBlendOp;
+        public uint SrcAlphaBlendFactor;
+        public uint DstAlphaBlendFactor;
+        public uint AlphaBlendOp;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkSemaphoreTypeCreateInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint SemaphoreType;
+        public ulong InitialValue;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkSemaphoreWaitInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint Flags;
+        public uint SemaphoreCount;
+        public ulong* PSemaphores;
+        public ulong* PValues;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkSemaphoreSignalInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong Semaphore;
+        public ulong Value;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkMemoryBarrier2
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong SrcStageMask;
+        public ulong SrcAccessMask;
+        public ulong DstStageMask;
+        public ulong DstAccessMask;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkBufferMemoryBarrier2
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong SrcStageMask;
+        public ulong SrcAccessMask;
+        public ulong DstStageMask;
+        public ulong DstAccessMask;
+        public uint SrcQueueFamilyIndex;
+        public uint DstQueueFamilyIndex;
+        public ulong Buffer;
+        public ulong Offset;
+        public ulong Size;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkImageMemoryBarrier2
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong SrcStageMask;
+        public ulong SrcAccessMask;
+        public ulong DstStageMask;
+        public ulong DstAccessMask;
+        public uint OldLayout;
+        public uint NewLayout;
+        public uint SrcQueueFamilyIndex;
+        public uint DstQueueFamilyIndex;
+        public ulong Image;
+        public VkImageSubresourceRange SubresourceRange;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkDependencyInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint DependencyFlags;
+        public uint MemoryBarrierCount;
+        public VkMemoryBarrier2* PMemoryBarriers;
+        public uint BufferMemoryBarrierCount;
+        public VkBufferMemoryBarrier2* PBufferMemoryBarriers;
+        public uint ImageMemoryBarrierCount;
+        public VkImageMemoryBarrier2* PImageMemoryBarriers;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkSemaphoreSubmitInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong Semaphore;
+        public ulong Value;
+        public ulong StageMask;
+        public uint DeviceIndex;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkCommandBufferSubmitInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public nint CommandBuffer;
+        public uint DeviceMask;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkSubmitInfo2
+    {
+        public uint SType;
+        public void* PNext;
+        public uint Flags;
+        public uint WaitSemaphoreInfoCount;
+        public VkSemaphoreSubmitInfo* PWaitSemaphoreInfos;
+        public uint CommandBufferInfoCount;
+        public VkCommandBufferSubmitInfo* PCommandBufferInfos;
+        public uint SignalSemaphoreInfoCount;
+        public VkSemaphoreSubmitInfo* PSignalSemaphoreInfos;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkRenderingAttachmentInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong ImageView;
+        public uint ImageLayout;
+        public uint ResolveMode;
+        public ulong ResolveImageView;
+        public uint ResolveImageLayout;
+        public uint LoadOp;
+        public uint StoreOp;
+        public VkClearValue ClearValue;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkRenderingInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint Flags;
+        public VkRect2D RenderArea;
+        public uint LayerCount;
+        public uint ViewMask;
+        public uint ColorAttachmentCount;
+        public VkRenderingAttachmentInfo* PColorAttachments;
+        public VkRenderingAttachmentInfo* PDepthAttachment;
+        public VkRenderingAttachmentInfo* PStencilAttachment;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPipelineRenderingCreateInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint ViewMask;
+        public uint ColorAttachmentCount;
+        public uint* PColorAttachmentFormats;
+        public uint DepthAttachmentFormat;
+        public uint StencilAttachmentFormat;
     }
 
     [StructLayout(LayoutKind.Sequential)]
