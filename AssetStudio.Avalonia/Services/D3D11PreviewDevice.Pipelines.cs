@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
+using AssetStudio.Avalonia.Services.Shaders.Preparation;
 using static AssetStudio.Avalonia.Services.D3D11Native;
 
 namespace AssetStudio.Avalonia.Services;
@@ -14,7 +15,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
 {
     private readonly D3D11SlotTable<nint> _samplers = new(32);
     private readonly D3D11SlotTable<GraphicsPipelineResource> _graphicsPipelines = new(64);
-    private readonly D3D11SlotTable<nint> _computePipelines = new(16);
+    private readonly D3D11SlotTable<ComputePipelineResource> _computePipelines = new(16);
 
     private readonly D3D11ObjectCache<ShaderCacheKey> _shaderCache = new();
     private readonly D3D11ObjectCache<InputLayoutCacheKey> _inputLayoutCache = new();
@@ -104,7 +105,23 @@ internal sealed unsafe partial class D3D11PreviewDevice
     public GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        string? sourceDigests = null;
+        return DevicePipelineRoute.Graphics(_route, BackendKind, desc).Create(
+            () => BuildGeneratedGraphics(desc, out sourceDigests), () => BuildGraphics(desc, null), () => sourceDigests);
+    }
+
+    private GpuGraphicsPipelineHandle BuildGraphics(PreviewGraphicsPipelineDesc desc, RegisterMap? bindings)
+    {
         var attributes = ShaderPreviewRenderer.ResolveVertexAttributesForLayout(desc.VertexAttributes, desc.VertexLayout);
+        if (bindings != null)
+        {
+            // Resolve split mesh streams using the original Unity semantics before
+            // applying the generated HLSL signature. Never edit the mesh's array.
+            var signature = new PreviewVertexAttribute[attributes.Length];
+            for (int i = 0; i < attributes.Length; i++)
+                signature[i] = attributes[i] with { SemanticName = "TEXCOORD", SemanticIndex = attributes[i].Location!.Value };
+            attributes = signature;
+        }
         nint layout = 0, vertex = 0, pixel = 0, geometry = 0, hull = 0, domain = 0, blend = 0, depth = 0, rasterizer = 0;
         try
         {
@@ -130,7 +147,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 MultisampleEnable = desc.Multisampled ? 1 : 0
             });
 
-            int id = _graphicsPipelines.Add(new GraphicsPipelineResource(layout, vertex, pixel, geometry, hull, domain, blend, depth, rasterizer));
+            int id = _graphicsPipelines.Add(new GraphicsPipelineResource(layout, vertex, pixel, geometry, hull, domain, blend, depth, rasterizer, bindings));
             return new GpuGraphicsPipelineHandle(id);
         }
         catch
@@ -144,10 +161,17 @@ internal sealed unsafe partial class D3D11PreviewDevice
     public GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        nint shader = GetOrCreateShader(desc.Kernel.Stage.Bytecode, ShaderPreviewProgramKind.Compute);
+        string? sourceDigest = null;
+        return DevicePipelineRoute.Compute(_route, BackendKind, desc).Create(
+            () => BuildGeneratedCompute(desc, out sourceDigest), () => BuildCompute(desc.Kernel.Stage.Bytecode, null), () => sourceDigest);
+    }
+
+    private GpuComputePipelineHandle BuildCompute(byte[] bytecode, RegisterMap? bindings)
+    {
+        nint shader = GetOrCreateShader(bytecode, ShaderPreviewProgramKind.Compute);
         try
         {
-            int id = _computePipelines.Add(shader);
+            int id = _computePipelines.Add(new ComputePipelineResource(shader, bindings));
             return new GpuComputePipelineHandle(id);
         }
         catch
@@ -159,8 +183,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
     public void DestroyComputePipeline(GpuComputePipelineHandle handle)
     {
-        if (handle.IsValid && _computePipelines.Remove(handle.Id, out nint shader))
+        if (handle.IsValid && _computePipelines.Remove(handle.Id, out var resource))
         {
+            nint shader = resource.Shader;
+            if (_computeRegisters == resource.Bindings)
+                _computeRegisters = null;
             if (shader != 0 && _boundCompute == shader && IsLastCachedShaderReference(shader))
             {
                 ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, 69))(_context, 0, null, 0);
@@ -832,5 +859,6 @@ internal sealed unsafe partial class D3D11PreviewDevice
     }
 
     private readonly record struct GraphicsPipelineResource(nint Layout, nint Vertex, nint Pixel, nint Geometry,
-        nint Hull, nint Domain, nint Blend, nint Depth, nint Rasterizer);
+        nint Hull, nint Domain, nint Blend, nint Depth, nint Rasterizer, RegisterMap? Bindings = null);
+    private readonly record struct ComputePipelineResource(nint Shader, RegisterMap? Bindings);
 }

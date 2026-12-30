@@ -142,6 +142,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
         _boundDomain = 0;
         _boundGeometry = 0;
         _boundCompute = 0;
+        _graphicsRegisters = null;
+        _computeRegisters = null;
         _boundTopology = 0;
         Array.Clear(_boundVbIds);
         Array.Clear(_boundVbStrides);
@@ -359,6 +361,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
     {
         if (!_graphicsSrvValidationDirty)
         {
+            _graphicsRegisters?.Validate(this);
             return;
         }
         _graphicsSrvValidationDirty = false;
@@ -367,6 +370,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         EnsureStageSrvsCompatible((int)ShaderPreviewProgramKind.Geometry);
         EnsureStageSrvsCompatible((int)ShaderPreviewProgramKind.Hull);
         EnsureStageSrvsCompatible((int)ShaderPreviewProgramKind.Domain);
+        _graphicsRegisters?.Validate(this);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -374,10 +378,12 @@ internal sealed unsafe partial class D3D11PreviewDevice
     {
         if (!_computeSrvValidationDirty)
         {
+            _computeRegisters?.Validate(this);
             return;
         }
         _computeSrvValidationDirty = false;
         EnsureStageSrvsCompatible((int)ShaderPreviewProgramKind.Compute);
+        _computeRegisters?.Validate(this);
     }
 
     private void EnsureStageSrvsCompatible(int stage)

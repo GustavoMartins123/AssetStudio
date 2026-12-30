@@ -112,6 +112,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
     public void SetRenderPass(PreviewRenderPassDesc pass)
     {
         var pipeline = GetGraphicsPipeline(pass.Pipeline);
+        _graphicsRegisters = pipeline.Bindings;
         Span<GpuTextureHandle> colorTargets = stackalloc GpuTextureHandle[8];
         int colorCount = pass.CopyColorTargets(colorTargets);
         nint* outputs = stackalloc nint[8];

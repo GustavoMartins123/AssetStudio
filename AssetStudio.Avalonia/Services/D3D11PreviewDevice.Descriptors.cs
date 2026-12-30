@@ -7,6 +7,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
 {
     public void SetConstantBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer)
     {
+        if (!TranslateSlot(stage, 'b', ref slot)) return;
         nint ptr = GetBuffer(buffer).Buffer;
         int stageIndex = (int)stage;
         if ((uint)stageIndex < StageCount && (uint)slot < ConstantBufferSlots)
@@ -51,6 +52,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             throw new ArgumentException($"Direct3D 11.1 constant buffer offset ({byteOffset}) must be 256-byte aligned.", nameof(byteOffset));
         }
+        if (!TranslateSlot(stage, 'b', ref slot)) return;
 
         var resource = GetBuffer(buffer);
         if (byteOffset >= resource.ByteWidth)
@@ -124,7 +126,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             SetTexture(stage, startSlot, textures[0]);
             return;
         }
-        if (startSlot < 0 || textures.Length > ShaderResourceSlots)
+        if (Registers(stage) != null || startSlot < 0 || textures.Length > ShaderResourceSlots)
         {
             for (int i = 0; i < textures.Length; i++)
             {
@@ -249,6 +251,18 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
     public void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler)
     {
+        if (Registers(stage) is { } registers)
+        {
+            if (registers.Samplers.TryGetValue((stage, slot), out var mapped))
+                foreach (int target in mapped)
+                    SetSamplerRegister(stage, target, sampler);
+            return;
+        }
+        SetSamplerRegister(stage, slot, sampler);
+    }
+
+    private void SetSamplerRegister(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler)
+    {
         nint handle = 0;
         if (sampler.IsValid && !_samplers.TryGet(sampler.Id, out handle))
         {
@@ -279,7 +293,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             SetSampler(stage, startSlot, samplers[0]);
             return;
         }
-        if (startSlot < 0 || samplers.Length > SamplerSlots)
+        if (Registers(stage) != null || startSlot < 0 || samplers.Length > SamplerSlots)
         {
             for (int i = 0; i < samplers.Length; i++)
             {
@@ -390,6 +404,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
     private void SetShaderResourceRaw(ShaderPreviewProgramKind stage, int slot, nint view, nint resource, int mipLevel,
         D3D11SrvKind kind, bool supportsSampleCmp)
     {
+        if (!TranslateSlot(stage, 't', ref slot)) return;
         int stageIndex = (int)stage;
         if ((uint)stageIndex < StageCount && (uint)slot < ShaderResourceSlots)
         {

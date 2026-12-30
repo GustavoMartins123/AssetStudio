@@ -7,10 +7,12 @@ internal sealed unsafe partial class D3D11PreviewDevice
 {
     public void BindComputePipeline(GpuComputePipelineHandle pipeline)
     {
-        if (!_computePipelines.TryGet(pipeline.Id, out nint shader))
+        if (!_computePipelines.TryGet(pipeline.Id, out var resource))
         {
             throw new InvalidOperationException("Invalid compute pipeline handle.");
         }
+        _computeRegisters = resource.Bindings;
+        nint shader = resource.Shader;
         if (shader != _boundCompute)
         {
             SetShaderRaw(shader, ShaderPreviewProgramKind.Compute);
@@ -71,6 +73,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
     private void SetComputeOutputRaw(nint view, nint resource, int mipLevel, int slot)
     {
+        if (!TranslateSlot(ShaderPreviewProgramKind.Compute, 'u', ref slot)) return;
         int maxSlots = _context1 != 0 ? CsUavSlots : 8;
         if ((uint)slot >= (uint)maxSlots)
         {

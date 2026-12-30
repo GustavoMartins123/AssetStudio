@@ -419,7 +419,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             GpuBufferHandle handle,
             bool forceRebind = false)
         {
-            if (trackBindState && _device.BackendKind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan)
+            if (trackBindState && CanTrackConstantBufferSlots)
             {
                 var binding = new BoundCbSlot(handle.Id, -1, -1);
                 if (kind == ShaderPreviewProgramKind.Vertex && (uint)slot < 16u)
@@ -452,7 +452,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int byteSize,
             bool forceRebind = false)
         {
-            if (trackBindState && _device.BackendKind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan)
+            if (trackBindState && CanTrackConstantBufferSlots)
             {
                 var binding = new BoundCbSlot(handle.Id, byteOffset, byteSize);
                 if (kind == ShaderPreviewProgramKind.Vertex && (uint)slot < 16u)
@@ -474,6 +474,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             _device.SetConstantBufferRange(kind, slot, handle, byteOffset, byteSize);
         }
+
+        // In translated D3D11 passes the same Unity slot can refer to a different
+        // hardware register in each program. The device shadows the effective slot.
+        private bool CanTrackConstantBufferSlots => _device.BackendKind == ShaderPreviewBackendKind.Vulkan ||
+            _device.BackendKind == ShaderPreviewBackendKind.Direct3D11 && !_device.TranslatesSpirvGraphics;
 
         private void PackConstantBufferForFrame(
             Span<byte> dest,
