@@ -462,6 +462,8 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal readonly delegate* unmanaged<int, ulong, void> UniformHandleui64ARB;
     internal readonly delegate* unmanaged<uint, byte*, uint> GetUniformBlockIndex;
     internal readonly delegate* unmanaged<uint, uint, uint, void> UniformBlockBinding;
+    private readonly delegate* unmanaged<uint, uint, byte*, uint> _getProgramResourceIndex;
+    private readonly delegate* unmanaged<uint, uint, uint, void> _shaderStorageBlockBinding;
     internal readonly delegate* unmanaged<uint, int, int*, uint*, void*, void> GetProgramBinary;
     internal readonly delegate* unmanaged<uint, uint, void*, int, void> ProgramBinary;
     internal readonly delegate* unmanaged<uint, uint, int, void> ProgramParameteri;
@@ -624,6 +626,8 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
         UniformHandleui64ARB = (delegate* unmanaged<int, ulong, void>)LoadOptional("glUniformHandleui64ARB");
         GetUniformBlockIndex = (delegate* unmanaged<uint, byte*, uint>)LoadRequired("glGetUniformBlockIndex");
         UniformBlockBinding = (delegate* unmanaged<uint, uint, uint, void>)LoadRequired("glUniformBlockBinding");
+        _getProgramResourceIndex = (delegate* unmanaged<uint, uint, byte*, uint>)LoadOptional("glGetProgramResourceIndex");
+        _shaderStorageBlockBinding = (delegate* unmanaged<uint, uint, uint, void>)LoadOptional("glShaderStorageBlockBinding");
         GetProgramBinary = (delegate* unmanaged<uint, int, int*, uint*, void*, void>)LoadOptional("glGetProgramBinary");
         ProgramBinary = (delegate* unmanaged<uint, uint, void*, int, void>)LoadOptional("glProgramBinary");
         ProgramParameteri = (delegate* unmanaged<uint, uint, int, void>)LoadOptional("glProgramParameteri");
@@ -785,6 +789,21 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
         fixed (byte* ptr = buffer)
         {
             return GetUniformBlockIndex(program, ptr);
+        }
+    }
+
+    internal void MapStorageBlock(uint program, string name, int binding)
+    {
+        const uint shaderStorageBlock = 0x92E6;
+        if (_getProgramResourceIndex == null || _shaderStorageBlockBinding == null)
+            throw new NotSupportedException("OpenGL storage block reflection is unavailable.");
+        var bytes = Encoding.UTF8.GetBytes(name + "\0");
+        fixed (byte* ptr = bytes)
+        {
+            uint index = _getProgramResourceIndex(program, shaderStorageBlock, ptr);
+            if (index == GL_INVALID_INDEX)
+                throw new InvalidOperationException($"Storage block {name} is not active in the linked program.");
+            _shaderStorageBlockBinding(program, index, checked((uint)binding));
         }
     }
 

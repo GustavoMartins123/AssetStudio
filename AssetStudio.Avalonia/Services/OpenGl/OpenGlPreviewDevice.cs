@@ -1,10 +1,12 @@
-using System;
+﻿using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
+using AssetStudio.Avalonia.Services.Shaders.Preparation;
+using AssetStudio.Shaders.SpirV;
 using Texture2DDecoder;
 using NumericsVector4 = System.Numerics.Vector4;
 
@@ -140,6 +142,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     // Active pipeline & binding state
     private GlGraphicsPipelineResource? _activeGraphicsPipeline;
+    private bool _upperLeftClipOrigin;
     private GlComputePipelineResource? _activeComputePipeline;
     private GpuAppendBufferHandle _activeAppendTarget;
     private readonly BoundVertexStream[] _boundVertexStreams = new BoundVertexStream[8];
@@ -402,8 +405,15 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     }
     public ShaderPreviewBackendKind BackendKind => ShaderPreviewBackendKind.OpenGL;
     public PreviewDeviceCapabilities Capabilities { get; }
-    internal bool TranslateSpirv { get; init; } = OpenGlSpirvSource.Requested;
-    bool IShaderPreviewDevice.TranslatesSpirvGraphics => TranslateSpirv;
+    private readonly GraphicsRoute _route = GraphicsRouting.Current;
+    private bool? _translateSpirv;
+    internal bool TranslateSpirv
+    {
+        get => _translateSpirv ?? (_route.UsesOpenGlSpirvSource || _route.RequestsSource);
+        init => _translateSpirv = value;
+    }
+    bool IShaderPreviewDevice.TranslatesSpirvGraphics => TranslateSpirv && _caps.SupportsGl45;
+    bool IShaderPreviewDevice.TranslatesSpirvCompute => (TranslateSpirv || _route.VerifiedComputeProgram != null) && _caps.SupportsGl45 && UsesNativeGlCompute;
 
     internal bool UsesNativeGlCompute => _profile.SupportsComputeShaders;
     internal GlslTargetProfile TargetProfile => _profile;
@@ -1036,17 +1046,29 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     public GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc)
     {
-        AssetStudio.Shaders.SpirV.ShaderTiming.Mark("pipeline.begin");
-        if (TranslateSpirv && desc.NativeVertex == null && PreviewSpirv.IsModule(desc.Vertex.Bytecode))
-        {
-            if (!_supportsPerTargetBlend && desc.EffectiveColorTargetCount > 1)
-                throw new NotSupportedException("The OpenGL source diagnostic requires independent color masks for multiple attachments.");
-            desc = OpenGlSpirvSource.Prepare(desc, _shareHub, Capabilities, _caps.SupportsGl45);
-        }
+        bool legacy = TranslateSpirv && PreviewSpirv.IsModule(desc.NativeVertex?.Bytecode ?? desc.Vertex.Bytecode);
+        var request = DevicePipelineRoute.Graphics(_route, BackendKind, desc, legacy);
+        string? sourceDigests = null;
+        return request.Create(() => BuildGraphics(desc, true, out sourceDigests),
+            () => BuildGraphics(desc, false, out _), () => sourceDigests);
+    }
+
+    private GpuGraphicsPipelineHandle BuildGraphics(PreviewGraphicsPipelineDesc desc, bool translate, out string? sourceDigests)
+    {
+        ShaderTiming.Mark("pipeline.begin");
         bool programBindingsInitialized = false;
         try
         {
-            return _pipelines.CreateGraphicsPipeline(desc, _shareHub, out programBindingsInitialized);
+            OpenGlSourceBindings? bindings = null;
+            if (translate)
+            {
+                if (!_supportsPerTargetBlend && desc.EffectiveColorTargetCount > 1)
+                    throw new NotSupportedException("Generated GLSL requires independent color masks for multiple attachments.");
+                desc = OpenGlSpirvSource.Prepare(desc, _shareHub, Capabilities, _caps.SupportsGl45, out bindings);
+                bindings.Validate(_gl, _profile);
+            }
+            sourceDigests = bindings?.SourceDigests;
+            return _pipelines.CreateGraphicsPipeline(desc, _shareHub, out programBindingsInitialized, bindings);
         }
         finally
         {
@@ -1058,8 +1080,42 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
     }
 
-    public GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc) =>
-        _pipelines.CreateComputePipeline(desc, _shareHub);
+    public GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc)
+    {
+        bool legacy = TranslateSpirv && PreviewSpirv.IsModule(desc.NativeCompute?.Bytecode ?? desc.Kernel.Stage.Bytecode);
+        string? sourceDigest = null;
+        return DevicePipelineRoute.Compute(_route, BackendKind, desc, legacy).Create(
+            () => BuildGeneratedCompute(desc, out sourceDigest), () => _pipelines.CreateComputePipeline(desc, _shareHub), () => sourceDigest);
+    }
+
+    private GpuComputePipelineHandle BuildGeneratedCompute(PreviewComputePipelineDesc desc, out string sourceDigest)
+    {
+        if (!_caps.SupportsGl45 || !UsesNativeGlCompute)
+            throw new NotSupportedException("Generated compute requires OpenGL 4.5 with compute support.");
+        var source = DeviceShaderProgram.Compute(desc, _shareHub, ShaderTarget.Glsl);
+        var prepared = desc with { NativeCompute = OpenGlSpirvSource.Encode(source, _shareHub) };
+        var bindings = new OpenGlSourceBindings([source]);
+        sourceDigest = bindings.SourceDigests;
+        bindings.Validate(_gl, _profile);
+        var handle = _pipelines.CreateComputePipeline(prepared, _shareHub, bindings);
+        bool initialized = false;
+        try
+        {
+            // Generated GLSL declares image formats. Compile before dispatch so a rejected
+            // program can never cause a second submission with the same output bindings.
+            _pipelines.ResolveComputeVariant(_resources.GetComputePipeline(handle), new(), _shareHub, out initialized);
+            return handle;
+        }
+        catch
+        {
+            DestroyComputePipeline(handle);
+            throw;
+        }
+        finally
+        {
+            if (initialized) _shadowProgram = 0;
+        }
+    }
 
     public void ClearBindings()
     {
@@ -1275,6 +1331,16 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     public void SetRenderPass(PreviewRenderPassDesc pass)
     {
         var pipeline = _resources.GetGraphicsPipeline(pass.Pipeline);
+        // Converted Direct3D modules retain D3D clip coordinates. The original
+        // DXBC/GL path already flips Y in the vertex shader. Native Vulkan
+        // modules use the existing positive-height convention.
+        bool upperLeft = pipeline.Direct3DClipCoordinates;
+        if (upperLeft != _upperLeftClipOrigin)
+        {
+            _gl.ClipControl(upperLeft ? GlDispatchTable.GL_UPPER_LEFT : GlDispatchTable.GL_LOWER_LEFT,
+                GlDispatchTable.GL_ZERO_TO_ONE);
+            _upperLeftClipOrigin = upperLeft;
+        }
         if (!ReferenceEquals(_activeGraphicsPipeline, pipeline))
         {
             _bindingDirty |= GlBindingDirtyFlags.Pipeline | GlBindingDirtyFlags.Uniforms | GlBindingDirtyFlags.Samplers | GlBindingDirtyFlags.Storage | GlBindingDirtyFlags.VertexStreams;
@@ -1763,9 +1829,10 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         _bindingDirty = GlBindingDirtyFlags.All;
         _lastAppliedGraphicsPipeline = null;
         UseProgram(variant.EffectiveProgram);
-        BindUniformBuffers(variant.Translated.UniformBuffers);
-        BindCombinedSamplers(variant.Translated.CombinedSamplers);
-        BindStorageBuffers(variant.Translated.StorageBuffers);
+        bool generated = pipeline.Generated != null;
+        BindUniformBuffers(variant.Translated.UniformBuffers, generated);
+        BindCombinedSamplers(variant.Translated.CombinedSamplers, generated);
+        BindStorageBuffers(variant.Translated.StorageBuffers, generated);
 
         foreach (var img in variant.Translated.Images)
         {
@@ -2132,13 +2199,13 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         bool needStorage = pipelineChanged || (_bindingDirty & GlBindingDirtyFlags.Storage) != 0;
         if (needUniforms)
         {
-            BindUniformBuffers(pipeline.Translated.UniformBuffers);
+            BindUniformBuffers(pipeline.Translated.UniformBuffers, pipeline.Generated);
             _bindingDirty &= ~GlBindingDirtyFlags.Uniforms;
         }
         if (needSamplers)
         {
             int prevInvSeq = _textureUnitInvalidationSeq;
-            BindCombinedSamplers(pipeline.Translated.CombinedSamplers);
+            BindCombinedSamplers(pipeline.Translated.CombinedSamplers, pipeline.Generated);
             if (pipeline.Bindless != null) BindTextureHandles(pipeline.Bindless);
             if (_textureUnitInvalidationSeq == prevInvSeq)
             {
@@ -2152,7 +2219,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         if (needStorage)
         {
             int prevInvSeq = _textureUnitInvalidationSeq;
-            BindStorageBuffers(pipeline.Translated.StorageBuffers);
+            BindStorageBuffers(pipeline.Translated.StorageBuffers, pipeline.Generated);
             if (_textureUnitInvalidationSeq == prevInvSeq)
             {
                 _bindingDirty &= ~GlBindingDirtyFlags.Storage;
@@ -2174,7 +2241,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
     }
 
-    private void BindUniformBuffers(IReadOnlyList<GlslUniformBufferBinding> bindings)
+    private void BindUniformBuffers(IReadOnlyList<GlslUniformBufferBinding> bindings, bool generated = false)
     {
         for (int i = 0; i < bindings.Count; i++)
         {
@@ -2196,6 +2263,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             }
             else
             {
+                if (generated)
+                    throw new InvalidDataException($"Missing {stage} buffer {ub.DxbcSlot} for {ub.GlslBlockName}.");
                 long requestedBytes = Math.Max(16L, (long)ub.Vec4Count * 16L);
                 nint size = (nint)Math.Min(requestedBytes, ZeroFallbackBufferBytes);
                 BindUniformBufferRange((uint)ub.BindingPoint, EnsureZeroFallbackBuffer(), 0, size);
@@ -2203,7 +2272,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
     }
 
-    private void BindCombinedSamplers(IReadOnlyList<GlslCombinedSamplerBinding> bindings)
+    private void BindCombinedSamplers(IReadOnlyList<GlslCombinedSamplerBinding> bindings, bool generated = false)
     {
         for (int i = 0; i < bindings.Count; i++)
         {
@@ -2220,6 +2289,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 var tex = _resources.GetTexture(texHandle);
                 if (tex.Target != expectedTarget)
                 {
+                    if (generated)
+                        throw new InvalidDataException($"Texture {cs.TextureSlot} does not match {cs.Dimension} for {cs.GlslUniformName}.");
                     finalTarget = expectedTarget;
                     finalTexture = EnsureZeroFallbackTexture(expectedTarget, cs.IsShadowComparison, cs.ReturnType);
                     boundFallback = true;
@@ -2284,6 +2355,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             }
             else
             {
+                if (generated)
+                    throw new InvalidDataException($"Missing {stage} texture {cs.TextureSlot} for {cs.GlslUniformName}.");
                 finalTarget = expectedTarget;
                 finalTexture = EnsureZeroFallbackTexture(expectedTarget, cs.IsShadowComparison, cs.ReturnType);
                 boundFallback = true;
@@ -2295,11 +2368,13 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             {
                 finalSampler = _resources.GetSampler(samplerHandle).GlSampler;
             }
+            else if (generated && cs.SamplerSlot >= 0)
+                throw new InvalidDataException($"Missing {stage} sampler {cs.SamplerSlot} for {cs.GlslUniformName}.");
             BindSamplerOnUnit(unit, finalSampler);
         }
     }
 
-    private void BindStorageBuffers(IReadOnlyList<GlslStorageBufferBinding> bindings)
+    private void BindStorageBuffers(IReadOnlyList<GlslStorageBufferBinding> bindings, bool generated = false)
     {
         for (int i = 0; i < bindings.Count; i++)
         {
@@ -2337,6 +2412,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 }
                 else
                 {
+                    if (generated)
+                        throw new InvalidDataException($"Missing writable storage buffer {sb.DxbcSlot} for {sb.GlslName}.");
                     BindStorageBufferBase((uint)sb.BindingPoint, EnsureZeroFallbackUavBuffer());
                 }
                 continue;
@@ -2361,6 +2438,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     BindStorageBufferBase((uint)sb.BindingPoint, glBuf);
                 }
             }
+            else if (generated)
+                throw new InvalidDataException($"Missing {stage} storage buffer {sb.DxbcSlot} for {sb.GlslName}.");
             else if (sb.UsesTextureBuffer)
             {
                 uint unit = (uint)sb.TextureUnit;
@@ -4161,7 +4240,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     private void ApplyGraphicsState(ShaderPreviewState state, IReadOnlyList<PreviewRenderTargetBlendDesc>? targetBlends,
         bool multisample, bool hasColorTargets, byte stencilReference, bool frontCounterClockwise = true)
     {
-        bool ccw = _profile.FlipClipY ? !frontCounterClockwise : frontCounterClockwise;
+        bool ccw = _profile.FlipClipY && !_upperLeftClipOrigin ? !frontCounterClockwise : frontCounterClockwise;
         uint frontFace = ccw ? GlDispatchTable.GL_CCW : GlDispatchTable.GL_CW;
         if (!_hasShadowFrontFace || _shadowFrontFace != frontFace)
         {

@@ -95,7 +95,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
     internal GpuGraphicsPipelineHandle CreateGraphicsPipeline(
         PreviewGraphicsPipelineDesc desc,
         IShaderArtifactShareHub shareHub,
-        out bool programBindingsInitialized)
+        out bool programBindingsInitialized, OpenGlSourceBindings? generated = null)
     {
         ArgumentNullException.ThrowIfNull(desc);
         ArgumentNullException.ThrowIfNull(shareHub);
@@ -131,7 +131,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
             || IsNativeGlsl(desc.Hull, desc.NativeHull)
             || IsNativeGlsl(desc.Domain, desc.NativeDomain);
 
-        ShaderContentDigest sharedTexturesDigest = ShaderContentDigest.Zero;
+        ShaderContentDigest sharedTexturesDigest = generated?.Digest ?? ShaderContentDigest.Zero;
         if (!hasNativeGlsl && desc.Fragment != null && desc.Fragment.SharedTextures != null)
         {
             var psProgram = DxbcProgramCache.GetOrParse(shareHub, desc.Fragment.Bytecode, psDigest);
@@ -149,14 +149,14 @@ internal sealed unsafe class OpenGlPipelineCompiler(
             HasAppendBuffer: desc.IsBokehCollect,
             SharedFragmentTexturesDigest: sharedTexturesDigest,
             TranslatorVersion: hasNativeGlsl
-                ? PreviewSpirv.IsModule(desc.Vertex.Bytecode) ? OpenGlSpirvSource.Version : "native-glsl-v1"
+                ? generated != null ? OpenGlSpirvSource.Version : "native-glsl-v1"
                 : DxbcToGlslTranslator.DxbcToGlslTranslatorVersion);
 
         long start = Stopwatch.GetTimestamp();
         if (!_graphicsProgramCache.TryGetValue(cacheKey, out var cached))
         {
             CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Pipeline);
-            cached = BuildAndCacheGraphicsProgram(desc, cacheKey, shareHub, out programBindingsInitialized);
+            cached = BuildAndCacheGraphicsProgram(desc, cacheKey, shareHub, out programBindingsInitialized, generated);
         }
         else
         {
@@ -172,7 +172,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         try
         {
             var resolvedAttrs = ShaderPreviewRenderer.ResolveVertexAttributesForLayout(desc.VertexAttributes, desc.VertexLayout);
-            var attributeBindings = hasNativeGlsl && PreviewSpirv.IsModule(desc.Vertex.Bytecode)
+            var attributeBindings = generated != null || hasNativeGlsl && PreviewSpirv.IsModule(desc.Vertex.Bytecode)
                 ? BuildSpirvAttributeBindings(resolvedAttrs)
                 : BuildVertexAttributeBindings(cached.Translated.VertexInputs, resolvedAttrs);
             vao = _gl.GenVertexArray();
@@ -187,7 +187,11 @@ internal sealed unsafe class OpenGlPipelineCompiler(
                 VertexAttributes: attributeBindings,
                 Bindless: cached.Bindless,
                 ProgramBytes: cached.ProgramBytes,
-                SharedProgram: cached.Program));
+                SharedProgram: cached.Program)
+            {
+                Generated = generated != null,
+                Direct3DClipCoordinates = generated?.Direct3DClipCoordinates == true
+            });
             return new GpuGraphicsPipelineHandle(id);
         }
         catch
@@ -201,7 +205,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         PreviewGraphicsPipelineDesc desc,
         GlGraphicsProgramCacheKey cacheKey,
         IShaderArtifactShareHub shareHub,
-        out bool programBindingsInitialized)
+        out bool programBindingsInitialized, OpenGlSourceBindings? generated)
     {
         programBindingsInitialized = false;
         TranslatedGraphicsProgram translated;
@@ -214,6 +218,8 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         if (hasNativeGlsl)
         {
             translated = BuildNativeGlslGraphicsProgram(desc);
+            if (generated != null)
+                translated = generated.Apply(translated);
         }
         else
         {
@@ -318,7 +324,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
             }
 
             programBindingsInitialized = true;
-            var bindless = ConfigureProgramBindings(program, translated.UniformBuffers, translated.CombinedSamplers, translated.StorageBuffers);
+            var bindless = ConfigureProgramBindings(program, translated.UniformBuffers, translated.CombinedSamplers, translated.StorageBuffers, generated != null);
             long programBytes = _gl.MeasureProgramBytes(program, fallbackSourceBytes);
 
             if (!loadedFromBinary && _useProgramBinaryDiskCache)
@@ -363,15 +369,15 @@ internal sealed unsafe class OpenGlPipelineCompiler(
 
     internal GpuComputePipelineHandle CreateComputePipeline(
         PreviewComputePipelineDesc desc,
-        IShaderArtifactShareHub shareHub)
+        IShaderArtifactShareHub shareHub, OpenGlSourceBindings? generated = null)
     {
         ArgumentNullException.ThrowIfNull(desc);
         ArgumentNullException.ThrowIfNull(shareHub);
         if (desc.NativeCompute is { IrFormat: PreviewShaderIrFormat.GlslCore or PreviewShaderIrFormat.GlslEs } nativeCs)
         {
-            var nativeDigest = ShaderContentDigest.Compute(nativeCs.Bytecode);
+            var nativeDigest = generated?.Digest ?? ShaderContentDigest.Compute(nativeCs.Bytecode);
             int nativeId = resources.NextId();
-            resources.Add(nativeId, new GlComputePipelineResource(desc, parsedProgram: null!, nativeDigest));
+            resources.Add(nativeId, new GlComputePipelineResource(desc, parsedProgram: null!, nativeDigest) { Generated = generated });
             return new GpuComputePipelineHandle(nativeId);
         }
         var computeDigest = ShaderContentDigest.Compute(desc.Kernel.Stage.Bytecode);
@@ -549,8 +555,13 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         uint program,
         IReadOnlyList<GlslUniformBufferBinding> uniformBuffers,
         IReadOnlyList<GlslCombinedSamplerBinding> combinedSamplers,
-        IReadOnlyList<GlslStorageBufferBinding> storageBuffers)
+        IReadOnlyList<GlslStorageBufferBinding> storageBuffers, bool generated = false)
     {
+        if (generated)
+        {
+            foreach (var storage in storageBuffers)
+                _gl.MapStorageBlock(program, storage.GlslName, storage.BindingPoint);
+        }
         foreach (var ub in uniformBuffers)
         {
             uint blockIndex = _gl.GetUniformBlockIndexUtf8(program, ub.GlslBlockName);
@@ -589,6 +600,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         {
             _gl.UseProgram(0);
         }
+        if (generated) _gl.CheckError("Assign generated program bindings");
         return bindless?.ToArray();
     }
 
@@ -654,7 +666,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
 
         // A dispatch usually keeps its UAV layout. No digest, sorting,
         // dictionary allocation or compilation is needed on a cache hit.
-        if (pipeline.LastVariant is { } last && Matches(last, outputs))
+        if (pipeline.LastVariant is { } last && (pipeline.Generated != null || Matches(last, outputs)))
         {
             _programCacheHits++;
             CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Pipeline);
@@ -674,7 +686,8 @@ internal sealed unsafe class OpenGlPipelineCompiler(
             ComputeDigest: pipeline.ComputeDigest,
             UavTextureFormatsDigest: uavDigest,
             ProfileDigest: _profileDigest,
-            TranslatorVersion: pipeline.IsNativeGlsl ? "native-glsl-v1" : DxbcToGlslTranslator.DxbcToGlslTranslatorVersion);
+            TranslatorVersion: pipeline.Generated != null ? OpenGlSpirvSource.Version :
+                pipeline.IsNativeGlsl ? "native-glsl-v1" : DxbcToGlslTranslator.DxbcToGlslTranslatorVersion);
 
         if (_computeProgramCache.TryGetValue(variantKey, out var cached))
         {
@@ -699,6 +712,8 @@ internal sealed unsafe class OpenGlPipelineCompiler(
                 throw new System.IO.InvalidDataException("Native GLSL compute shader source is empty.");
             }
             translated = ReflectNativeGlslCompute(glslSource, _profile);
+            if (pipeline.Generated != null)
+                translated = pipeline.Generated.Apply(translated);
         }
         else
         {
@@ -760,7 +775,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
             }
 
             programBindingsInitialized = true;
-            ConfigureProgramBindings(program, translated.UniformBuffers, translated.CombinedSamplers, translated.StorageBuffers);
+            ConfigureProgramBindings(program, translated.UniformBuffers, translated.CombinedSamplers, translated.StorageBuffers, pipeline.Generated != null);
             long programBytes = _gl.MeasureProgramBytes(program, fallbackSourceBytes);
 
             if (!loadedFromBinary && _useProgramBinaryDiskCache)

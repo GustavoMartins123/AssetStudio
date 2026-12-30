@@ -252,6 +252,8 @@ internal sealed record GlGraphicsPipelineResource(
     long ProgramBytes = 0L,
     uint SharedProgram = 0u)
 {
+    internal bool Generated { get; init; }
+    internal bool Direct3DClipCoordinates { get; init; }
     internal uint EffectiveProgram => SharedProgram != 0u ? SharedProgram : Program;
 }
 
@@ -280,6 +282,7 @@ internal sealed class GlComputePipelineResource
     }
 
     internal PreviewComputePipelineDesc Desc { get; }
+    internal OpenGlSourceBindings? Generated { get; init; }
     internal DxbcProgram? ParsedProgram { get; }
     internal ShaderContentDigest ComputeDigest { get; }
     internal bool IsNativeGlsl => Desc.NativeCompute is { IrFormat: PreviewShaderIrFormat.GlslCore or PreviewShaderIrFormat.GlslEs };
