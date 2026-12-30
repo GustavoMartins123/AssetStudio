@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
+using AssetStudio.Avalonia.Services.Shaders.Preparation;
 using AssetStudio.Caching;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanPipelineState;
@@ -188,7 +189,9 @@ internal sealed unsafe class VulkanPipelineLibrary(
             }
             int patchControlPoints = stages.Select(s => s.Reflection.OutputVertices).FirstOrDefault(v => v > 0);
             if (patchControlPoints <= 0) patchControlPoints = 3;
-            return BuildGraphicsPipeline(desc, stages, patchControlPoints);
+            var result = BuildGraphicsPipeline(desc, stages, patchControlPoints);
+            Report(DevicePipelineRoute.Graphics(GraphicsRouting.Current, ShaderPreviewBackendKind.Vulkan, desc));
+            return result;
         }
         catch
         {
@@ -376,6 +379,7 @@ internal sealed unsafe class VulkanPipelineLibrary(
 
         _artifactHub.Telemetry.RecordStage(ShaderPipelineStage.PipelineCreation, Stopwatch.GetTimestamp() - startTicks, cacheHit: cacheHit);
 
+        Report(DevicePipelineRoute.Compute(GraphicsRouting.Current, ShaderPreviewBackendKind.Vulkan, desc));
         return new VkComputePipelineResource(
             desc,
             computeStage,
@@ -388,6 +392,13 @@ internal sealed unsafe class VulkanPipelineLibrary(
             layoutResult.SetUsesUpdateAfterBind,
             layoutResult.SetHasRuntimeArray,
             pipeline);
+    }
+
+    private static void Report(DevicePipelineRoute request)
+    {
+        request.Route.Report(request.Backend, request.Program, request.Stage, request.Origin, "SPIR-V", false,
+            request.Route.Policy == ShaderTranslationPolicy.Prefer
+                ? "Vulkan executes SPIR-V without an intermediate source language." : null);
     }
 
     private CompiledSpirVStage? CompileSpirVStage(
@@ -412,6 +423,8 @@ internal sealed unsafe class VulkanPipelineLibrary(
             return null;
         }
 
+        if (GraphicsRouting.Current.Policy == ShaderTranslationPolicy.Require)
+            throw new NotSupportedException("Vulkan executes SPIR-V directly. Select a text target to require source translation.");
         ArgumentException.ThrowIfNullOrWhiteSpace(requestedEntry);
         var resolved = translator.ResolveStage(bytecode, nativeStage?.IrFormat, programKind, requestedEntry, profileOverride ?? shaderTargetProfile);
         ShaderContentDigest spirvDigest = ShaderContentDigest.Compute(resolved.SpirV);
