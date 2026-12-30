@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
@@ -46,14 +46,16 @@ internal static class PreviewSpirv
             if (!ReferenceEquals(pass, draw.Pass))
                 context.Operations[i] = draw with { Pass = pass };
             ValidatePass(pass);
-            bool diagnostic = ShaderPreviewRendererFactory.Default.UsesOpenGlSpirvSource;
-            if (diagnostic)
+            var route = GraphicsRouting.Current;
+            var decision = route.Decide(true, available: route.Backend ?? ShaderPreviewRendererFactory.Default.PreferredBackend).EnsureSupported();
+            if (route.LegacySource)
             {
                 OpenGlSpirvSource.Emit(pass.Vertex, ShaderPreviewProgramKind.Vertex, ShaderArtifactShareHub.Default);
                 context.CancellationToken.ThrowIfCancellationRequested();
                 OpenGlSpirvSource.Emit(pass.Fragment, ShaderPreviewProgramKind.Pixel, ShaderArtifactShareHub.Default);
             }
-            string mode = diagnostic ? "GLSL 4.50 diagnostic requested" : "native Vulkan program selected";
+            string mode = !decision.Translate ? "native Vulkan program selected" :
+                decision.Backend == ShaderPreviewBackendKind.OpenGL ? "GLSL 4.50 requested" : "HLSL SM5 requested";
             context.Diagnostics.RecordDiagnostic("shader.spirv", "SPIR-V",
                 $"{pass.ShaderName} {pass.LightMode} [{string.Join(", ", pass.Keywords)}] {pass.Vertex.EntryPoint}/{pass.Fragment.EntryPoint} – {mode}.",
                 ShaderPreparationDiagnosticSeverity.Info, pass.PassName);
@@ -95,8 +97,9 @@ internal static class PreviewSpirv
         return textures == null ? stage : stage with { Textures = textures };
     }
 
-    internal static ShaderQuery Resolve(ShaderPreviewStage stage, ShaderPreviewProgramKind kind) =>
-        Resolve(stage.Bytecode, stage.EntryPoint, kind, ShaderContentDigest.Compute(stage.Bytecode), ShaderArtifactShareHub.Default);
+    internal static ShaderQuery Resolve(ShaderPreviewStage stage, ShaderPreviewProgramKind kind,
+        IReadOnlyList<PreviewSpecializationConstantOverride>? overrides = null) =>
+        Resolve(stage.Bytecode, stage.EntryPoint, kind, ShaderContentDigest.Compute(stage.Bytecode), ShaderArtifactShareHub.Default, overrides);
 
     internal static ShaderQuery Resolve(byte[] bytes, string name, ShaderPreviewProgramKind kind, ShaderContentDigest digest,
         IShaderArtifactShareHub hub, IReadOnlyList<PreviewSpecializationConstantOverride>? overrides = null)
@@ -306,7 +309,8 @@ internal static class PreviewSpirv
         }
     }
 
-    internal static void ValidatePass(LegacyShaderPreviewPass pass)
+    internal static void ValidatePass(LegacyShaderPreviewPass pass,
+        IReadOnlyList<PreviewSpecializationConstantOverride>? overrides = null)
     {
         if (!IsModule(pass.Vertex.Bytecode) && !IsModule(pass.Fragment.Bytecode) &&
             pass.Geometry == null && pass.Hull == null && pass.Domain == null)
@@ -321,7 +325,7 @@ internal static class PreviewSpirv
                 previous = null;
                 return;
             }
-            var current = Resolve(stage, kind).Interface;
+            var current = Resolve(stage, kind, overrides).Interface;
             ValidateBindings(stage, current);
             if (previous != null)
                 Link(previous, current);

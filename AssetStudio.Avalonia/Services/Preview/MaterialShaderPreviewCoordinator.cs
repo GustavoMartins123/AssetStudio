@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -398,7 +398,8 @@ internal sealed class MaterialShaderPreviewCoordinator
 
         bool shouldOpenShaderPreview = !forceInteractivePbrForLiveEdit
             && ShaderPreviewService.UsesShaderPreview(material.version);
-        bool allowD3D11Fallback = !(material.version is [7000, 0, ..]
+        bool allowD3D11Fallback = GraphicsRouting.Current.Policy != ShaderTranslationPolicy.Require
+            && !(material.version is [7000, 0, ..]
             && previewData.ResolvedShaderName == "GUI/Text Shader");
 
         return new MaterialPreparationResult(previewData, cachedEntry, shouldOpenShaderPreview, allowD3D11Fallback);
@@ -416,6 +417,10 @@ internal sealed class MaterialShaderPreviewCoordinator
         var pbrSurface = previewData.PbrSurface
             ?? MaterialPbrApproximationResolver.Resolve(material, previewData.ResolvedShaderName);
 
+        if (GraphicsRouting.Current.Policy == ShaderTranslationPolicy.Require)
+            return new MaterialFallbackPreviewResult(MaterialFallbackRenderOutcomeKind.TextOnly,
+                ClassifyMaterialSurface(pbrSurface, material.version, d3d11FailureReason), previewData.InfoText,
+                d3d11FailureReason ?? "The required shader translation is unavailable for this material.");
         bool canRenderVisual = pbrSurface.CanRenderVisualPreview || previewData.PreviewTexture != null;
         if (!canRenderVisual)
         {
@@ -1585,7 +1590,7 @@ internal sealed class MaterialShaderPreviewCoordinator
     {
         var fallbackHandler = _shaderPreviewFallbackHandler;
         _shaderPreviewFallbackHandler = null;
-        if (fallbackHandler != null)
+        if (fallbackHandler != null && GraphicsRouting.Current.Policy != ShaderTranslationPolicy.Require)
         {
             return new ShaderPreviewChangeAction(
                 ShaderPreviewChangeActionKind.InvokeFallback,

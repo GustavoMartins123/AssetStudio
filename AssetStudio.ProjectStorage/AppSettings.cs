@@ -47,6 +47,8 @@ public sealed class AppSettings
     }
     public string SelectedTheme { get; set; } = "Default";
     public string PreferredCulture { get; set; } = "en-US";
+    public string? GraphicsRenderer { get; set; }
+    public string? ShaderTranslation { get; set; }
     public Dictionary<string, string> CustomKeyboardShortcuts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool CheckForUpdatesOnStartup { get; set; } = true;
     public bool AutoDownloadUpdates { get; set; } = false;

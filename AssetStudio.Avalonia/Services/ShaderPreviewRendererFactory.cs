@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -25,6 +25,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
     private readonly ConcurrentDictionary<ShaderPreviewBackendKind, ShaderPreviewBackendSupport> _availabilityCache = new();
 
     internal static ShaderPreviewRendererFactory Default { get; } = new();
+    internal GraphicsSession Session { get; } = new();
 
     internal ShaderPreviewRendererFactory(
         Func<IReadOnlyList<ShaderPreviewBackendRegistration>>? getBackends = null,
@@ -33,7 +34,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
     {
         _usesBuiltInBackends = getBackends == null;
         _getBackends = getBackends ?? GetAllBuiltInBackends;
-        _getOverrideSetting = getOverrideSetting ?? (static () => Environment.GetEnvironmentVariable(BackendOverrideEnvVar));
+        _getOverrideSetting = getOverrideSetting ?? (static () => GraphicsRouting.Current.Setting);
         _isWindows = isWindows ?? OperatingSystem.IsWindows;
     }
 
@@ -46,8 +47,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         TrySelectBackend(out var selected) ? selected.DisplayName : null;
 
     internal static bool IsExplicitVulkanRequested =>
-        ParseBackendOverride(Environment.GetEnvironmentVariable(BackendOverrideEnvVar)?.Trim() ?? string.Empty)
-        == ShaderPreviewBackendKind.Vulkan;
+        GraphicsRouting.Current.Backend == ShaderPreviewBackendKind.Vulkan;
 
     internal bool UsesOpenGlSpirvSource =>
         OpenGl.OpenGlSpirvSource.Requested && ParseBackendOverride(_getOverrideSetting()?.Trim() ?? string.Empty)
@@ -141,6 +141,29 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
     public IShaderPreviewRenderer Create(ShaderPreviewScene scene)
     {
         ArgumentNullException.ThrowIfNull(scene);
+        var route = GraphicsRouting.Current;
+        using var scope = GraphicsRouting.Push(route);
+        if (_usesBuiltInBackends)
+        {
+            bool native = scene.Operations.OfType<ShaderPreviewProgramOperation>().SelectMany(operation => operation.Stages)
+                .Any(stage => PreviewSpirv.IsModule(stage.Bytecode));
+            var decision = route.Decide(native, available: route.Backend ?? PreferredBackend).EnsureSupported();
+            if (decision.Backend == null) throw new PlatformNotSupportedException("No compatible preview device is available.");
+            if (native && decision.Backend == ShaderPreviewBackendKind.Vulkan && !route.Backend.HasValue)
+            {
+                var vulkan = _getBackends().SingleOrDefault(b => b.Kind == ShaderPreviewBackendKind.Vulkan);
+                if (vulkan == null || GetSupport(vulkan) != ShaderPreviewBackendSupport.HardwarePresentation)
+                    throw new PlatformNotSupportedException("Native SPIR-V requires a Vulkan GPU or an explicit Vulkan selection for software rendering.");
+            }
+            using var selected = GraphicsRouting.Push(route with { Backend = decision.Backend });
+            if (scene.HdrpLitPreview is { } lit)
+            {
+                if (route.Policy == ShaderTranslationPolicy.Require)
+                    throw new NotSupportedException("An approximate material cannot satisfy the required shader translation.");
+                return new HdrpLitPreviewRenderer(lit, CreateDevice());
+            }
+            return new ShaderPreviewRenderer(scene, CreateDevice());
+        }
         if (scene.HdrpLitPreview is { } preview)
             return new HdrpLitPreviewRenderer(preview, CreateDevice());
         if (scene.Operations.OfType<ShaderPreviewProgramOperation>().SelectMany(operation => operation.Stages)
@@ -214,7 +237,8 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         bool singleThreaded)
     {
         string? rawOverride = _getOverrideSetting()?.Trim();
-        bool allowFallback = string.IsNullOrEmpty(rawOverride) && (_usesBuiltInBackends || allowFallbackForInjectedBackends);
+        bool allowFallback = string.IsNullOrEmpty(rawOverride) && (_usesBuiltInBackends || allowFallbackForInjectedBackends)
+            && (!_usesBuiltInBackends || GraphicsRouting.Current.Policy != ShaderTranslationPolicy.Require);
         bool canInvalidateAvailability = _usesBuiltInBackends
             && !preferredAdapterLuid.HasValue
             && !singleThreaded

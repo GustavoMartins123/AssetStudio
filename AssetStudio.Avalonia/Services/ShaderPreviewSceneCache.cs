@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using System;
 using System.Buffers;
 using System.Collections.Concurrent;
@@ -513,6 +513,8 @@ internal sealed class ShaderPreviewSceneCache
         (preferredBackend ?? ShaderPreviewRendererFactory.Default.PreferredBackend) switch
         {
             ShaderPreviewBackendKind.Vulkan => ShaderPreviewBackendKind.Vulkan,
+            ShaderPreviewBackendKind.Direct3D11 when GraphicsRouting.Current.RequestsSource =>
+                ShaderPreviewBackendKind.Vulkan,
             ShaderPreviewBackendKind.OpenGL when ShaderPreviewRendererFactory.Default.UsesOpenGlSpirvSource =>
                 ShaderPreviewBackendKind.Vulkan,
             _ => ShaderPreviewBackendKind.Direct3D11

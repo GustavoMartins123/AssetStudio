@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using AssetStudio.Avalonia.Services.OpenGl;
 
 namespace AssetStudio.Avalonia.Services;
@@ -6,8 +6,7 @@ namespace AssetStudio.Avalonia.Services;
 internal sealed partial class ShaderPreviewRendererFactory
 {
     internal static bool IsExplicitOpenGlRequested =>
-        ParseBackendOverride(Environment.GetEnvironmentVariable(BackendOverrideEnvVar)?.Trim() ?? string.Empty)
-        == ShaderPreviewBackendKind.OpenGL;
+        GraphicsRouting.Current.Backend == ShaderPreviewBackendKind.OpenGL;
 
     private static readonly Lazy<ShaderPreviewBackendSupport> OpenGlSupport = new(static () =>
     {

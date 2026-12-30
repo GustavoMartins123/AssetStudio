@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -341,6 +341,10 @@ internal static class VariantSelectionStage
                 Detail: $"primary variant failed: {ex.Message}"));
         }
 
+        if (GraphicsRouting.Current.Policy == ShaderTranslationPolicy.Require)
+            throw firstError ?? new NotSupportedException(firstIncompatibilityReason ??
+                $"Pass '{definition.DisplayName}' has no exact variant for translation.");
+
         // Graceful Scene 3D fallback: if the feature-rich Scene 3D variant failed compilation or scene compatibility,
         // retry with minimal/base Scene 3D keywords (no shadows, lightmap, fog, or additional lights).
         if (sceneOptions != null && Scene3DKeywordPolicy.HasAnySceneRuntimeFeature(sceneOptions))
@@ -492,7 +496,9 @@ internal static class VariantSelectionStage
         ShaderPassFilter.WithReaderLock(owner, () => pipelineProvider.Kind == RenderPipelineKind.Urp
             ? VariantPairMatcher.PrepareUniversalPassBestMatch(owner, ownerSub, definition, passKeywords, values, allowedRuntimeKeywords, isPassCompatible)
             : RenderPipelineKeywordMatcher.PreparePassBestMatch(
-                owner, ownerSub, definition, passKeywords, values, pipelineProvider.AllowRelaxedKeywordMatching, allowedRuntimeKeywords, isPassCompatible));
+                owner, ownerSub, definition, passKeywords, values,
+                pipelineProvider.AllowRelaxedKeywordMatching && GraphicsRouting.Current.Policy != ShaderTranslationPolicy.Require,
+                allowedRuntimeKeywords, isPassCompatible));
 
     private static int GetSkyboxSide(LegacyShaderPreviewPass pass)
     {

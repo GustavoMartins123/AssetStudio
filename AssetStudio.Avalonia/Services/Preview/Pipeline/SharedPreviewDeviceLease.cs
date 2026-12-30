@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -17,27 +17,34 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
     {
         public static SharedPreviewDeviceKey Default => new(null, null, false);
 
+        internal bool IsResolved { get; init; }
         internal bool TranslateSpirv { get; init; }
+        internal ShaderTranslationPolicy Policy { get; init; }
+        internal long Generation { get; init; }
+        internal bool ExplicitVulkan { get; init; }
+
+        internal SharedPreviewDeviceKey ForPreview(GraphicsRoute route, bool nativeSpirv, ShaderPreviewBackendKind? available)
+        {
+            var decision = route.Decide(nativeSpirv, PreferredBackend, available).EnsureSupported();
+            return this with
+            {
+                IsResolved = true,
+                PreferredBackend = decision.Backend,
+                TranslateSpirv = decision.Translate,
+                Policy = decision.Policy,
+                Generation = route.Generation,
+                ExplicitVulkan = route.Backend == ShaderPreviewBackendKind.Vulkan
+            };
+        }
 
         internal SharedPreviewDeviceKey ForPreview(string? setting, bool nativeSpirv, bool requestSource)
         {
-            var backend = PreferredBackend;
-            if (!string.IsNullOrWhiteSpace(setting))
-            {
-                var requested = ShaderPreviewRendererFactory.ParseBackendOverride(setting.Trim())
+            var backend = string.IsNullOrWhiteSpace(setting) ? PreferredBackend :
+                ShaderPreviewRendererFactory.ParseBackendOverride(setting.Trim())
                     ?? throw new NotSupportedException($"Unknown preview backend '{setting}'.");
-                if (backend.HasValue && backend != requested)
-                    throw new NotSupportedException($"Preview backend '{requested}' conflicts with '{backend}'.");
-                backend = requested;
-            }
-            bool translate = backend == ShaderPreviewBackendKind.OpenGL && requestSource;
-            if (nativeSpirv && !translate)
-            {
-                if (backend.HasValue && backend != ShaderPreviewBackendKind.Vulkan)
-                    throw new NotSupportedException($"Native SPIR-V conflicts with preview backend '{backend}'.");
-                backend = ShaderPreviewBackendKind.Vulkan;
-            }
-            return this with { PreferredBackend = backend, TranslateSpirv = translate };
+            var route = new GraphicsRoute(backend, ShaderTranslationPolicy.Compatibility,
+                LegacySource: requestSource && backend == ShaderPreviewBackendKind.OpenGL);
+            return ForPreview(route, nativeSpirv, null);
         }
     }
 
@@ -491,15 +498,26 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             return new MemoryRecoveryResult(reclaimedBytes, itemsEvicted, skippedPinned, SpilledToDisk: false);
         }
 
-        public SharedPreviewDeviceLease AcquireLease(SharedPreviewDeviceKey key = default)
+        public SharedPreviewDeviceLease AcquireLease(SharedPreviewDeviceKey key = default) =>
+            AcquireLease(key, nativeSpirv: false);
+
+        private SharedPreviewDeviceLease AcquireLease(SharedPreviewDeviceKey key, bool nativeSpirv)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
-            if (_usesBuiltInDevices && !key.PreferredBackend.HasValue)
+            var route = GraphicsRouting.Current;
+            // Providers and renderers must resolve the same key before looking up an idle device.
+            if (!key.IsResolved)
+                key = key.ForPreview(route, nativeSpirv, key.PreferredBackend ?? route.Backend ?? PreferredBackend);
+            else if (_usesBuiltInDevices && (key.Generation != route.Generation || route.Error != null ||
+                route.EnvironmentBackend != null && route.Backend != key.PreferredBackend ||
+                route.SourceDisabled && key.TranslateSpirv || route.LegacySource && !key.TranslateSpirv))
+                throw new InvalidOperationException("The device request conflicts with the current graphics session.");
+            using var scope = GraphicsRouting.Push(route with
             {
-                key = key.ForPreview(
-                    Environment.GetEnvironmentVariable(ShaderPreviewRendererFactory.BackendOverrideEnvVar),
-                    nativeSpirv: false, OpenGl.OpenGlSpirvSource.Requested);
-            }
+                Backend = key.PreferredBackend ?? route.Backend,
+                Policy = key.Policy,
+                LegacySource = key.TranslateSpirv && key.Policy == ShaderTranslationPolicy.Compatibility
+            });
 
             PooledDeviceEntry? reused = null;
             lock (_poolLock)
@@ -680,7 +698,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             ResourcePinLease? pinToDispose = null;
             TrackedResourceHandle? handleToDispose = null;
             IDisposable? telemetryToDispose = null;
-            bool disposeNow = faulted || IsDisposed;
+            bool disposeNow = faulted || IsDisposed ||
+                (_usesBuiltInDevices && key.Generation != GraphicsRouting.Session.Generation);
             long vramBytes = 0L;
             if (!disposeNow)
             {
@@ -1006,7 +1025,6 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
         {
             if (key.PreferredBackend == ShaderPreviewBackendKind.Vulkan)
             {
-                var requested = Environment.GetEnvironmentVariable(ShaderPreviewRendererFactory.BackendOverrideEnvVar)?.Trim();
                 var backend = ShaderPreviewRendererFactory.GetRegisteredBackends()
                     .SingleOrDefault(b => b.Kind == ShaderPreviewBackendKind.Vulkan);
                 if (backend == null)
@@ -1020,7 +1038,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     throw new PlatformNotSupportedException("Native SPIR-V requires an available Vulkan device.");
                 }
 
-                if (string.IsNullOrEmpty(requested) && support == ShaderPreviewBackendSupport.Software)
+                if (!key.ExplicitVulkan && support == ShaderPreviewBackendSupport.Software)
                 {
                     throw new PlatformNotSupportedException("Native SPIR-V requires a Vulkan GPU or an explicit Vulkan selection for software rendering.");
                 }
@@ -1041,10 +1059,10 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     }
 
                     var device = explicitBackend.CreateDevice();
-                    if (device.TranslatesSpirvGraphics != key.TranslateSpirv)
+                    if (device.TranslatesSpirvGraphics != key.TranslateSpirv && key.Policy != ShaderTranslationPolicy.Prefer)
                     {
                         device.Dispose();
-                        throw new InvalidOperationException("The OpenGL source setting changed during device creation.");
+                        throw new InvalidOperationException("The device does not support the selected shader translation policy.");
                     }
                     return device;
                 }
@@ -1083,16 +1101,18 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             public IShaderPreviewRenderer Create(ShaderPreviewScene scene)
             {
                 ArgumentNullException.ThrowIfNull(scene);
-                var requested = Environment.GetEnvironmentVariable(ShaderPreviewRendererFactory.BackendOverrideEnvVar);
+                var route = GraphicsRouting.Current;
+                using var scope = GraphicsRouting.Push(route);
                 bool hasSpirV = scene.HdrpLitPreview == null && scene.Operations
                     .OfType<ShaderPreviewProgramOperation>()
                     .SelectMany(static operation => operation.Stages)
                     .Any(static stage => PreviewSpirv.IsModule(stage.Bytecode));
-                var leaseKey = _defaultKey.ForPreview(requested, hasSpirV, OpenGl.OpenGlSpirvSource.Requested);
+                if (scene.HdrpLitPreview != null && route.Policy == ShaderTranslationPolicy.Require)
+                    throw new NotSupportedException("An approximate material cannot satisfy the required shader translation.");
 
                 if (scene.HdrpLitPreview is { } hdrpPreview)
                 {
-                    var hdrpLease = _pool.AcquireLease(leaseKey);
+                    var hdrpLease = _pool.AcquireLease(_defaultKey, hasSpirV);
                     try
                     {
                         return new HdrpLitPreviewRenderer(hdrpPreview, hdrpLease.Device);
@@ -1104,7 +1124,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     }
                 }
 
-                var lease = _pool.AcquireLease(leaseKey);
+                var lease = _pool.AcquireLease(_defaultKey, hasSpirV);
                 try
                 {
                     return new ShaderPreviewRenderer(scene, lease.Device);
@@ -1217,6 +1237,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             public ShaderPreviewBackendKind BackendKind => _inner.BackendKind;
             public PreviewDeviceCapabilities Capabilities => _inner.Capabilities;
             public bool TranslatesSpirvGraphics => _inner.TranslatesSpirvGraphics;
+            public bool TranslatesSpirvCompute => _inner.TranslatesSpirvCompute;
 
             public IDisposable EnterContextScope()
             {

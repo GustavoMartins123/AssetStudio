@@ -892,6 +892,7 @@ internal interface IShaderPreviewDevice : IDisposable
     ShaderPreviewBackendKind BackendKind { get; }
     PreviewDeviceCapabilities Capabilities { get; }
     bool TranslatesSpirvGraphics => false;
+    bool TranslatesSpirvCompute => false;
 
     IDisposable EnterContextScope();
 

@@ -1,4 +1,4 @@
-using AssetStudio.Avalonia.Services.Pipelines;
+﻿using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Shaders.Textures;
 
 namespace AssetStudio.Avalonia.Services.Shaders.Preparation;
@@ -18,6 +18,10 @@ internal static class ShaderSceneResultBuilder
             ? ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback
             : ShaderPreviewFallbackKind.NativeCompiled;
         var executionMode = ctx.ExecutionMode ?? ResolveExecutionMode(ctx, fallbackKind, variantDiagnostics);
+        if (GraphicsRouting.Current.Policy == ShaderTranslationPolicy.Require &&
+            (fallbackKind != ShaderPreviewFallbackKind.NativeCompiled ||
+             executionMode is ShaderExecutionMode.ApproximateInterpretation or ShaderExecutionMode.UnsupportedFallback))
+            throw new System.NotSupportedException("Required translation cannot use a substitute pass. " + string.Join("; ", fallbackNotes));
         string? fallbackReason = fallbackNotes.Length > 0 ? string.Join("; ", fallbackNotes) : null;
 
         return new ShaderPreviewScene(
@@ -113,7 +117,7 @@ internal static class ShaderSceneResultBuilder
             return ShaderExecutionMode.CompatibleTranslation;
         }
         if (ctx.Reader.Platform == ShaderCompilerPlatform.Vulkan)
-            return ShaderPreviewRendererFactory.Default.UsesOpenGlSpirvSource
+            return GraphicsRouting.Current.Decide(true).Translate
                 ? ShaderExecutionMode.CompatibleTranslation : ShaderExecutionMode.OriginalNative;
         if (ctx.Reader.Platform is ShaderCompilerPlatform.D3D12
             or ShaderCompilerPlatform.OpenGLCore or ShaderCompilerPlatform.GLES3Plus

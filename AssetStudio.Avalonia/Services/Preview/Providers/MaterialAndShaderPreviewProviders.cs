@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -353,6 +353,12 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 surfaceKind = PreviewSurfaceKind.Text;
             }
 
+            if (GraphicsRouting.Current.Policy == ShaderTranslationPolicy.Require && !forceText &&
+                tier is MaterialPreviewRenderTier.InteractivePbr or MaterialPreviewRenderTier.HdrpLit)
+            {
+                lease?.Dispose();
+                throw new NotSupportedException("This material has no eligible shader for required translation.");
+            }
             var payload = new MaterialPreviewPresentationPayload(
                 MaterialName: snap.MaterialName,
                 ShaderName: snap.ShaderName,
@@ -914,6 +920,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 surfaceKind = PreviewSurfaceKind.Text;
             }
 
+            if (GraphicsRouting.Current.Policy == ShaderTranslationPolicy.Require && !forceDisassembly &&
+                tier == ShaderPreviewRenderTier.PbrDefaults)
+                throw new NotSupportedException("The required translation cannot be replaced by a default material.");
             var payload = new ShaderPreviewPresentationPayload(
                 ShaderName: snap.ShaderName,
                 RenderTier: tier,

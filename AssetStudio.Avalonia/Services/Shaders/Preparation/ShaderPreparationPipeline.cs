@@ -1,4 +1,4 @@
-namespace AssetStudio.Avalonia.Services.Shaders.Preparation;
+﻿namespace AssetStudio.Avalonia.Services.Shaders.Preparation;
 
 /// <summary>
 /// Orchestrates shader preparation across independent, strictly ordered stages while preserving
@@ -9,6 +9,7 @@ internal static class ShaderPreparationPipeline
 {
     internal static ShaderPreviewScene Execute(ShaderPreparationContext ctx)
     {
+        using var route = GraphicsRouting.Push(GraphicsRouting.Current);
         // 1. Identification, light count validation, special archetype flags
         ShaderIdentificationStage.Execute(ctx);
 
