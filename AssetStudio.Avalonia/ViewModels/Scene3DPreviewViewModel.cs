@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -358,7 +358,18 @@ public sealed partial class Scene3DPreviewViewModel : ViewModelBase
     private bool _enableSceneFog = true;
     private string _shaderViewStatusText = string.Empty;
 
-    public bool IsShaderViewAvailable { get; }
+    public bool IsShaderViewAvailable { get; private set; }
+
+    internal void RefreshShaderAvailability()
+    {
+        bool available = ShaderPreviewRendererFactory.Default.IsAvailable;
+        if (available == IsShaderViewAvailable) return;
+        IsShaderViewAvailable = available;
+        OnPropertyChanged(nameof(IsShaderViewAvailable));
+        OnPropertyChanged(nameof(CanToggleShaderView));
+        OnPropertyChanged(nameof(IsShaderViewEnabled));
+        OnPropertyChanged(nameof(UseOriginalShaders));
+    }
     private bool IsUrpScene => _currentSnapshot?.Environment?.UsesUniversalPipeline == true;
     public bool CanToggleShaderView => IsShaderViewAvailable || UseOriginalShaders;
     public bool IsShaderViewEnabled => UseOriginalShaders && IsShaderViewAvailable && _currentSnapshot?.Environment?.OriginalShaderError == null;

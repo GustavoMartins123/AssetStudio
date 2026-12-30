@@ -1,4 +1,4 @@
-using AssetStudio.Avalonia.Services;
+﻿using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Audio;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.OpenGl;
@@ -102,6 +102,12 @@ class Program
         if (OperatingSystem.IsWindows())
         {
             var preferredBackend = ShaderPreviewRendererFactory.Default.ResolveStartupPreferredBackend();
+            GraphicsRouting.Session.WindowsSurfaceBackend = preferredBackend switch
+            {
+                ShaderPreviewBackendKind.OpenGL => ShaderPreviewBackendKind.OpenGL,
+                ShaderPreviewBackendKind.Vulkan => ShaderPreviewBackendKind.Vulkan,
+                _ => ShaderPreviewBackendKind.Direct3D11
+            };
             if (preferredBackend == ShaderPreviewBackendKind.OpenGL)
             {
                 builder = builder.With(new Win32PlatformOptions

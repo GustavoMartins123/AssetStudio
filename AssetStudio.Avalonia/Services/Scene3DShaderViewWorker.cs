@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -18,7 +18,10 @@ internal enum Scene3DShaderPresentationPath
     D3D11AngleZeroCopy = 1,
     VulkanZeroCopy = 2,
     CpuReadbackRingFallback = 3,
-    OpenGlSharedTexture = 4
+    OpenGlSharedTexture = 4,
+    OpenGlReadback = 5,
+    VulkanReadback = 6,
+    Direct3D11Readback = 7
 }
 
 internal sealed record Scene3DShaderWorkerPresentationStats(
@@ -53,6 +56,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private readonly Func<D3D11ShaderPreviewRenderer.SceneRenderer> _rendererFactory;
     private readonly double _uploadBudgetMs;
     private readonly Thread _thread;
+    private readonly GraphicsRoute _graphicsRoute = GraphicsRouting.Current;
+    private readonly CancellationTokenSource _shutdown = new();
     private readonly TaskCompletionSource _exitCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private D3D11ShaderPreviewRenderer.SceneRenderer? _renderer;
@@ -66,6 +71,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private readonly bool _vulkanZeroCopyRequested;
     private readonly bool _d3d11SharedPresentRequested;
     private volatile Scene3DShaderPresentationPath _activePresentationPath;
+    private long _viewportReadbackBytes;
     private RenderWorkItem? _pendingRender;
     private DistantEvictionRequest? _pendingEviction;
     private CancellationTokenSource? _activeRenderCts;
@@ -93,21 +99,25 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
     internal OpenGlOffscreenContext.Viewport? OpenGlViewport { get; }
 
-    internal Scene3DShaderViewWorker(OpenGlOffscreenContext.Viewport viewport, GpuMemoryTelemetryHub? telemetryHub = null)
+    internal Scene3DShaderViewWorker(OpenGlOffscreenContext.Viewport? viewport, GpuMemoryTelemetryHub? telemetryHub = null)
     {
-        ArgumentNullException.ThrowIfNull(viewport);
+        if (viewport is { IsActive: false }) throw new ObjectDisposedException(nameof(viewport));
         OpenGlViewport = viewport;
         _telemetryHub = telemetryHub;
         _uploadBudgetMs = DefaultUploadBudgetMs;
         Volatile.Write(ref _activeBackendKindValue, (int)ShaderPreviewBackendKind.OpenGL);
-        _activePresentationPath = Scene3DShaderPresentationPath.OpenGlSharedTexture;
+        // An ANGLE compositor cannot share its ES objects with a desktop GL context.
+        // Use the scene readback ring for that transport. Both cases execute the same desktop program.
+        _activePresentationPath = viewport == null
+            ? Scene3DShaderPresentationPath.OpenGlReadback
+            : Scene3DShaderPresentationPath.OpenGlSharedTexture;
         _rendererFactory = () =>
         {
-            var glDevice = new OpenGlPreviewDevice(viewport);
+            var glDevice = viewport == null ? new OpenGlPreviewDevice() : new OpenGlPreviewDevice(viewport);
             try
             {
                 Volatile.Write(ref _openGlTargetProfileBox, glDevice.TargetProfile);
-                return new D3D11ShaderPreviewRenderer.SceneRenderer(glDevice, enableSharedPresent: true);
+                return new D3D11ShaderPreviewRenderer.SceneRenderer(glDevice, enableSharedPresent: viewport != null);
             }
             catch
             {
@@ -130,11 +140,15 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         return new Scene3DShaderViewWorker(effectiveOptions, enableZeroCopyPresent, uploadBudgetMs, telemetryHub);
     }
 
+    internal static Scene3DShaderViewWorker CreateForVulkanViewport(VulkanContextOptions options) =>
+        new(options, false, DefaultUploadBudgetMs, viewportReadback: true);
+
     private Scene3DShaderViewWorker(
         VulkanContextOptions vulkanOptions,
         bool enableZeroCopyPresent,
         double uploadBudgetMs,
-        GpuMemoryTelemetryHub? telemetryHub = null)
+        GpuMemoryTelemetryHub? telemetryHub = null,
+        bool viewportReadback = false)
     {
         if (!double.IsFinite(uploadBudgetMs) || uploadBudgetMs < 0.0)
         {
@@ -158,6 +172,11 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             VulkanZeroCopyPresentRing? ring = null;
             try
             {
+                if (viewportReadback)
+                {
+                    _activePresentationPath = Scene3DShaderPresentationPath.VulkanReadback;
+                    return new D3D11ShaderPreviewRenderer.SceneRenderer(vkDevice, enableSharedPresent: false);
+                }
                 ring = new VulkanZeroCopyPresentRing(vkDevice);
                 Volatile.Write(ref _vulkanPresentRing, ring);
                 _activePresentationPath = enableZeroCopyPresent
@@ -368,10 +387,20 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             FallbackReason: null,
             ZeroCopyFrames: 0L,
             FallbackFrames: 0L,
-            GpuToCpuBytesCopied: 0L,
+            GpuToCpuBytesCopied: Interlocked.Read(ref _viewportReadbackBytes),
             ResizeCount: 0L,
             RingBufferAllocations: 0L,
             Handles: VulkanZeroCopyHandleTracker.CaptureSnapshot());
+    }
+
+    internal void RecordViewportReadback(Scene3DShaderFrame frame)
+    {
+        if (frame.RgbaPixels is not { Length: > 0 }) return;
+        if (_activePresentationPath == Scene3DShaderPresentationPath.Unspecified && ActiveBackendKind == ShaderPreviewBackendKind.Direct3D11)
+            _activePresentationPath = Scene3DShaderPresentationPath.Direct3D11Readback;
+        if (_activePresentationPath is Scene3DShaderPresentationPath.OpenGlReadback
+            or Scene3DShaderPresentationPath.VulkanReadback or Scene3DShaderPresentationPath.Direct3D11Readback)
+            Interlocked.Add(ref _viewportReadbackBytes, frame.RgbaPixels.LongLength);
     }
 
     internal Task<VulkanZeroCopyFramePacket> ScheduleVulkanPresentRenderAsync(
@@ -924,6 +953,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             }
 
             _disposed = true;
+            if (!_exitCompletion.Task.IsCompleted) _shutdown.Cancel();
             _workEpoch++;
 
             // The compositor may have consumed a binary semaphore already. Its acknowledgement
@@ -963,6 +993,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
     private void Run()
     {
+        using var graphicsScope = GraphicsRouting.Push(_graphicsRoute);
         try
         {
             while (true)
@@ -1124,7 +1155,11 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             finally
             {
                 CancelRemainingItemsOnExit();
-                _exitCompletion.TrySetResult();
+                lock (_sync)
+                {
+                    _shutdown.Dispose();
+                    _exitCompletion.TrySetResult();
+                }
             }
         }
     }
@@ -1266,6 +1301,10 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
         try
         {
+            using var linked = _graphicsRoute.RequestsSource && item.CallerToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, item.CallerToken) : null;
+            using var scope = _graphicsRoute.RequestsSource
+                ? GraphicsRouting.Push(_graphicsRoute with { Token = linked?.Token ?? _shutdown.Token }) : null;
             if (item.RequiresRenderer)
             {
                 var renderer = GetOrCreateRenderer();
@@ -1311,6 +1350,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             : null;
         try
         {
+            using var request = _graphicsRoute.RequestsSource
+                ? GraphicsRouting.Push(_graphicsRoute with { Token = renderCts.Token }) : null;
             var renderer = GetOrCreateRenderer();
             if (Interlocked.Exchange(ref _pendingCameraCut, 0) != 0)
             {

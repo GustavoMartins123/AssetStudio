@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using System;
 using System.Buffers;
 using System.Collections.Frozen;
@@ -810,6 +810,15 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 _environment.StartEnvironmentLoadAsync(_state.Worker, _state.AssetSession, freshReq, _state.Generation, prepToken, _state.Variants);
             }
         }
+    }
+
+    internal void ChangeGraphicsConfiguration()
+    {
+        bool suspended = _state.IsSuspendedForHiddenTab;
+        bool active = _host.IsSceneModeActive && _host.IsShaderViewEnabled && !suspended;
+        if (_state.Worker != null || active) Stop();
+        _state.IsSuspendedForHiddenTab = suspended;
+        if (active) Start();
     }
 
     public void Start()
@@ -1648,13 +1657,15 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         var preferredBackend = ShaderPreviewRendererFactory.Default.PreferredBackend;
         bool isOpenGlPrimary = preferredBackend == ShaderPreviewBackendKind.OpenGL;
         bool isNativeD3D11Primary = preferredBackend == ShaderPreviewBackendKind.Direct3D11;
-        if (existingWorker == null && isOpenGlPrimary && _host.SharedOpenGlViewport == null)
+        if (existingWorker == null && isOpenGlPrimary && !_host.IsViewportAvailable)
         {
             return false;
         }
 
         bool backendChanged = existingWorker != null && _state.WorkerBackendKind != preferredBackend;
         bool zeroCopyUpgradedAfterGlInit = existingWorker != null
+            && !isOpenGlPrimary
+            && preferredBackend != ShaderPreviewBackendKind.Vulkan
             && !_state.WorkerUsesVulkanZeroCopy
             && !isNativeD3D11Primary
             && _host.SupportsZeroCopyD3D11Interop
@@ -1847,9 +1858,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         bool enableShadows = _host.EnableShadows;
         bool enableSkybox = _host.EnableSkybox;
         bool enableFog = _host.EnableSceneFog;
-        bool allowSharedPresent = ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.Direct3D11
-            || _host.SupportsZeroCopyD3D11Interop
-            || worker.OpenGlViewport != null;
+        bool allowSharedPresent = _state.WorkerBackendKind == ShaderPreviewBackendKind.OpenGL
+            ? worker.OpenGlViewport != null
+            : _state.WorkerCreatedWithSharedPresent;
         bool requireVulkanPresent = _state.WorkerUsesVulkanZeroCopy;
 
         long renderSequence = ++_state.RenderSequence;
@@ -1992,7 +2003,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         bool hasNativeVulkanFrame = outcome.Frame?.VulkanPresentPacket is { IsZeroCopy: true };
         bool hasNativeD3D11Frame = outcome.Frame is { SharedPresentHandle: not 0 };
         bool hasOpenGlFrame = _host.IsViewportAvailable
-            && ReferenceEquals(worker.OpenGlViewport, _host.SharedOpenGlViewport)
+            && (outcome.Frame?.RgbaPixels is { Length: > 0 } || ReferenceEquals(worker.OpenGlViewport, _host.SharedOpenGlViewport))
             && (outcome.Frame?.VulkanPresentPacket is not { } packet || _host.IsRequestedVulkanSize(packet));
         if (!_host.IsCompositeAllowed(_host.GetActiveDisplayMode())
             || _host.IsMeshDebugModeActive
@@ -2010,6 +2021,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _host.CancelDeferredPresentRetry();
         if (outcome.Frame != null)
         {
+            worker.RecordViewportReadback(outcome.Frame);
             _state.HasRenderedUnifiedFrame = true;
         }
         _state.LastRealDrawCount = outcome.RealDrawCount;
@@ -2213,6 +2225,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         var preferredBackend = ShaderPreviewRendererFactory.Default.PreferredBackend;
         Task<bool>? surfaceInitTask = null;
         if (preferredBackend is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan
+            && GraphicsRouting.Session.CanShareSurface(preferredBackend)
             && !_host.IsGpuSurfaceReadyForBackend(preferredBackend.Value)
             && _host.CanPreInitializeGpuSurface(preferredBackend.Value))
         {
@@ -2224,7 +2237,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             ? (_host.GetGpuSurfaceAdapterLuid(preferredBackend.Value) ?? (useVulkan ? null : _host.PreferredD3D11AdapterLuid))
             : (useVulkan ? null : _host.PreferredD3D11AdapterLuid);
         bool desiredEnableSharedPresent = preferredBackend == ShaderPreviewBackendKind.Direct3D11
-            || _host.SupportsZeroCopyD3D11Interop;
+            && GraphicsRouting.Session.CanShareSurface(preferredBackend);
         var currentOpenGlViewport = _host.SharedOpenGlViewport;
 
         var oldSnapshot = _state.Snapshot;
@@ -2241,7 +2254,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 preferredBackend: preferredBackend,
                 workerOpenGlViewportMatches: preferredBackend != ShaderPreviewBackendKind.OpenGL
                     ? oldWorker?.OpenGlViewport == null
-                    : (currentOpenGlViewport is { IsActive: true } && ReferenceEquals(oldWorker?.OpenGlViewport, currentOpenGlViewport)),
+                    : currentOpenGlViewport is not { IsActive: false } && ReferenceEquals(oldWorker?.OpenGlViewport, currentOpenGlViewport),
                 workerUsesVulkanZeroCopy: _state.WorkerUsesVulkanZeroCopy,
                 workerCreatedWithSharedPresent: _state.WorkerCreatedWithSharedPresent,
                 desiredEnableSharedPresent: desiredEnableSharedPresent,
@@ -2495,27 +2508,26 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             ? (_host.GetGpuSurfaceAdapterLuid(preferredBackend.Value) ?? (useVulkan ? null : _host.PreferredD3D11AdapterLuid))
             : (useVulkan ? null : _host.PreferredD3D11AdapterLuid);
         bool enableSharedPresent = preferredBackend == ShaderPreviewBackendKind.Direct3D11
-            || _host.SupportsZeroCopyD3D11Interop;
+            && GraphicsRouting.Session.CanShareSurface(preferredBackend);
 
         if (useVulkan)
         {
-            _state.Worker = Scene3DShaderViewWorker.CreateForVulkan(
-                new VulkanContextOptions(PreferredAdapterLuid: preferredLuid),
-                enableZeroCopyPresent: true);
+            bool shared = GraphicsRouting.Session.CanShareSurface(preferredBackend);
+            var options = new VulkanContextOptions(PreferredAdapterLuid: preferredLuid);
+            _state.Worker = shared
+                ? Scene3DShaderViewWorker.CreateForVulkan(options, enableZeroCopyPresent: true)
+                : Scene3DShaderViewWorker.CreateForVulkanViewport(options);
             _state.WorkerBackendKind = ShaderPreviewBackendKind.Vulkan;
             _state.WorkerCreatedWithSharedPresent = false;
             _state.WorkerAdapterLuid = preferredLuid;
-            _state.WorkerUsesVulkanZeroCopy = true;
+            _state.WorkerUsesVulkanZeroCopy = shared;
             return true;
         }
 
         if (preferredBackend == ShaderPreviewBackendKind.OpenGL)
         {
-            if (_host.SharedOpenGlViewport is not { IsActive: true } viewport)
-            {
-                return false;
-            }
-
+            var viewport = _host.SharedOpenGlViewport;
+            if (!_host.IsViewportAvailable || viewport is { IsActive: false }) return false;
             _state.Worker = new Scene3DShaderViewWorker(viewport);
             _state.WorkerBackendKind = ShaderPreviewBackendKind.OpenGL;
             _state.WorkerCreatedWithSharedPresent = false;
@@ -2524,6 +2536,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return true;
         }
 
+        if (preferredBackend != ShaderPreviewBackendKind.Direct3D11)
+            throw new PlatformNotSupportedException(GraphicsRouting.Current.Error ?? "No supported scene renderer is available.");
         _state.WorkerBackendKind = preferredBackend;
         _state.WorkerCreatedWithSharedPresent = enableSharedPresent;
         _state.WorkerUsesVulkanZeroCopy = false;

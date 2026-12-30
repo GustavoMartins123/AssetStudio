@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using static AssetStudio.Avalonia.Services.Viewport.SceneGlProgramFactory;
 using System.Collections.Generic;
 using System.Linq;
@@ -1309,10 +1309,9 @@ void main()
                 _scenePass.ResetForContextLoss();
                 _sceneTextures.ResetSamplerObjectsForContextLoss();
                 _sceneTextures.ConfigureCapabilities(isGles);
-                if (ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.OpenGL)
+                if (!isGles && (GraphicsRouting.Session.WindowsSurfaceBackend ?? ShaderPreviewRendererFactory.Default.PreferredBackend)
+                    == ShaderPreviewBackendKind.OpenGL)
                 {
-                    if (isGles)
-                        throw new PlatformNotSupportedException("The OpenGL scene backend requires a desktop OpenGL viewport.");
                     SharedOpenGlViewport = OpenGlOffscreenContext.Viewport.Capture(gl.GetProcAddress);
                 }
                 if (OperatingSystem.IsWindows() && isGles
