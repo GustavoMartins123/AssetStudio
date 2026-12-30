@@ -388,6 +388,9 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _unityVersionSummary = string.Empty;
         private string _headerSummary = string.Empty;
         private string _threadGroupSizeText = string.Empty;
+        private string _dispatchGroups = "", _dispatchWords = "";
+        public string DispatchGroups { get => _dispatchGroups; set => SetProperty(ref _dispatchGroups, value); }
+        public string DispatchWords { get => _dispatchWords; set => SetProperty(ref _dispatchWords, value); }
         private string _bytecodeSummary = string.Empty;
         private string _keywordsSummary = string.Empty;
         private string _requirementsSummary = string.Empty;
@@ -544,6 +547,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 if (SetProperty(ref _selectedKernelVariant, value))
                 {
+                    DispatchGroups = DispatchWords = "";
                     PopulateDetailsForSelectedKernelVariant();
                     NotifyCommandsCanExecuteChanged();
                 }

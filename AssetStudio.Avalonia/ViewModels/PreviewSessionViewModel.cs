@@ -642,6 +642,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     ShaderInspection.Close();
                     OnPropertyChanged(nameof(IsShaderSurfaceVisible));
+                    OnPropertyChanged(nameof(CanInspectShader));
                     OnPropertyChanged(nameof(HasActivePreview));
                     OnPropertyChanged(nameof(IsTextSurfaceVisible));
                     OnPropertyChanged(nameof(IsImageSurfaceVisible));
@@ -657,6 +658,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool IsMaterialSurfaceVisible => _activeKind == PreviewSurfaceKind.Material;
         public bool IsShaderSurfaceVisible => _activeKind == PreviewSurfaceKind.Shader;
+        public bool CanInspectShader => _activeKind is PreviewSurfaceKind.Shader or PreviewSurfaceKind.Material
+            or PreviewSurfaceKind.Mesh3D or PreviewSurfaceKind.Animation3D or PreviewSurfaceKind.Scene3D;
 
         public bool IsTextureSurfaceVisible => _activeKind == PreviewSurfaceKind.Texture;
 

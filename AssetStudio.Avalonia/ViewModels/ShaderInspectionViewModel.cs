@@ -13,7 +13,7 @@ using AssetStudio.Shaders.SpirV;
 
 namespace AssetStudio.Avalonia.ViewModels;
 
-public sealed class ShaderInspectionViewModel : ViewModelBase, IDisposable
+public sealed partial class ShaderInspectionViewModel : ViewModelBase, IDisposable
 {
     private readonly PreviewSessionViewModel _session;
     private readonly Action<Action> _dispatch;
@@ -43,6 +43,20 @@ public sealed class ShaderInspectionViewModel : ViewModelBase, IDisposable
         CloseCommand = new RelayCommand(Close);
         CopyCommand = new AsyncRelayCommand(CopyAsync, CanExport, onException: ShowError);
         SaveCommand = new AsyncRelayCommand(SaveAsync, CanExport, onException: ShowError);
+        PinCommand = new RelayCommand(TogglePin, () => HasPinnedText || _document != null);
+        CopyReportCommand = new AsyncRelayCommand(CopyReportAsync, CanReport, onException: ShowError);
+        TestCommand = new AsyncRelayCommand(token => RunTestAsync(false, token), CanTest, onException: ShowError);
+        CompareCommand = new AsyncRelayCommand(token => RunTestAsync(true, token), CanTest, onException: ShowError);
+        DispatchCommand = new AsyncRelayCommand(token => RunTestAsync(false, token, dispatch: true),
+            () => CanTest() && IsCompute && DispatchAsync != null, onException: ShowError);
+        GlesCommand = new AsyncRelayCommand(token => RunTestAsync(false, token, gles: true),
+            () => CanTest() && CanRunGles && _present != null && _glesWork?.IsCompleted != false, onException: ShowError);
+        ResetCommand = new RelayCommand(() =>
+        {
+            ResetTest();
+            if (_output == (int)InspectionOutput.Report) Inspect();
+        }, () => HasTestResult || _testing);
+        ApplySpecializationsCommand = new RelayCommand(ApplySpecializations, () => _input?.Stage != null && !_testing);
     }
 
     internal void Configure(IDialogService dialogs, LocalizationService localization)
@@ -70,7 +84,8 @@ public sealed class ShaderInspectionViewModel : ViewModelBase, IDisposable
     public string StageLabel => L("Stage");
     public string VariantLabel => L("Variant");
     public string PassLabel => L("Pass");
-    public IReadOnlyList<string> Outputs => [L("Reflection"), L("Original"), L("Disassembly"), "GLSL", "GLSL ES", "HLSL", "MSL", L("Diagnostics"), .. (_shader?.m_Script is { Length: > 0 } ? new[] { "ShaderLab" } : Array.Empty<string>())];
+    public IReadOnlyList<string> Outputs => [L("Reflection"), L("Original"), L("Disassembly"), "GLSL", "GLSL ES 3.1", "HLSL", "MSL",
+        L("Diagnostics"), L("Report"), L("ResourceMap"), "GLSL ES 3.0", .. (_shader?.m_Script is { Length: > 0 } ? new[] { "ShaderLab" } : Array.Empty<string>())];
 
     public bool IsOpen { get => _open; private set => SetProperty(ref _open, value); }
     public string Text { get => _text; private set => SetProperty(ref _text, value); }
@@ -116,7 +131,7 @@ public sealed class ShaderInspectionViewModel : ViewModelBase, IDisposable
     public int EntryIndex
     {
         get => _entry;
-        set { if (Select(ref _entry, value, _entries.Count, nameof(EntryIndex))) Inspect(); }
+        set { if (Select(ref _entry, value, _entries.Count, nameof(EntryIndex))) { ResetTest(); Inspect(); } }
     }
 
     public int OutputIndex
@@ -153,16 +168,17 @@ public sealed class ShaderInspectionViewModel : ViewModelBase, IDisposable
             LoadKernel();
             return;
         }
-        var item = _session.ActiveAsset;
-        _preview = _session.ShaderPreview.VariantDiagnostics?.FirstOrDefault();
+        var selection = CaptureSelection();
+        _preview = _session.ActiveKind is PreviewSurfaceKind.Shader or PreviewSurfaceKind.Material
+            ? _session.ShaderPreview.VariantDiagnostics?.FirstOrDefault() : null;
         Queue(token =>
         {
-            if (item?.Asset is not Shader shader)
-                throw new InvalidOperationException(L("Selection"));
-            return (shader, passes: ShaderInspectionCatalog.ListPasses(shader, token));
+            var (shader, material) = selection(token);
+            return (shader, material, passes: ShaderInspectionCatalog.ListPasses(shader, token));
         }, result =>
         {
             _shader = result.shader;
+            _materialName = result.material;
             Notify(nameof(Outputs), nameof(OutputIndex));
             _passes = result.passes;
             _pass = _passes.Count == 0 ? -1 : PreferredPass();
@@ -258,7 +274,8 @@ public sealed class ShaderInspectionViewModel : ViewModelBase, IDisposable
             Status = L("NoKernel");
             return;
         }
-        SetInput(ShaderInspectionCatalog.Compute(compute.ShaderName, platform.Index, parent.Index, variant.KernelVariant));
+        SetInput(ShaderInspectionCatalog.Compute(compute.ShaderName, platform.Index, parent.Index, variant.KernelVariant)
+            with { ComputeReport = compute.CurrentReport });
     }
 
     private void ComputeChanged(object? sender, PropertyChangedEventArgs e)
@@ -270,7 +287,13 @@ public sealed class ShaderInspectionViewModel : ViewModelBase, IDisposable
 
     private void SetInput(InspectionInput input)
     {
-        _input = input;
+        ResetTest();
+        Specializations = "";
+        _inspectionProfile = null;
+        _input = input with { MaterialName = _materialName };
+        OnPropertyChanged(nameof(GlesLabel));
+        OnPropertyChanged(nameof(IsCompute));
+        OnPropertyChanged(nameof(HasGlesProfile));
         _entries = [];
         _entry = -1;
         Notify(nameof(Entries), nameof(HasEntries), nameof(EntryIndex));
@@ -290,8 +313,13 @@ public sealed class ShaderInspectionViewModel : ViewModelBase, IDisposable
             ShowStoredScript();
             return;
         }
+        var route = GraphicsRouting.Current;
+        var test = TestResult;
+        var profile = _inspectionProfile;
         Queue(token =>
         {
+            if (output == InspectionOutput.Report)
+                return new InspectionResult([], entry, ShaderInspectionService.ExecutionReport(input, entry, route, token, profile, test), null);
             var service = _service ??= new ShaderInspectionService(ShaderArtifactShareHub.Default);
             return service.Inspect(input, output, entry, token);
         }, result =>
@@ -312,8 +340,9 @@ public sealed class ShaderInspectionViewModel : ViewModelBase, IDisposable
     private void Publish(InspectionDocument document)
     {
         _document = document;
+        if (document.Generated) _inspectionProfile = document.Profile;
         Text = document.Text;
-        Status = $"{_input?.Variant} · {document.Profile} · {(document.Generated ? L("Generated") : Outputs[_output])}";
+        Status = $"{_materialName ?? _input?.AssetName} · {_input?.Variant} · {document.Profile} · {(document.Generated ? L("Generated") : Outputs[_output])}";
         Notify(nameof(Resources), nameof(HasResources));
         UpdateCommands();
     }
@@ -379,8 +408,12 @@ public sealed class ShaderInspectionViewModel : ViewModelBase, IDisposable
 
     private void ResetVariants()
     {
+        ResetTest();
         _requests.CancelCurrent();
         _input = null;
+        OnPropertyChanged(nameof(IsCompute));
+        OnPropertyChanged(nameof(HasGlesProfile));
+        Specializations = "";
         _variants = [];
         _stages = [];
         _entries = [];
@@ -404,6 +437,7 @@ public sealed class ShaderInspectionViewModel : ViewModelBase, IDisposable
     {
         SaveCommand.NotifyCanExecuteChanged();
         CopyCommand.NotifyCanExecuteChanged();
+        UpdateInspectionCommands();
     }
 
     internal void Close()
@@ -412,6 +446,9 @@ public sealed class ShaderInspectionViewModel : ViewModelBase, IDisposable
             return;
         IsOpen = false;
         _shader = null;
+        _materialName = null;
+        _inspectionProfile = null;
+        ClearPin();
         _preview = null;
         _passes = [];
         _pass = -1;
@@ -436,7 +473,9 @@ public sealed class ShaderInspectionViewModel : ViewModelBase, IDisposable
 
     private void RefreshLabels() => Notify(nameof(OpenLabel), nameof(SaveLabel), nameof(CopyLabel), nameof(CloseLabel),
         nameof(ResourceLabel), nameof(EntryLabel), nameof(StageLabel), nameof(PassLabel), nameof(VariantLabel),
-        nameof(Outputs), nameof(OutputIndex));
+        nameof(Outputs), nameof(OutputIndex), nameof(PinLabel), nameof(TestLabel), nameof(CompareLabel), nameof(ResetLabel),
+        nameof(CopyReportLabel), nameof(SpecializationLabel), nameof(ApplyLabel), nameof(DispatchLabel),
+        nameof(GroupsLabel), nameof(WordsLabel), nameof(GlesLabel), nameof(GlesProfileLabel), nameof(GlesAttachmentLabel));
 
     public void Dispose()
     {

@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
@@ -740,7 +740,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     private void WireViewModelCommandsAndOptions()
     {
         var handlers = ViewModel.CommandHandlers;
-
+        PreviewSession.ShaderInspection.AttachContext(this, EnsureIndexedExternalSourcesLoaded, ResolveSemanticRelationHandleForPreview, Presentation.PreviewBitmapConversion.FromShaderFrame);
         handlers.LoadFileAsync = LoadFileCommandHandlerAsync;
         handlers.LoadFolderAsync = LoadFolderCommandHandlerAsync;
         handlers.LoadFolderEagerAsync = LoadFolderEagerCommandHandlerAsync;

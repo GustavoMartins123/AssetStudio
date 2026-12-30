@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -7,10 +7,11 @@ using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Preview.Pipeline;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
+using AssetStudio.Avalonia.Services.Shaders.Preparation;
 
 namespace AssetStudio.Avalonia.ViewModels;
 
-public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
+public sealed partial class ShaderPreviewViewModel : ViewModelBase, IDisposable
 {
     private sealed class OwnedPoolRef : IDisposable
     {
@@ -62,7 +63,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
     private OwnedPoolRef? _ownedPoolRef;
     private bool _ownsDevicePool;
     private ShaderPreviewSceneCache? _sceneCache;
-    private Func<CancellationToken, ShaderPreviewScene>? _prepare;
+    private Func<CancellationToken, ShaderPreviewScene>? _prepare, _failedGraphics;
     private ShaderPreviewScene? _scene;
     private ShaderPreviewScene? _baseScene;
     private IShaderPreviewRenderer? _renderer;
@@ -222,6 +223,52 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
         QueueFrame();
     }
 
+    internal Task ValidateConfigurationAsync(GraphicsRoute route, CancellationToken token)
+    {
+        if (IsDisposed || !IsActive || _prepare is not { } prepare || _scene == null ||
+            _scene.Operations.Any(o => o is ShaderPreviewDispatch)) return Task.CompletedTask;
+        var camera = _camera;
+        float time = _time;
+        var material = _pendingLiveMaterialOverride;
+        return Task.Run(() =>
+        {
+            using var scope = GraphicsRouting.Push(route with { Token = token });
+            var scene = prepare(token);
+            if (scene.Operations.Any(o => o is ShaderPreviewDispatch))
+                throw new NotSupportedException("A compute dispatch requires an explicit preview request.");
+            if (material != null) scene = ShaderPreviewLiveMaterialPatch.Apply(scene, material);
+            using var renderer = ShaderPreviewRendererFactory.Default.Create(scene);
+            var frame = renderer.Render(camera, token, time);
+            if (frame.RgbaPixels.Length != checked(frame.Width * frame.Height * 4))
+                throw new InvalidOperationException("Incomplete material preview.");
+        }, token);
+    }
+
+    internal void ChangeConfiguration()
+    {
+        if (IsDisposed || !IsActive) return;
+        _prepare ??= _failedGraphics;
+        _failedGraphics = null;
+        if (_prepare == null) return;
+        Status = Error = _passDetails = null;
+        bool compute = _scene?.Operations.Any(o => o is ShaderPreviewDispatch) == true;
+        _requests.CancelCurrent();
+        _renderer?.Dispose();
+        _renderer = null;
+        _scene = _baseScene = null;
+        _busy = _pending = false;
+        _resetMotionHistory = true;
+        if (compute)
+        {
+            _prepare = null;
+            _isAnimated = false;
+            Frame = null;
+            Status = "Run the kernel explicitly on the selected device.";
+            return;
+        }
+        QueueFrame();
+    }
+
     internal void UpdateCamera(ShaderPreviewCamera camera)
     {
         if (IsDisposed)
@@ -286,6 +333,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
         long capturedOverrideVersion = _liveOverrideVersion;
         bool sceneAlreadyPatched = _patchedSceneVersion == capturedOverrideVersion && initialScene != null;
         bool needsOverrideApply = capturedOverrideVersion != _appliedLiveOverrideVersion;
+        var route = GraphicsRouting.Current;
         var rendererFactory = _rendererFactory;
         var capturedPoolRef = _ownedPoolRef is { } owned && owned.TryAddRef() ? owned : null;
         var renderer = _renderer;
@@ -299,6 +347,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
         async Task RenderAsync()
         {
             ShaderPreviewFrame frame;
+            string? details = null;
             ShaderPreviewScene scene = initialScene!;
             ShaderPreviewScene? localBaseScene = initialBaseScene;
             bool poolReleased = false;
@@ -316,6 +365,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                 frame = await Task.Run(() =>
                 {
                     token.ThrowIfCancellationRequested();
+                    using var scope = GraphicsRouting.Push(route with { Token = token });
                     scene ??= prepare(token);
                     token.ThrowIfCancellationRequested();
 
@@ -360,6 +410,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
 
                     var rendered = renderer.Render(camera, token, time, deltaTime, resetMotionHistory);
                     token.ThrowIfCancellationRequested();
+                    if (initialScene == null) details = DescribePasses(scene, renderer.BackendKind, route);
                     return rendered;
                 }, token).ConfigureAwait(false);
             }
@@ -387,6 +438,9 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                             return;
                         }
 
+                        // Changing graphics settings can repeat a draw, never a dispatch.
+                        if (scene != null && !scene.Operations.Any(o => o is ShaderPreviewDispatch))
+                            _failedGraphics = prepare;
                         _prepare = null;
                         _pending = false;
                         _busy = false;
@@ -462,23 +516,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                         if (first)
                         {
                             _isAnimated = scene!.IsAnimated;
-                            _passDetails = string.Join(Environment.NewLine, scene.Operations.Select(operation => operation switch
-                            {
-                                ShaderPreviewDraw draw => $"{draw.Pass.ShaderName} · {draw.Pass.PassName} {draw.Pass.LightMode} [{string.Join(", ", draw.Pass.Keywords)}]",
-                                ShaderPreviewGrab grab => $"GrabPass · {grab.TextureName}",
-                                ShaderPreviewDispatch dispatch => $"Compute · {dispatch.Kernel.ShaderName}/{dispatch.Kernel.Name}",
-                                ShaderPreviewCopyMip copy => $"Copy mip {copy.Mip} · {copy.Destination.Name}",
-                                ShaderPreviewPresentSlice present => $"Display slice {present.Slice} · {present.Source.Name}",
-                                _ => throw new InvalidOperationException("Unknown shader preview operation.")
-                            }));
-                            if (scene.UnusedMaterialKeywords.Count > 0)
-                            {
-                                _passDetails += Environment.NewLine + $"Keywords unused by this shader: {string.Join(", ", scene.UnusedMaterialKeywords)}";
-                            }
-                            if (scene.SampleFontName is { } fontName)
-                            {
-                                _passDetails += Environment.NewLine + $"Glyph sample generated from embedded font '{fontName}'.";
-                            }
+                            _passDetails = details;
                         }
 
                         _busy = false;
@@ -525,6 +563,38 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                 }
             }
         }
+    }
+
+    private static string DescribePasses(ShaderPreviewScene scene, ShaderPreviewBackendKind backend, GraphicsRoute route)
+    {
+        var details = string.Join(Environment.NewLine, scene.Operations.Select(operation => operation switch
+        {
+            ShaderPreviewDraw draw => $"{draw.Pass.ShaderName} · {draw.Pass.PassName} {draw.Pass.LightMode} [{string.Join(", ", draw.Pass.Keywords)}]",
+            ShaderPreviewGrab grab => $"GrabPass · {grab.TextureName}",
+            ShaderPreviewDispatch dispatch => $"Compute · {dispatch.Kernel.ShaderName}/{dispatch.Kernel.Name}",
+            ShaderPreviewCopyMip copy => $"Copy mip {copy.Mip} · {copy.Destination.Name}",
+            ShaderPreviewPresentSlice present => $"Display slice {present.Slice} · {present.Source.Name}",
+            _ => throw new InvalidOperationException("Unknown shader preview operation.")
+        }));
+        foreach (var draw in scene.Operations.OfType<ShaderPreviewDraw>())
+        {
+            var pass = draw.Pass;
+            var desc = new PreviewGraphicsPipelineDesc(pass.Vertex, pass.Fragment, pass.State, [], 0,
+                pass.Geometry, pass.Hull, pass.Domain, SpecializationConstants:
+                    ReferenceEquals(scene.OverridePass, pass) ? scene.PreviewOverrides : null);
+            var id = DevicePipelineRoute.Graphics(route, backend, desc);
+            if (route.Executions.Find(backend, id.Program, id.Stage) is { } execution)
+                details += Environment.NewLine + $"{pass.PassName} · {execution.Backend} · {execution.Origin} → {execution.Profile} {execution.Reason}";
+        }
+        if (scene.UnusedMaterialKeywords.Count > 0)
+        {
+            details += Environment.NewLine + $"Keywords unused by this shader: {string.Join(", ", scene.UnusedMaterialKeywords)}";
+        }
+        if (scene.SampleFontName is { } fontName)
+        {
+            details += Environment.NewLine + $"Glyph sample generated from embedded font '{fontName}'.";
+        }
+        return details;
     }
 
     // A driver call cannot safely be interrupted in-process. Invalidate this
@@ -645,7 +715,8 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
             }
         }
 
-        _prepare = null;
+        _prepare = _failedGraphics = null;
+        TestedFrame = null;
         _scene = null;
         _baseScene = null;
         _pendingLiveMaterialOverride = null;

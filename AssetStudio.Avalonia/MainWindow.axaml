@@ -1,4 +1,4 @@
-<Window xmlns="https://github.com/avaloniaui"
+﻿<Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -3915,7 +3915,7 @@
                                                TextTrimming="CharacterEllipsis"
                                                Text="{Binding PreviewSession.ShaderPreviewModeBadgeText}" />
                                 </Border>
-                                <Button Classes="toolbar-btn" IsVisible="{Binding PreviewSession.IsShaderSurfaceVisible}"
+                                <Button Classes="toolbar-btn" IsVisible="{Binding PreviewSession.CanInspectShader}"
                                         Content="{Binding PreviewSession.ShaderInspection.OpenLabel}"
                                         Command="{Binding PreviewSession.ShaderInspection.OpenCommand}" />
                                 <Button x:Name="PreviewEditMaterialLiveButton"
@@ -4237,7 +4237,7 @@
                                 Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}" Padding="8">
                             <Panel DataContext="{Binding PreviewSession.ShaderInspection}">
                                 <Grid x:DataType="vm:ShaderInspectionViewModel" x:CompileBindings="True"
-                                      RowDefinitions="Auto,Auto,Auto,*" RowSpacing="6">
+                                      RowDefinitions="Auto,Auto,Auto,Auto,Auto,*" RowSpacing="6">
                                     <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8">
                                         <ComboBox Grid.Column="0" ItemsSource="{Binding Outputs}"
                                                   SelectedIndex="{Binding OutputIndex, Mode=TwoWay}" HorizontalAlignment="Stretch" />
@@ -4265,12 +4265,49 @@
                                         <ComboBox IsVisible="{Binding HasResources}" ItemsSource="{Binding Resources}" PlaceholderText="{Binding ResourceLabel}"
                                                   SelectedIndex="{Binding ResourceIndex, Mode=TwoWay}" Margin="0,0,6,4" />
                                     </WrapPanel>
-                                    <TextBlock Grid.Row="2" Text="{Binding Status}" TextWrapping="Wrap" FontSize="11"
+                                    <WrapPanel Grid.Row="2" Orientation="Horizontal">
+                                        <Button Classes="toolbar-btn" Content="{Binding PinLabel}" Command="{Binding PinCommand}" />
+                                        <Button Classes="toolbar-btn" Content="{Binding TestLabel}" Command="{Binding TestCommand}" />
+                                        <Button Classes="toolbar-btn" Content="{Binding CompareLabel}" Command="{Binding CompareCommand}" />
+                                        <Button Classes="toolbar-btn" Content="{Binding ResetLabel}" Command="{Binding ResetCommand}" />
+                                        <Button Classes="toolbar-btn" Content="{Binding CopyReportLabel}" Command="{Binding CopyReportCommand}" />
+                                        <TextBox Text="{Binding Specializations, Mode=TwoWay}" PlaceholderText="{Binding SpecializationLabel}"
+                                                 AutomationProperties.Name="{Binding SpecializationLabel}" MinWidth="220" FontSize="11" />
+                                        <Button Classes="toolbar-btn" Content="{Binding ApplyLabel}" Command="{Binding ApplySpecializationsCommand}" />
+                                        <TextBox Text="{Binding Compute.DispatchGroups, Mode=TwoWay}" PlaceholderText="{Binding GroupsLabel}"
+                                                 AutomationProperties.Name="{Binding GroupsLabel}" IsVisible="{Binding IsCompute}" MinWidth="85" />
+                                        <TextBox Text="{Binding Compute.DispatchWords, Mode=TwoWay}" PlaceholderText="{Binding WordsLabel}"
+                                                 AutomationProperties.Name="{Binding WordsLabel}" IsVisible="{Binding IsCompute}" Width="240" />
+                                        <Button Classes="toolbar-btn" Content="{Binding DispatchLabel}" IsVisible="{Binding IsCompute}"
+                                                Command="{Binding DispatchCommand}" />
+                                        <ComboBox ItemsSource="{Binding GlesProfiles}" SelectedIndex="{Binding GlesIndex, Mode=TwoWay}"
+                                                  ToolTip.Tip="{Binding GlesProfileLabel}" IsVisible="{Binding HasGlesProfile}" />
+                                        <Button Classes="toolbar-btn" Content="{Binding GlesLabel}" IsVisible="{Binding HasGlesProfile}"
+                                                Command="{Binding GlesCommand}" />
+                                    </WrapPanel>
+                                    <TextBlock Grid.Row="3" Text="{Binding Status}" TextWrapping="Wrap" FontSize="11"
                                                Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
-                                    <TextBox Grid.Row="3" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
-                                             FontFamily="{StaticResource AppMonoFontFamily}" Text="{Binding Text, Mode=OneWay}"
-                                             SelectionStart="{Binding Start, Mode=OneWay}" SelectionEnd="{Binding End, Mode=OneWay}"
-                                             ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                                    <Grid Grid.Row="4" ColumnDefinitions="Auto,Auto,*" ColumnSpacing="6" IsVisible="{Binding HasTestResult}">
+                                        <Image Width="80" Height="80" IsVisible="{Binding HasFrame}"
+                                               Source="{Binding Frame, Converter={StaticResource DecodedBitmapToImageSourceConverter}}" />
+                                        <ComboBox Grid.Column="1" IsVisible="{Binding HasFrame}" ItemsSource="{Binding GlesAttachments}"
+                                                  ToolTip.Tip="{Binding GlesAttachmentLabel}" SelectedIndex="{Binding ColorIndex, Mode=TwoWay}" />
+                                        <TextBox Grid.Column="2" Text="{Binding TestResult, Mode=OneWay}" IsReadOnly="True"
+                                                 AcceptsReturn="True" TextWrapping="NoWrap" FontSize="11" MaxHeight="84"
+                                                 ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                                    </Grid>
+                                    <UniformGrid Grid.Row="5" Rows="1">
+                                        <Grid RowDefinitions="Auto,*" IsVisible="{Binding HasPinnedText}" Margin="0,0,6,0">
+                                            <TextBlock Text="{Binding PinnedLabel}" FontSize="11" TextTrimming="CharacterEllipsis" />
+                                            <TextBox Grid.Row="1" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                                                     FontFamily="{StaticResource AppMonoFontFamily}" Text="{Binding PinnedText, Mode=OneWay}"
+                                                     ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                                        </Grid>
+                                        <TextBox IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                                                 FontFamily="{StaticResource AppMonoFontFamily}" Text="{Binding Text, Mode=OneWay}"
+                                                 SelectionStart="{Binding Start, Mode=OneWay}" SelectionEnd="{Binding End, Mode=OneWay}"
+                                                 ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                                    </UniformGrid>
                                 </Grid>
                             </Panel>
                         </Border>
