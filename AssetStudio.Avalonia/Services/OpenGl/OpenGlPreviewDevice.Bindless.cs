@@ -55,9 +55,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice
                 throw new InvalidOperationException("Bindless texture or sampler was evicted during out-of-memory recovery.");
             }
             _gl.MakeTextureHandleResidentARB(handle);
-#if DEBUG
             _gl.CheckError("Make bindless texture resident", estimatedBytes);
-#endif
         });
         if (!_resources.IsTextureLive(textureHandle, texture) || !_resources.IsSamplerLive(samplerHandle, sampler))
         {

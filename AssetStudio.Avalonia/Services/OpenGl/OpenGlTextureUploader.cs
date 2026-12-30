@@ -7,9 +7,60 @@ using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services.OpenGl;
 
+// A bound unpack buffer turns even a null client pointer into a byte offset.
+// Scope state once per upload, outside the loops over mips and array layers.
+internal readonly ref struct OpenGlPixelUnpack
+{
+    private readonly GlDispatchTable _gl;
+    private readonly int _buffer, _alignment, _requestedRowLength, _rowLength, _imageHeight;
+    private readonly int _skipRows, _skipPixels, _skipImages, _swap;
+
+    internal unsafe OpenGlPixelUnpack(GlDispatchTable gl, int rowLength = 0)
+    {
+        _gl = gl;
+        _requestedRowLength = rowLength;
+        _buffer = gl.GetInteger(GlDispatchTable.GL_PIXEL_UNPACK_BUFFER_BINDING);
+        if (_buffer != 0) gl.BindBuffer(GlDispatchTable.GL_PIXEL_UNPACK_BUFFER, 0);
+        _alignment = Set(gl, GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
+        _rowLength = Set(gl, GlDispatchTable.GL_UNPACK_ROW_LENGTH, rowLength);
+        _imageHeight = Set(gl, GlDispatchTable.GL_UNPACK_IMAGE_HEIGHT, 0);
+        _skipRows = Set(gl, GlDispatchTable.GL_UNPACK_SKIP_ROWS, 0);
+        _skipPixels = Set(gl, GlDispatchTable.GL_UNPACK_SKIP_PIXELS, 0);
+        _skipImages = Set(gl, GlDispatchTable.GL_UNPACK_SKIP_IMAGES, 0);
+        _swap = Set(gl, GlDispatchTable.GL_UNPACK_SWAP_BYTES, 0);
+    }
+
+    private static unsafe int Set(GlDispatchTable gl, uint name, int value)
+    {
+        int previous = gl.GetInteger(name);
+        if (previous != value) gl.PixelStorei(name, value);
+        return previous;
+    }
+
+    public unsafe void Dispose()
+    {
+        if (_swap != 0) _gl.PixelStorei(GlDispatchTable.GL_UNPACK_SWAP_BYTES, _swap);
+        if (_skipImages != 0) _gl.PixelStorei(GlDispatchTable.GL_UNPACK_SKIP_IMAGES, _skipImages);
+        if (_skipPixels != 0) _gl.PixelStorei(GlDispatchTable.GL_UNPACK_SKIP_PIXELS, _skipPixels);
+        if (_skipRows != 0) _gl.PixelStorei(GlDispatchTable.GL_UNPACK_SKIP_ROWS, _skipRows);
+        if (_imageHeight != 0) _gl.PixelStorei(GlDispatchTable.GL_UNPACK_IMAGE_HEIGHT, _imageHeight);
+        if (_rowLength != _requestedRowLength) _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ROW_LENGTH, _rowLength);
+        if (_alignment != 1) _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, _alignment);
+        if (_buffer != 0) _gl.BindBuffer(GlDispatchTable.GL_PIXEL_UNPACK_BUFFER, unchecked((uint)_buffer));
+    }
+}
+
 internal sealed unsafe class OpenGlTextureUploader(
     OpenGlOffscreenContext _context, GlDispatchTable _gl, OpenGlContextCapabilities _caps, OpenGlResourceTable resources)
 {
+    internal long UploadBytes { get; private set; }
+
+    private void RecordUpload(int bytes)
+    {
+        UploadBytes += bytes;
+        resources.Profiler?.RecordUpload(bytes);
+    }
+
     private const uint GL_CLAMP_TO_BORDER = 0x812D;
     private const uint GL_TEXTURE_BORDER_COLOR = 0x1004;
     private const uint GL_DEPTH32F_STENCIL8 = 0x8CAD;
@@ -66,7 +117,7 @@ internal sealed unsafe class OpenGlTextureUploader(
             try
             {
                 _gl.BindTexture(target, tex);
-                _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
+                using var unpack = new OpenGlPixelUnpack(_gl);
                 storage(target, desc.MipLevels, fmt.InternalFormat, desc.Width, desc.Height, layers.Count);
                 int offset = 0;
                 for (int mip = 0; mip < desc.MipLevels; mip++)
@@ -79,7 +130,7 @@ internal sealed unsafe class OpenGlTextureUploader(
                     {
                         var data = layers[layer].Pixels.AsSpan(offset, bytes);
                         Upload2DArraySlice(target, mip, layer, width, height, desc.Format, fmt, false, data);
-                        resources.Profiler?.RecordUpload(bytes);
+                        RecordUpload(bytes);
                     }
                     offset = checked(offset + bytes);
                 }
@@ -130,11 +181,12 @@ internal sealed unsafe class OpenGlTextureUploader(
     public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
         ReadOnlySpan<PreviewTextureSubresource> subresources = default)
     {
-        resources.Profiler?.RecordUpload(initialData.Length);
-        if (desc.Width <= 0 || desc.Height <= 0 || desc.MipLevels <= 0 || desc.ArraySize <= 0)
+        if (desc.Width <= 0 || desc.Height <= 0 || desc.MipLevels <= 0 || desc.ArraySize <= 0 || desc.Depth <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(desc), "Invalid texture dimensions.");
         }
+        if (desc.SampleCount > 1 && (!initialData.IsEmpty || desc.Dimension != ShaderPreviewTextureDimension.Texture2D || desc.ArraySize != 1 || desc.MipLevels != 1))
+            throw new NotSupportedException("The OpenGL multisample target requires a single 2D image without an initial upload.");
         if (desc.Dimension == ShaderPreviewTextureDimension.TextureCubeArray && (desc.ArraySize < 6 || desc.ArraySize % 6 != 0))
         {
             throw new ArgumentOutOfRangeException(nameof(desc),
@@ -166,20 +218,36 @@ internal sealed unsafe class OpenGlTextureUploader(
         if (initialData.IsEmpty && subresources.IsEmpty && !generateMips && resources.TryRentTexture(effectiveDesc, out var rented))
         {
             int rentedId = resources.NextId();
-            resources.Add(rentedId, new GlTextureResource(rented.GlTexture, rented.Target, rented.Desc, rented.Format));
+            resources.Add(rentedId, new GlTextureResource(rented.GlTexture, rented.Target, effectiveDesc, rented.Format)
+            {
+                IsImmutableStorage = rented.Immutable
+            });
             return new GpuTextureHandle(rentedId);
         }
 
         long estimatedBytes = PreviewMemoryMetrics.EstimateTextureBytes(effectiveDesc);
-        byte[]? stagedData = initialData.IsEmpty ? null : initialData.ToArray();
-        PreviewTextureSubresource[]? stagedSubresources = subresources.IsEmpty ? null : subresources.ToArray();
+        bool recoveryAttempted = false;
+        while (true)
+        {
+            try
+            {
+                return AllocateTexture(initialData, subresources);
+            }
+            catch (GpuMemoryAllocationException ex) when (recoveryAttempted)
+            {
+                throw OpenGlResourceTable.CreateRetryExhaustedException(ex, estimatedBytes);
+            }
+            catch (GpuMemoryAllocationException ex) when (ex.FailureKind == GpuAllocationFailureKind.OutOfDeviceMemory && !ex.RecoveryAttempted)
+            {
+                if (!resources.TryRecoverFromOutOfMemory(estimatedBytes)) throw;
+                recoveryAttempted = true;
+            }
+        }
 
-        var (glTex, isImmutableStorage) = resources.ExecuteWithOomRecovery(estimatedBytes, () =>
+        GpuTextureHandle AllocateTexture(ReadOnlySpan<byte> dataSpan, ReadOnlySpan<PreviewTextureSubresource> subSpan)
         {
             uint tex = _gl.GenTexture();
             _gl.BindTexture(target, tex);
-            _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
-
             try
             {
                 bool immutable = false;
@@ -234,9 +302,11 @@ internal sealed unsafe class OpenGlTextureUploader(
                         immutable = true;
                     }
 
-                    ReadOnlySpan<byte> dataSpan = stagedData != null ? stagedData : default;
-                    ReadOnlySpan<PreviewTextureSubresource> subSpan = stagedSubresources != null ? stagedSubresources : default;
-                    UploadTextureData(desc, target, fmt, needsCpuDecode, immutable, dataSpan, subSpan);
+                    if (!immutable || !dataSpan.IsEmpty)
+                    {
+                        using var unpack = new OpenGlPixelUnpack(_gl);
+                        UploadTextureData(desc, target, fmt, needsCpuDecode, immutable, dataSpan, subSpan);
+                    }
                     if (generateMips && !dataSpan.IsEmpty)
                     {
                         _gl.GenerateMipmap(target);
@@ -245,7 +315,9 @@ internal sealed unsafe class OpenGlTextureUploader(
 
                 _gl.BindTexture(target, 0);
                 _gl.CheckError($"CreateTexture({desc.Format}, {desc.Dimension}, {desc.Width}x{desc.Height})", estimatedBytes);
-                return (tex, immutable);
+                int id = resources.NextId();
+                resources.Add(id, new GlTextureResource(tex, target, effectiveDesc, fmt) { IsImmutableStorage = immutable });
+                return new GpuTextureHandle(id);
             }
             catch
             {
@@ -253,11 +325,7 @@ internal sealed unsafe class OpenGlTextureUploader(
                 if (tex != 0) _gl.DeleteTexture(tex);
                 throw;
             }
-        });
-
-        int id = resources.NextId();
-        resources.Add(id, new GlTextureResource(glTex, target, effectiveDesc, fmt) { IsImmutableStorage = isImmutableStorage });
-        return new GpuTextureHandle(id);
+        }
     }
 
     private void UploadTextureData(PreviewTextureDesc desc, uint target, GlTextureFormatInfo fmt, bool needsCpuDecode,
@@ -273,7 +341,9 @@ internal sealed unsafe class OpenGlTextureUploader(
             {
                 int w = Math.Max(1, desc.Width >> mip);
                 int h = Math.Max(1, desc.Height >> mip);
-                ReadOnlySpan<byte> sliceData = hasData ? GetSubresourceSlice(initialData, subresources, mip) : default;
+                using var upload = OpenGlUpload.Subresource(initialData, subresources, mip, desc, w, h);
+                var sliceData = upload.Data;
+                RecordUpload(upload.UsefulBytes);
                 if (isImmutable && sliceData.IsEmpty)
                 {
                     continue;
@@ -291,7 +361,9 @@ internal sealed unsafe class OpenGlTextureUploader(
                     int w = Math.Max(1, desc.Width >> mip);
                     int h = Math.Max(1, desc.Height >> mip);
                     int subIndex = face * mips + mip;
-                    ReadOnlySpan<byte> sliceData = hasData ? GetSubresourceSlice(initialData, subresources, subIndex) : default;
+                    using var upload = OpenGlUpload.Subresource(initialData, subresources, subIndex, desc, w, h);
+                    var sliceData = upload.Data;
+                    RecordUpload(upload.UsefulBytes);
                     if (isImmutable && sliceData.IsEmpty)
                     {
                         continue;
@@ -326,7 +398,9 @@ internal sealed unsafe class OpenGlTextureUploader(
                     for (int slice = 0; slice < slices; slice++)
                     {
                         int subIndex = slice * mips + mip;
-                        ReadOnlySpan<byte> sliceData = GetSubresourceSlice(initialData, subresources, subIndex);
+                        using var upload = OpenGlUpload.Subresource(initialData, subresources, subIndex, desc, w, h);
+                        var sliceData = upload.Data;
+                        RecordUpload(upload.UsefulBytes);
                         Upload2DArraySlice(target, mip, slice, w, h, desc.Format, fmt, needsCpuDecode, sliceData);
                     }
                 }
@@ -339,7 +413,9 @@ internal sealed unsafe class OpenGlTextureUploader(
                 int w = Math.Max(1, desc.Width >> mip);
                 int h = Math.Max(1, desc.Height >> mip);
                 int d = Math.Max(1, desc.Depth >> mip);
-                ReadOnlySpan<byte> mipData = hasData ? GetSubresourceSlice(initialData, subresources, mip) : default;
+                using var upload = OpenGlUpload.Subresource(initialData, subresources, mip, desc, w, h, d);
+                var mipData = upload.Data;
+                RecordUpload(upload.UsefulBytes);
                 if (isImmutable && mipData.IsEmpty)
                 {
                     continue;
@@ -518,21 +594,6 @@ internal sealed unsafe class OpenGlTextureUploader(
         }
     }
 
-    private static ReadOnlySpan<byte> GetSubresourceSlice(ReadOnlySpan<byte> initialData,
-        ReadOnlySpan<PreviewTextureSubresource> subresources, int index)
-    {
-        if (subresources.IsEmpty)
-        {
-            return index == 0 ? initialData : default;
-        }
-        if ((uint)index >= (uint)subresources.Length)
-        {
-            throw new InvalidDataException($"Missing subresource descriptor at index {index}.");
-        }
-        var sub = subresources[index];
-        return initialData.Slice(sub.Offset, sub.Length);
-    }
-
     private static int CompressedSliceBytes(PreviewTextureFormat format, int w, int h) =>
         PreviewTextureFormatInfo.ComputeCompressedSliceBytes(format, w, h);
 
@@ -589,56 +650,48 @@ internal sealed unsafe class OpenGlTextureUploader(
 
     public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0)
     {
-        resources.Profiler?.RecordUpload(pixels.Length);
         var tex = resources.GetTexture(texture);
-        int w = Math.Max(1, tex.Desc.Width >> mipLevel);
-        int h = Math.Max(1, tex.Desc.Height >> mipLevel);
-        int bpp = PreviewTextureFormatInfo.GetBytesPerBlock(tex.Desc.Format);
-        int expectedPitch = checked(w * bpp);
-
-        _gl.BindTexture(tex.Target, tex.GlTexture);
-        _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
-        int unpackRowLength = rowPitch > expectedPitch && (rowPitch % bpp == 0) ? rowPitch / bpp : 0;
-        if (unpackRowLength > 0)
+        var desc = tex.Desc;
+        if ((uint)mipLevel >= (uint)desc.MipLevels)
+            throw new ArgumentOutOfRangeException(nameof(mipLevel));
+        if (desc.SampleCount > 1)
+            throw new NotSupportedException("OpenGL multisample images cannot be updated with client pixels.");
+        int w = Math.Max(1, desc.Width >> mipLevel);
+        int h = Math.Max(1, desc.Height >> mipLevel);
+        int layers = tex.Target switch
         {
-            _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ROW_LENGTH, unpackRowLength);
-        }
+            GlDispatchTable.GL_TEXTURE_3D => Math.Max(1, desc.Depth >> mipLevel),
+            GlDispatchTable.GL_TEXTURE_CUBE_MAP => 6,
+            GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY or GlDispatchTable.GL_TEXTURE_2D_ARRAY => desc.ArraySize,
+            _ => 1
+        };
+        if ((uint)arraySlice >= (uint)layers)
+            throw new ArgumentOutOfRangeException(nameof(arraySlice));
 
+        using var upload = new OpenGlUpload(pixels, desc, w, h, 1, rowPitch, allowRowLength: true);
+        using var unpack = new OpenGlPixelUnpack(_gl, upload.UnpackRowLength);
+        _gl.BindTexture(tex.Target, tex.GlTexture);
         try
         {
-            fixed (byte* ptr = pixels)
+            bool decode = PreviewTextureFormatInfo.IsBlockCompressed(desc.Format) && !tex.Format.IsCompressed;
+            if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY or GlDispatchTable.GL_TEXTURE_3D)
+                Upload2DArraySlice(tex.Target, mipLevel, arraySlice, w, h, desc.Format, tex.Format, decode, upload.Data);
+            else
             {
-                if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
-                {
-                    _gl.TexSubImage3D(tex.Target, mipLevel, 0, 0, arraySlice, w, h, 1,
-                        tex.Format.PixelFormat, tex.Format.PixelType, ptr);
-                }
-                else if (tex.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP)
-                {
-                    _gl.TexSubImage2D(GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + (uint)arraySlice, mipLevel,
-                        0, 0, w, h, tex.Format.PixelFormat, tex.Format.PixelType, ptr);
-                }
-                else
-                {
-                    _gl.TexSubImage2D(GlDispatchTable.GL_TEXTURE_2D, mipLevel, 0, 0, w, h,
-                        tex.Format.PixelFormat, tex.Format.PixelType, ptr);
-                }
-                if (mipLevel == 0 && tex.Desc.GenerateMips && !tex.Format.IsCompressed && tex.Desc.MipLevels > 1)
-                {
-                    _gl.GenerateMipmap(tex.Target);
-                }
+                uint face = tex.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP
+                    ? GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + (uint)arraySlice : tex.Target;
+                Upload2DLevel(face, mipLevel, w, h, desc.Format, tex.Format, decode, isImmutable: true, upload.Data);
             }
+            if (mipLevel == 0 && desc.GenerateMips && !tex.Format.IsCompressed && desc.MipLevels > 1)
+                _gl.GenerateMipmap(tex.Target);
         }
         finally
         {
-            if (unpackRowLength > 0)
-            {
-                _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ROW_LENGTH, 0);
-            }
             _gl.BindTexture(tex.Target, 0);
             tex.ShadowDepthMirrorDirty = true;
         }
-        _gl.CheckError("UpdateTexture2D", pixels.Length);
+        _gl.CheckError("UpdateTexture2D", upload.UsefulBytes);
+        RecordUpload(upload.UsefulBytes);
     }
 
     // Samplers
@@ -920,6 +973,7 @@ internal sealed unsafe class OpenGlTextureUploader(
                     {
                         _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_R, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
                     }
+                    using var unpack = new OpenGlPixelUnpack(_gl);
                     if (isArray || isCubeArray)
                     {
                         _gl.TexImage3D(target, 0, (int)GlDispatchTable.GL_DEPTH_COMPONENT32F,

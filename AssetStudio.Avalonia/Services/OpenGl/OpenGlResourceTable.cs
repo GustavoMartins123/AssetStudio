@@ -20,7 +20,8 @@ internal readonly record struct GlTexturePoolKey(
     bool Srgb,
     bool IncludeStencil);
 
-internal readonly record struct GlPooledTexture(uint GlTexture, uint Target, PreviewTextureDesc Desc, GlTextureFormatInfo Format, long EstimatedBytes);
+internal readonly record struct GlPooledTexture(uint GlTexture, uint Target, PreviewTextureDesc Desc,
+    GlTextureFormatInfo Format, long EstimatedBytes, bool? Immutable);
 
 // One table owns every registered GL name, fence-deferred retirement queue, and idle pools.
 internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposable
@@ -315,10 +316,18 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
 
     internal static long EstimateTextureStorageBytes(GlTextureResource texture)
     {
-        var desc = texture.Desc with { IncludeStencil = false };
+        var desc = texture.Desc;
         if (!texture.Format.IsCompressed && PreviewTextureFormatInfo.IsBlockCompressed(desc.Format))
         {
-            desc = desc with { Format = PreviewTextureFormat.Rgba8Unorm };
+            var storageFormat = texture.Format.InternalFormat switch
+            {
+                GlDispatchTable.GL_RGBA16F => PreviewTextureFormat.Rgba16Float,
+                GlDispatchTable.GL_R16 => PreviewTextureFormat.R16Unorm,
+                GlDispatchTable.GL_R16F => PreviewTextureFormat.R16Float,
+                GlDispatchTable.GL_RG16F => PreviewTextureFormat.Rg16Float,
+                _ => PreviewTextureFormat.Rgba8Unorm
+            };
+            desc = desc with { Format = storageFormat };
         }
         return PreviewMemoryMetrics.EstimateTextureBytes(desc);
     }
@@ -736,6 +745,7 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
         {
             return;
         }
+        Dictionary<int, uint>? invalidatedViews = null;
         uint invalidatedMirror = 0;
         uint invalidatedTexture = 0;
         lock (_metaLock)
@@ -751,7 +761,8 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
                 {
                     if (mipView != 0) _pendingRawTextures.Add(mipView);
                 }
-                resource.PerMipViews.Clear();
+                invalidatedViews = resource.PerMipViews;
+                resource.PerMipViews = null;
             }
             if (resource.ShadowDepthMirror != 0)
             {
@@ -767,11 +778,13 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
             {
                 invalidatedTexture = resource.GlTexture;
                 long texBytes = resource.IsLayerView ? 0L : EstimateTextureStorageBytes(resource);
-                bool canPool = !resource.IsLayerView && IsPoolableTextureDesc(resource.Desc) && texBytes > 0L;
+                bool canPool = !resource.IsLayerView && !resource.HasMutableMipClamp
+                    && IsPoolableTextureDesc(resource.Desc) && texBytes > 0L;
                 if (canPool)
                 {
                     _pendingPooledTextures.Add(new PendingPooledTexture(
-                        new GlPooledTexture(resource.GlTexture, resource.Target, resource.Desc, resource.Format, texBytes)));
+                        new GlPooledTexture(resource.GlTexture, resource.Target, resource.Desc, resource.Format,
+                            texBytes, resource.IsImmutableStorage)));
                 }
                 else
                 {
@@ -780,6 +793,11 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
                 _pendingTrackedBytes = OpenGlMemoryMath.SaturatingAdd(_pendingTrackedBytes, texBytes);
                 _deferredRetirementBytes = OpenGlMemoryMath.SaturatingAdd(_deferredRetirementBytes, texBytes);
             }
+        }
+        if (invalidatedViews != null)
+        {
+            foreach (uint view in invalidatedViews.Values)
+                if (view != 0) GlTextureInvalidatedCallback?.Invoke(view);
         }
         if (invalidatedMirror != 0) GlTextureInvalidatedCallback?.Invoke(invalidatedMirror);
         if (invalidatedTexture != 0) GlTextureInvalidatedCallback?.Invoke(invalidatedTexture);
@@ -957,12 +975,12 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
                 break;
             }
 
-            bool allowPooling = true;
             if (status == GlDispatchTable.GL_WAIT_FAILED)
             {
-                Logger.Warning("OpenGL deferred retirement fence wait returned GL_WAIT_FAILED; releasing queued resources without pooling.");
-                _gl.DrainErrors();
-                allowPooling = false;
+                // A failed wait is not proof that the GPU has finished using bindless handles.
+                // Keep this batch owned by the queue for the explicit device drain.
+                _gl.CheckError("OpenGL deferred retirement fence");
+                throw new InvalidOperationException("OpenGL failed to confirm completion of deferred resources.");
             }
 
             lock (_metaLock)
@@ -973,7 +991,7 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
                 }
             }
             _gl.DeleteSync(head.Sync);
-            drainedCount += RetireBatch(head, allowPooling);
+            drainedCount += RetireBatch(head, allowPooling: true);
         }
 
         return drainedCount;
@@ -1326,6 +1344,8 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
                 {
                     buffer.GlBuffer = replacement;
                     buffer.AllocatedCapacityBytes = targetCapacity;
+                    // Only the logical bytes were copied. Padding in the new store is undefined.
+                    buffer.ConstantPrefixBytes = targetCapacity;
                     buffer.ConsecutiveUndersizedUpdates = 0;
                     buffer.PeakRecentUsedBytes = copyBytes;
                 }
@@ -1378,18 +1398,24 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
         return reclaimed;
     }
 
+    private bool HasUnsealedResources =>
+        _pendingBuffers.Count != 0 || _pendingRawBuffers.Count != 0 || _pendingRawTextures.Count != 0 ||
+        _pendingPooledTextures.Count != 0 || _pendingSamplers.Count != 0 || _pendingVertexArrays.Count != 0 ||
+        _pendingPrograms.Count != 0 || _pendingNonResidentHandles.Count != 0;
+
+    internal bool HasRetirements
+    {
+        get
+        {
+            lock (_metaLock) return HasUnsealedResources || _retirementQueue.Count != 0;
+        }
+    }
+
     private RetiredBatch? ExtractPendingBatch()
     {
         lock (_metaLock)
         {
-            if (_pendingBuffers.Count == 0 &&
-                _pendingRawBuffers.Count == 0 &&
-                _pendingRawTextures.Count == 0 &&
-                _pendingPooledTextures.Count == 0 &&
-                _pendingSamplers.Count == 0 &&
-                _pendingVertexArrays.Count == 0 &&
-                _pendingPrograms.Count == 0 &&
-                _pendingNonResidentHandles.Count == 0)
+            if (!HasUnsealedResources)
             {
                 return null;
             }
