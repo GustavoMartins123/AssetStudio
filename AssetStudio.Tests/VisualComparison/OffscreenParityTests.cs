@@ -24,13 +24,17 @@ public sealed class OffscreenParityTests(ITestOutputHelper output)
                 ? OffscreenScenario.Read(path!)
                 : new OffscreenScenario("local-test", temporary.FullName,
                     OperatingSystem.IsWindows() ? ShaderPreviewBackendKind.Direct3D11 : ShaderPreviewBackendKind.Vulkan,
-                    128, 96, 1, 3, DrawCount: 16, MaterialVariants: 2, Capture: true);
+                    128, 96, 1, 3, DrawCount: 16, MaterialVariants: 2, Capture: true,
+                    ForceSoftware: GraphicsTestProfile.Software);
             output.WriteLine($"Offscreen report directory: {request.OutputDirectory}");
             VisualPerformanceBenchmark.RunOffscreen(request);
 
             using var json = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(request.OutputDirectory, "report.json")));
             var result = json.RootElement;
             var device = result.GetProperty("device");
+            Assert.Equal(request.ForceSoftware, device.GetProperty("isSoftwareRenderer").GetBoolean());
+            Assert.Equal(request.Backend, Enum.Parse<ShaderPreviewBackendKind>(
+                device.GetProperty("backendKind").GetString()!, ignoreCase: true));
             output.WriteLine($"Adapter: {device.GetProperty("adapterName")} LUID={device.GetProperty("adapterLuid")}");
             output.WriteLine($"Content status: {result.GetProperty("status")}");
             Assert.False(result.GetProperty("presentationVerified").GetBoolean());
@@ -61,6 +65,22 @@ public sealed class OffscreenParityTests(ITestOutputHelper output)
         var request = new OffscreenScenario("test", ".", ShaderPreviewBackendKind.Vulkan, 16, 16, 0, 1, AdapterLuid: 1234);
         Assert.Throws<InvalidOperationException>(() => request.VerifyDevice(actual, luid, software));
         request.VerifyDevice(ShaderPreviewBackendKind.Vulkan, 1234, software: false);
+    }
+
+    [Fact]
+    public void WarpCannotVerifyHardwareOrAnUnrelatedAdapter()
+    {
+        var request = new OffscreenScenario("test", ".", ShaderPreviewBackendKind.Direct3D11, 16, 16, 0, 1);
+        Assert.Throws<InvalidOperationException>(() => request.VerifyDevice(request.Backend, 1234L, software: true));
+        if (OperatingSystem.IsWindows())
+        {
+            using var warp = new D3D11PreviewDevice(null, singleThreaded: false, forceSoftware: true);
+            Assert.True(warp.Capabilities.IsSoftwareRenderer);
+            long luid = warp.AdapterLuid;
+            (request with { ForceSoftware = true, AdapterLuid = luid }).VerifyDevice(warp.BackendKind, luid, true);
+            Assert.Throws<InvalidOperationException>(() =>
+                new D3D11PreviewDevice(luid ^ 1L, singleThreaded: false, forceSoftware: true));
+        }
     }
 
     [Fact]

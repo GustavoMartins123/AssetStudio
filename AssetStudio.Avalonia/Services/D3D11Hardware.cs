@@ -65,7 +65,7 @@ internal sealed unsafe class D3D11Hardware : IDisposable
     internal PreviewDeviceCapabilities Capabilities { get; }
     internal bool LastDisposeTrimmedDxgi { get; private set; }
 
-    internal D3D11Hardware(long? preferredAdapterLuid, bool singleThreaded)
+    internal D3D11Hardware(long? preferredAdapterLuid, bool singleThreaded, bool forceSoftware)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -75,7 +75,7 @@ internal sealed unsafe class D3D11Hardware : IDisposable
         uint createFlags = CreateDeviceBgraSupport | (singleThreaded ? CreateDeviceSingleThreaded : 0u);
         nint device = 0;
         nint context = 0;
-        if (preferredAdapterLuid.HasValue && TryFindAdapterByLuid(preferredAdapterLuid.Value, out nint matchedAdapter))
+        if (!forceSoftware && preferredAdapterLuid.HasValue && TryFindAdapterByLuid(preferredAdapterLuid.Value, out nint matchedAdapter))
         {
             try
             {
@@ -97,14 +97,15 @@ internal sealed unsafe class D3D11Hardware : IDisposable
 
         if (device == 0 || context == 0)
         {
-            int result = D3D11CreateDevice(0, 1 /* Hardware */, 0, createFlags,
+            const uint hardwareDriver = 1, warpDriver = 5;
+            int result = D3D11CreateDevice(0, forceSoftware ? warpDriver : hardwareDriver, 0, createFlags,
                 null, 0, 7 /* SDK version */, &device, null, &context);
             if (result < 0 || device == 0 || context == 0)
             {
                 Release(context);
                 Release(device);
-                Check(result, "create the hardware device");
-                throw new InvalidOperationException("Direct3D 11 did not return a hardware device and context.");
+                Check(result, forceSoftware ? "create the WARP device" : "create the hardware device");
+                throw new InvalidOperationException("Direct3D 11 did not return a device and context.");
             }
         }
 
@@ -143,6 +144,8 @@ internal sealed unsafe class D3D11Hardware : IDisposable
 
             bool isSoftware = hasAdapterDesc && ((adapterFlags & DxgiAdapterFlagSoftware) != 0
                 || (vendorId == 0x1414u && deviceId == 0x008Cu));
+            if (forceSoftware && (!isSoftware || preferredAdapterLuid is long requested && requested != adapterLuid))
+                throw new InvalidOperationException($"The WARP device does not match the requested adapter ({preferredAdapterLuid}).");
             _architecture = !hasAdapterDesc
                 ? GpuMemoryArchitecture.Unknown
                 : isSoftware

@@ -25,8 +25,10 @@ public sealed partial class PerformanceBaselineProfilingTests
     private enum GpuMatrixBackendKind
     {
         Direct3D11,
+        Direct3D11Warp,
         VulkanHardware,
         OpenGlHardware,
+        OpenGlSoftware,
         VulkanSoftware,
         SkiaCpu
     }
@@ -679,21 +681,20 @@ public sealed partial class PerformanceBaselineProfilingTests
         var pipelineShaders = TryExtractUnityPipelineBenchmarkShaders();
         var sceneTextures = BuildDeterministicSceneTextures();
 
-        var backendOrder = new[]
-        {
-            GpuMatrixBackendKind.Direct3D11,
-            GpuMatrixBackendKind.VulkanHardware,
-            GpuMatrixBackendKind.OpenGlHardware,
-            GpuMatrixBackendKind.VulkanSoftware,
-            GpuMatrixBackendKind.SkiaCpu
-        };
+        GpuMatrixBackendKind[] backendOrder = GraphicsTestProfile.Software
+            ? OperatingSystem.IsWindows()
+                ? [GpuMatrixBackendKind.Direct3D11Warp, GpuMatrixBackendKind.VulkanSoftware,
+                   GpuMatrixBackendKind.OpenGlSoftware, GpuMatrixBackendKind.SkiaCpu]
+                : [GpuMatrixBackendKind.VulkanSoftware, GpuMatrixBackendKind.OpenGlSoftware, GpuMatrixBackendKind.SkiaCpu]
+            : [GpuMatrixBackendKind.Direct3D11, GpuMatrixBackendKind.VulkanHardware,
+               GpuMatrixBackendKind.OpenGlHardware, GpuMatrixBackendKind.VulkanSoftware, GpuMatrixBackendKind.SkiaCpu];
 
         foreach (var kind in backendOrder)
         {
-            int backendSteadyFrames = kind == GpuMatrixBackendKind.VulkanSoftware
+            int backendSteadyFrames = IsSoftwareGpu(kind)
                 ? Math.Min(steadyFrames, 10)
                 : steadyFrames;
-            int backendWarmupFrames = kind == GpuMatrixBackendKind.VulkanSoftware
+            int backendWarmupFrames = IsSoftwareGpu(kind)
                 ? Math.Min(warmupFrames, 2)
                 : warmupFrames;
             int firstFrameRounds = config.IsFull ? 3 : 1;
@@ -763,6 +764,8 @@ public sealed partial class PerformanceBaselineProfilingTests
         string displayBackend = kind switch
         {
             GpuMatrixBackendKind.Direct3D11 => "Direct3D 11",
+            GpuMatrixBackendKind.Direct3D11Warp => "Direct3D 11 WARP",
+            GpuMatrixBackendKind.OpenGlSoftware => "OpenGL Software",
             GpuMatrixBackendKind.VulkanHardware => "Vulkan",
             GpuMatrixBackendKind.OpenGlHardware => "OpenGL",
             GpuMatrixBackendKind.VulkanSoftware => "Vulkan Software",
@@ -784,7 +787,7 @@ public sealed partial class PerformanceBaselineProfilingTests
                 SceneGameObjects = goCount,
                 SceneRenderers = rendererCount,
                 SubmittedTrianglesPerFrame = reportedTris,
-                IntegrityPassed = true,
+                IntegrityPassed = !GraphicsTestProfile.Software,
                 Notes = $"Unavailable: {unavailableReason}",
                 MetricSources = new Dictionary<string, string>(StringComparer.Ordinal)
                 {
@@ -813,7 +816,7 @@ public sealed partial class PerformanceBaselineProfilingTests
         {
             noteParts.Add("software marker/fallback preview (projects 6x6 bounding-center rects, not a triangle rasterizer)");
         }
-        else if (kind == GpuMatrixBackendKind.VulkanSoftware)
+        else if (IsSoftwareGpu(kind))
         {
             noteParts.Add($"full shading/geometry fidelity; {steadyFrames} steady frames (reduced for software rasterizer)");
         }
@@ -1118,9 +1121,9 @@ public sealed partial class PerformanceBaselineProfilingTests
 
             string cacheBehavior = kind switch
             {
-                GpuMatrixBackendKind.Direct3D11 => "caches compiled shaders + input layouts only (no pipeline object cache)",
+                GpuMatrixBackendKind.Direct3D11 or GpuMatrixBackendKind.Direct3D11Warp => "caches compiled shaders + input layouts only (no pipeline object cache)",
                 GpuMatrixBackendKind.VulkanHardware or GpuMatrixBackendKind.VulkanSoftware => "caches SPIR-V modules + VkPipelineCache",
-                GpuMatrixBackendKind.OpenGlHardware => "recompiles/relinks GLSL every call (no pipeline cache)",
+                GpuMatrixBackendKind.OpenGlHardware or GpuMatrixBackendKind.OpenGlSoftware => "recompiles/relinks GLSL every call (no pipeline cache)",
                 _ => "unknown cache behavior"
             };
 
@@ -1138,6 +1141,9 @@ public sealed partial class PerformanceBaselineProfilingTests
         }
     }
 
+    private static bool IsSoftwareGpu(GpuMatrixBackendKind kind) =>
+        kind is GpuMatrixBackendKind.VulkanSoftware or GpuMatrixBackendKind.Direct3D11Warp or GpuMatrixBackendKind.OpenGlSoftware;
+
     private static bool TryCheckBackendAvailability(
         GpuMatrixBackendKind kind,
         out bool isHardware,
@@ -1147,6 +1153,19 @@ public sealed partial class PerformanceBaselineProfilingTests
         isHardware = false;
         deviceName = string.Empty;
         reason = string.Empty;
+
+        if (GraphicsTestProfile.Software && IsSoftwareGpu(kind))
+        {
+            using var device = CreateRawPreviewDevice(kind);
+            deviceName = device switch
+            {
+                D3D11PreviewDevice warp => TryGetDxgiAdapterNameByLuid(warp.AdapterLuid) ?? warp.BackendName,
+                VulkanPreviewDevice lavapipe => lavapipe.AdapterName ?? lavapipe.BackendName,
+                OpenGlPreviewDevice mesa => mesa.ContextCapabilities.Renderer,
+                _ => throw new InvalidOperationException($"Unexpected software device for {kind}.")
+            };
+            return true;
+        }
 
         switch (kind)
         {
@@ -1248,6 +1267,11 @@ public sealed partial class PerformanceBaselineProfilingTests
 
     private static (GpuMatrixBackendKind Kind, string Name) ProbePrimaryGpuBackend()
     {
+        if (GraphicsTestProfile.Software)
+        {
+            using var software = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan);
+            return (GpuMatrixBackendKind.VulkanSoftware, software.BackendName);
+        }
         if (TryCheckBackendAvailability(GpuMatrixBackendKind.Direct3D11, out _, out var d3dName, out _))
             return (GpuMatrixBackendKind.Direct3D11, d3dName);
         if (TryCheckBackendAvailability(GpuMatrixBackendKind.VulkanHardware, out _, out var vkName, out _))
@@ -1261,6 +1285,9 @@ public sealed partial class PerformanceBaselineProfilingTests
 
     private static IShaderPreviewDevice CreateRawPreviewDevice(GpuMatrixBackendKind kind) => kind switch
     {
+        GpuMatrixBackendKind.Direct3D11Warp => GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11),
+        GpuMatrixBackendKind.OpenGlSoftware => GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.OpenGL),
+        GpuMatrixBackendKind.VulkanSoftware when GraphicsTestProfile.Software => GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan),
         GpuMatrixBackendKind.Direct3D11 => new D3D11PreviewDevice(),
         GpuMatrixBackendKind.VulkanHardware => new VulkanPreviewDevice(forceSoftware: false),
         GpuMatrixBackendKind.OpenGlHardware => new OpenGlPreviewDevice(forceSoftware: null),

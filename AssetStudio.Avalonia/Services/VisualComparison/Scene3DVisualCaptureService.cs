@@ -85,7 +85,7 @@ public sealed class Scene3DVisualCaptureService
                         return device.IsSoftware == forceSoftware;
 
                 case ShaderPreviewBackendKind.Direct3D11:
-                    return OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost();
+                    return OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost(forceSoftware);
 
                 case ShaderPreviewBackendKind.Vulkan:
                     return VulkanPreviewDevice.IsAvailable(out _, forceSoftware);
@@ -110,7 +110,7 @@ public sealed class Scene3DVisualCaptureService
         backend switch
         {
             ShaderPreviewBackendKind.Direct3D11 => OperatingSystem.IsWindows()
-                ? new D3D11PreviewDevice()
+                ? new D3D11PreviewDevice(null, singleThreaded: false, forceSoftware: forceSoftware)
                 : throw new PlatformNotSupportedException("Direct3D 11 headless capture requires Windows."),
             ShaderPreviewBackendKind.Direct3D12 => new D3D12PreviewDevice(forceSoftware: forceSoftware),
             ShaderPreviewBackendKind.Vulkan => new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: forceSoftware)),

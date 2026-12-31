@@ -52,8 +52,13 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
     }
 
     public D3D11PreviewDevice(long? preferredAdapterLuid, bool singleThreaded)
+        : this(preferredAdapterLuid, singleThreaded, forceSoftware: false)
     {
-        _hardware = new D3D11Hardware(preferredAdapterLuid, singleThreaded);
+    }
+
+    internal D3D11PreviewDevice(long? preferredAdapterLuid, bool singleThreaded, bool forceSoftware)
+    {
+        _hardware = new D3D11Hardware(preferredAdapterLuid, singleThreaded, forceSoftware);
         // Borrowed aliases keep vtable dispatch on the hot path unchanged.
         _device = _hardware.Device;
         _context = _hardware.Context;
@@ -254,7 +259,9 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         }
     }
 
-    internal static bool IsSupportedOnCurrentHost()
+    internal static bool IsSupportedOnCurrentHost() => IsSupportedOnCurrentHost(forceSoftware: false);
+
+    internal static bool IsSupportedOnCurrentHost(bool forceSoftware)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -262,8 +269,8 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         }
         try
         {
-            using var device = new D3D11PreviewDevice();
-            return true;
+            using var device = new D3D11PreviewDevice(null, singleThreaded: false, forceSoftware: forceSoftware);
+            return !forceSoftware || device.Capabilities.IsSoftwareRenderer;
         }
         catch (Exception ex)
         {

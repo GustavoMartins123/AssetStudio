@@ -223,7 +223,8 @@ public static partial class VisualPerformanceBenchmark
 
         internal IShaderPreviewDevice CreateDevice() => Request.Backend switch
         {
-            ShaderPreviewBackendKind.Direct3D11 when OperatingSystem.IsWindows() => new D3D11PreviewDevice(Request.AdapterLuid),
+            ShaderPreviewBackendKind.Direct3D11 when OperatingSystem.IsWindows() =>
+                new D3D11PreviewDevice(Request.AdapterLuid, singleThreaded: false, forceSoftware: Request.ForceSoftware),
             ShaderPreviewBackendKind.Direct3D12 => Request.Direct3D12FrameContexts is int count
                 ? new D3D12PreviewDevice(Request.AdapterLuid, Request.ForceSoftware, count)
                 : new D3D12PreviewDevice(Request.AdapterLuid, Request.ForceSoftware),
