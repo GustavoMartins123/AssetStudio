@@ -176,7 +176,7 @@ internal sealed partial class ShaderPreviewRenderer
             && options.UnifiedMode
             && _deviceSupportsIndirectDrawing
             && _deviceSupportsCbRing
-            && _device.BackendKind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan;
+            && _device.BackendKind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Direct3D12 or ShaderPreviewBackendKind.Vulkan;
 
         internal void InvalidateGpuOcclusionHistory()
         {

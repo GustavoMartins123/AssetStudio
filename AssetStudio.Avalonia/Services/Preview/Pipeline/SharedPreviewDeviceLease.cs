@@ -1070,7 +1070,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         return new D3D11PreviewDevice(key.AdapterLuid, key.SingleThreaded);
                     }
 
-                    var device = explicitBackend.CreateDevice();
+                    var device = ShaderPreviewRendererFactory.CreateSelectedDevice(explicitBackend, key.AdapterLuid, key.SingleThreaded);
                     if (device.TranslatesSpirvGraphics != key.TranslateSpirv && key.Policy != ShaderTranslationPolicy.Prefer)
                     {
                         device.Dispose();

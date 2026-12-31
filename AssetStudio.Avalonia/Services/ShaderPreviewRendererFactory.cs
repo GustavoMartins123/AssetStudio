@@ -2,6 +2,7 @@
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace AssetStudio.Avalonia.Services;
@@ -18,11 +19,22 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
             : ShaderPreviewBackendSupport.Unavailable,
         static () => new D3D11PreviewDevice());
 
+    private static readonly ShaderPreviewBackendRegistration Direct3D12Registration = new(
+        ShaderPreviewBackendKind.Direct3D12, "Direct3D 12",
+        static () => OperatingSystem.IsWindows() ? D3D12PreviewDevice.Probe() : ShaderPreviewBackendSupport.Unavailable,
+        static () => new D3D12PreviewDevice())
+    {
+        AutomaticSelection = false
+    };
+
+    static partial void RegisterDirect3D12Backend() => RegisterBackend(Direct3D12Registration);
+
     private readonly Func<IReadOnlyList<ShaderPreviewBackendRegistration>> _getBackends;
     private readonly Func<string?> _getOverrideSetting;
     private readonly Func<bool> _isWindows;
     private readonly bool _usesBuiltInBackends;
     private readonly ConcurrentDictionary<ShaderPreviewBackendKind, ShaderPreviewBackendSupport> _availabilityCache = new();
+    private readonly ConditionalWeakTable<GraphicsRoute, Lazy<ShaderPreviewBackendSupport>> _direct3D12Probes = new();
 
     internal static ShaderPreviewRendererFactory Default { get; } = new();
     internal GraphicsSession Session { get; } = new();
@@ -264,6 +276,8 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
             }
             catch (Exception ex) when (IsBackendCreationFailure(ex))
             {
+                if (ReferenceEquals(selected, Direct3D12Registration))
+                    _direct3D12Probes.Remove(GraphicsRouting.Current);
                 LogBackendFailure("create", selected, ex);
                 device = null;
                 failureReason = ex.Message;
@@ -315,7 +329,8 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
     }
 
     private static bool IsBackendCreationFailure(Exception ex) =>
-        ex is PlatformNotSupportedException or NotSupportedException or InvalidOperationException or DllNotFoundException or BadImageFormatException;
+        ex is PlatformNotSupportedException or NotSupportedException or InvalidOperationException or DllNotFoundException
+            or BadImageFormatException or COMException;
 
     private static string ClassifyBackendFailureCode(Exception ex)
     {
@@ -350,7 +365,8 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
             for (int i = 0; i < backends.Count; i++)
             {
                 var candidate = backends[i];
-                if (candidate.Kind == kind && GetSupport(candidate) == ShaderPreviewBackendSupport.HardwarePresentation)
+                if (candidate.Kind == kind && candidate.AutomaticSelection
+                    && GetSupport(candidate) == ShaderPreviewBackendSupport.HardwarePresentation)
                 {
                     ordered.Add(candidate);
                 }
@@ -360,7 +376,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         for (int i = 0; i < backends.Count; i++)
         {
             var candidate = backends[i];
-            if (candidate.Kind == ShaderPreviewBackendKind.OpenGL
+            if (candidate.Kind == ShaderPreviewBackendKind.OpenGL && candidate.AutomaticSelection
                 && GetSupport(candidate) == ShaderPreviewBackendSupport.Software)
             {
                 ordered.Add(candidate);
@@ -370,7 +386,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         return ordered;
     }
 
-    private static IShaderPreviewDevice CreateSelectedDevice(ShaderPreviewBackendRegistration selected, long? preferredAdapterLuid, bool singleThreaded)
+    internal static IShaderPreviewDevice CreateSelectedDevice(ShaderPreviewBackendRegistration selected, long? preferredAdapterLuid, bool singleThreaded)
     {
         if ((preferredAdapterLuid.HasValue || singleThreaded)
             && selected.Kind == ShaderPreviewBackendKind.Direct3D11
@@ -379,6 +395,8 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
             return new D3D11PreviewDevice(preferredAdapterLuid, singleThreaded);
         }
 
+        if (preferredAdapterLuid.HasValue && ReferenceEquals(selected, Direct3D12Registration))
+            return new D3D12PreviewDevice(preferredAdapterLuid);
         return selected.CreateDevice();
     }
 
@@ -428,7 +446,8 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
             for (int i = 0; i < backends.Count; i++)
             {
                 var candidate = backends[i];
-                if (candidate.Kind != kind || GetSupport(candidate) != ShaderPreviewBackendSupport.HardwarePresentation)
+                if (candidate.Kind != kind || !candidate.AutomaticSelection
+                    || GetSupport(candidate) != ShaderPreviewBackendSupport.HardwarePresentation)
                     continue;
                 selected = candidate;
                 failureReason = null;
@@ -439,7 +458,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         for (int i = 0; i < backends.Count; i++)
         {
             var candidate = backends[i];
-            if (candidate.Kind == ShaderPreviewBackendKind.OpenGL
+            if (candidate.Kind == ShaderPreviewBackendKind.OpenGL && candidate.AutomaticSelection
                 && GetSupport(candidate) == ShaderPreviewBackendSupport.Software)
             {
                 selected = candidate;
@@ -450,13 +469,28 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
 
         selected = null!;
         failureReason = windows
-            ? "No Direct3D 11, Vulkan, Direct3D 12 or OpenGL GPU can present the shader preview on this Windows host."
+            ? "No Direct3D 11, Vulkan or OpenGL GPU can present the shader preview automatically on this Windows host."
             : "No Vulkan, Metal or OpenGL GPU can present the shader preview on this host.";
         return false;
     }
 
     private ShaderPreviewBackendSupport GetSupport(ShaderPreviewBackendRegistration registration)
     {
+        if (ReferenceEquals(registration, Direct3D12Registration))
+        {
+            // A new selection or a new settings probe must not inherit a previous device generation.
+            var route = GraphicsRouting.Current;
+            try
+            {
+                return _direct3D12Probes.GetValue(route, static _ => new(Direct3D12Registration.Probe)).Value;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _direct3D12Probes.Remove(route);
+                LogBackendFailure("probe", registration, ex);
+                return ShaderPreviewBackendSupport.Unavailable;
+            }
+        }
         if (_availabilityCache.TryGetValue(registration.Kind, out var cached))
         {
             return cached;

@@ -11,6 +11,8 @@ internal sealed record GraphicsProbeResult(ShaderPreviewBackendKind Backend, str
     string Profile, PreviewDeviceCapabilities Capabilities, byte[] Pixels, int Size)
 {
     internal OpenGlDesktopProfile? OpenGl { get; init; }
+    internal string? Direct3D12 { get; init; }
+    internal long? AdapterLuid { get; init; }
 }
 
 internal static class GraphicsConfigurationProbe
@@ -46,6 +48,7 @@ internal static class GraphicsConfigurationProbe
             OpenGlPreviewDevice gl => gl.ContextCapabilities.Renderer,
             VulkanPreviewDevice vk => vk.AdapterName,
             D3D11PreviewDevice d3d => d3d.AdapterName,
+            D3D12PreviewDevice d3d12 => d3d12.AdapterName,
             _ => device.BackendName
         };
         if (translate && !device.TranslatesSpirvGraphics)
@@ -69,7 +72,16 @@ internal static class GraphicsConfigurationProbe
         Verify(pixels);
         return new(backend, adapter, device.BackendName, profile, device.Capabilities, pixels, Size)
         {
-            OpenGl = (device as OpenGlPreviewDevice)?.ContextCapabilities.Profile
+            OpenGl = (device as OpenGlPreviewDevice)?.ContextCapabilities.Profile,
+            Direct3D12 = (device as D3D12PreviewDevice)?.Diagnostics,
+            AdapterLuid = device switch
+            {
+                D3D12PreviewDevice dx12 => dx12.AdapterLuid,
+                D3D11PreviewDevice dx11 => dx11.AdapterLuid,
+                VulkanPreviewDevice { ZeroCopyCapabilities.DeviceLuidValid: true } vk => vk.ZeroCopyCapabilities.DeviceLuid,
+                OpenGlPreviewDevice gl when gl.ContextCapabilities.AdapterLuid != 0 => gl.ContextCapabilities.AdapterLuid,
+                _ => null
+            }
         };
     }
 
@@ -93,13 +105,14 @@ internal static class GraphicsConfigurationProbe
                 ShaderPreviewBackendKind.Vulkan => "SPIR-V",
                 ShaderPreviewBackendKind.Metal => "SPIR-V → MSL 2.3",
                 ShaderPreviewBackendKind.Direct3D11 => "SPIR-V → HLSL SM5 → DXBC",
+                ShaderPreviewBackendKind.Direct3D12 => "SPIR-V → HLSL SM6 → DXIL",
                 ShaderPreviewBackendKind.OpenGL => "SPIR-V → GLSL 4.50",
                 _ => throw new NotSupportedException(backend.ToString())
             };
             vertex = Module(true);
             fragment = Module(false);
         }
-        else if (backend == ShaderPreviewBackendKind.Direct3D11)
+        else if (backend is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Direct3D12)
         {
             profile = "DXBC SM5";
             vertex = D3D11SourceCompiler.Compile("float4 main(float4 p:POSITION):SV_Position{return p;}", "vs_5_0");

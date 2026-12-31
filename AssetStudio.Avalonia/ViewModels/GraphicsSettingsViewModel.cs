@@ -32,6 +32,7 @@ public sealed class GraphicsSettingsViewModel : ViewModelBase, IDisposable
     internal Action? RestoreScene { get; set; }
     internal Func<SceneShaderRoutes?>? GetSceneRoutes { get; set; }
     internal Func<(OpenGlDesktopProfile Profile, Scene3DShaderPresentationPath Path, long Frames)?>? GetSceneOpenGl { get; set; }
+    internal Func<(string Device, Scene3DShaderPresentationPath Path, long Frames)?>? GetSceneDirect3D12 { get; set; }
     internal event Action? CloseRequested;
     private int _cause;
     public bool HasScene => GetSceneRoutes?.Invoke() != null;
@@ -49,6 +50,16 @@ public sealed class GraphicsSettingsViewModel : ViewModelBase, IDisposable
                 ? $"{DescribeContext(gl.Profile)}\n{L("Apresentação da cena", "Scene presentation")} · {gl.Path} · " +
                     (gl.Frames == 0 ? L("aguardando imagem", "awaiting frame") : $"{gl.Frames} {L("quadros", "frames")}") + Environment.NewLine
                 : "";
+            if (GetSceneDirect3D12?.Invoke() is { } d3d12)
+            {
+                string transport = d3d12.Path switch
+                {
+                    Scene3DShaderPresentationPath.D3D12Readback => L("Leitura pela CPU", "CPU readback"),
+                    Scene3DShaderPresentationPath.D3D12CompositionCopy => L("Cópia na GPU via Direct3D 11", "GPU copy via Direct3D 11"),
+                    _ => L("Aguardando imagem", "Awaiting frame")
+                };
+                presentation = $"{d3d12.Device}\n{transport} · {d3d12.Frames} {L("quadros", "frames")}" + Environment.NewLine;
+            }
             return presentation + L("Cena · desenhos preparados", "Scene · prepared draws") + Environment.NewLine +
                 string.Join(" · ", Causes.Select((label, i) => $"{label} {totals[i]}"));
         }
@@ -67,13 +78,19 @@ public sealed class GraphicsSettingsViewModel : ViewModelBase, IDisposable
 
     internal GraphicsSettingsViewModel(LocalizationService language, GraphicsSession? session = null,
         Func<GraphicsRoute, CancellationToken, GraphicsProbeResult>? probe = null)
+        : this(language, session ?? GraphicsRouting.Session, probe ?? GraphicsConfigurationProbe.Test, OperatingSystem.IsWindows())
+    {
+    }
+
+    internal GraphicsSettingsViewModel(LocalizationService language, GraphicsSession session,
+        Func<GraphicsRoute, CancellationToken, GraphicsProbeResult> probe, bool windows)
     {
         _language = language;
-        _session = session ?? GraphicsRouting.Session;
-        _probe = probe ?? GraphicsConfigurationProbe.Test;
+        _session = session;
+        _probe = probe;
         _backends = new ShaderPreviewBackendKind?[] { null }.Concat(
             ShaderPreviewRendererFactory.GetAllBuiltInBackends()
-                .Where(b => b.Kind != ShaderPreviewBackendKind.Direct3D11 || OperatingSystem.IsWindows())
+                .Where(b => windows || b.Kind is not (ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Direct3D12))
                 .Select(b => (ShaderPreviewBackendKind?)b.Kind)).Distinct().ToArray();
         OpenCommand = new AsyncRelayCommand(OpenAsync);
         ApplyCommand = new AsyncRelayCommand(token => CheckAsync(true, token));
@@ -144,10 +161,13 @@ public sealed class GraphicsSettingsViewModel : ViewModelBase, IDisposable
     {
         null => L("Automático", "Automatic"),
         ShaderPreviewBackendKind.Direct3D11 => "Direct3D 11",
+        ShaderPreviewBackendKind.Direct3D12 => "Direct3D 12",
         _ => kind.ToString()!
     };
 
-    private string Describe(GraphicsProbeResult result) => result.OpenGl is { } gl
+    private string Describe(GraphicsProbeResult result) => result.Direct3D12 is { } d3d12
+        ? $"{d3d12}\n{L("Teste", "Probe")} · {result.Profile} · {L("Leitura pela CPU", "CPU readback")}"
+        : result.OpenGl is { } gl
         ? $"{DescribeContext(gl)}\n{L("Teste", "Probe")} · {result.Profile}"
         : $"{result.Api} · {result.Adapter} · {(result.Capabilities.IsSoftwareRenderer ? "Software" : "Hardware")} · {result.Profile}";
 
@@ -207,11 +227,18 @@ public sealed class GraphicsSettingsViewModel : ViewModelBase, IDisposable
         var route = _session.Capture(selected) with { Token = token };
         try
         {
+            if (apply && !string.IsNullOrEmpty(route.EnvironmentBackend) && route.Backend != selected.Renderer)
+                throw new InvalidOperationException(L("O ambiente fixou o renderizador em ", "The environment selected ") +
+                    route.EnvironmentBackend + ".");
             Status = L("Desenhando e verificando os pixels…", "Drawing and checking pixels…");
             var candidate = await Task.Run(() => metal
                 ? GraphicsConfigurationProbe.TestMetal(token) : _probe(route, token), token);
             if (revision != _revision) return;
             token.ThrowIfCancellationRequested();
+            if (!metal && route.Backend is { } requested && requested != candidate.Backend)
+                throw new InvalidOperationException($"{Name(requested)} ≠ {Name(candidate.Backend)}");
+            if (candidate.Backend == ShaderPreviewBackendKind.Direct3D12 && candidate.Capabilities.IsSoftwareRenderer)
+                throw new InvalidOperationException(L("Direct3D 12 requer uma GPU para este teste.", "This Direct3D 12 test requires a GPU."));
             GraphicsConfigurationProbe.Verify(candidate.Pixels);
             if (PresentAsync != null) await PresentAsync(candidate, token);
             if (apply && ValidatePreviewAsync != null) await ValidatePreviewAsync(route, token);
@@ -293,6 +320,10 @@ public sealed class GraphicsSettingsViewModel : ViewModelBase, IDisposable
         ValidatePreviewAsync = null;
         GetSceneRoutes = null;
         GetSceneOpenGl = null;
+        GetSceneDirect3D12 = null;
+        PrepareSceneChangeAsync = null;
+        ApplySceneAsync = null;
+        RestoreScene = null;
         _persist = null;
         _refresh = null;
     }
