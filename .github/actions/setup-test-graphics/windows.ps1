@@ -4,6 +4,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$DownloadDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DownloadDirectory)
+$DriverDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DriverDirectory)
 
 function Get-VerifiedArchive([string]$Uri, [string]$Digest) {
     $archive = Join-Path $DownloadDirectory ([IO.Path]::GetFileName($Uri))
@@ -27,7 +29,21 @@ if ($LASTEXITCODE) { throw "Failed to unpack Mesa" }
 & $sevenZip e -y "-o$DriverDirectory" $runtime 'VulkanRT-X64-1.4.370.0-Components\x64\vulkan-1.dll' 'VulkanRT-X64-1.4.370.0-Components\x64\vulkaninfo.exe'
 if ($LASTEXITCODE) { throw "Failed to unpack the Vulkan loader" }
 
-$env:VK_DRIVER_FILES = Join-Path $DriverDirectory 'lvp_icd.x86_64.json'
+$icdPath = [IO.Path]::GetFullPath((Join-Path $DriverDirectory 'lvp_icd.x86_64.json'))
+$isElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator
+)
+if ($isElevated) {
+    # The Vulkan loader ignores VK_DRIVER_FILES in elevated processes, so register the manifest under HKLM.
+    [Microsoft.Win32.Registry]::SetValue(
+        'HKEY_LOCAL_MACHINE\SOFTWARE\Khronos\Vulkan\Drivers',
+        $icdPath,
+        0,
+        [Microsoft.Win32.RegistryValueKind]::DWord
+    )
+}
+
+$env:VK_DRIVER_FILES = $icdPath
 $env:LP_NUM_THREADS = '2'
 $summary = & (Join-Path $DriverDirectory 'vulkaninfo.exe') --summary
 $summary
@@ -36,7 +52,7 @@ if ($LASTEXITCODE -or -not ($summary -match 'llvmpipe')) {
 }
 @(
     "ASSETSTUDIO_TEST_GRAPHICS_DIR=$DriverDirectory"
-    "VK_DRIVER_FILES=$env:VK_DRIVER_FILES"
+    "VK_DRIVER_FILES=$icdPath"
     "LP_NUM_THREADS=$env:LP_NUM_THREADS"
     'GALLIUM_DRIVER=llvmpipe'
     'ASSETSTUDIO_TEST_SOFTWARE=1'
