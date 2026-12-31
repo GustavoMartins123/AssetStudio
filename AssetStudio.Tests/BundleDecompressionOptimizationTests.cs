@@ -1440,8 +1440,43 @@ public sealed class BundleDecompressionOptimizationTests
         }
     }
 
-    [Fact]
-    public async Task NativeOodle_RealLibrary_MultiCodecUnityFsRoundTrip()
+    internal static bool RequireNativeOodle =>
+        Environment.GetEnvironmentVariable("ASSETSTUDIO_TEST_OODLE") switch
+        {
+            null or "" => true,
+            "unavailable" => false,
+            _ => throw new InvalidOperationException("Unknown Oodle test profile.")
+        };
+
+    public static TheoryData<bool> NativeOodleRequirements => new() { RequireNativeOodle };
+
+    [Theory]
+    [MemberData(nameof(NativeOodleRequirements))]
+    public async Task NativeOodle_RealLibrary_MultiCodecUnityFsRoundTripOrExplicitRejection(bool requireNative)
+    {
+        if (requireNative)
+        {
+            await VerifyNativeOodleRoundTrip();
+        }
+        else
+        {
+            Assert.False(OodleBlockCompressionProvider.TryProbeNativeLibrary(out var path, out var diagnostic));
+            Assert.Null(path);
+            Assert.False(string.IsNullOrWhiteSpace(diagnostic));
+            Assert.False(BlockCompressionRegistry.HasExplicitCodecRegistration(CustomOodleCodecId));
+            var provider = OodleBlockCompressionProvider.Instance;
+            Assert.False(provider.IsAvailable);
+            byte[] destination = [0x42, 0x73];
+            var error = Assert.Throws<BlockCompressionUnavailableException>(() =>
+                provider.Decompress([0x8C, 0x06], destination, CustomOodleCodecId));
+            Assert.Equal("Oodle", error.CodecName);
+            Assert.Equal(CustomOodleCodecId, error.CodecId);
+            Assert.Equal(diagnostic, error.DiagnosticDetail);
+            Assert.Equal(new byte[] { 0x42, 0x73 }, destination);
+        }
+    }
+
+    private static async Task VerifyNativeOodleRoundTrip()
     {
         bool probed = OodleBlockCompressionProvider.TryProbeNativeLibrary(out string? libPath, out string? diag);
         Assert.True(probed && !string.IsNullOrWhiteSpace(libPath), diag ?? "Expected native Oodle library to be discoverable.");

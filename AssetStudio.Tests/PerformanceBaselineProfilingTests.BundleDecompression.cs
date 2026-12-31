@@ -194,7 +194,42 @@ public sealed partial class PerformanceBaselineProfilingTests
 
             const int oodleCodecId = 6;
             const int oodleKrakenCompressor = 8;
-            if (!OodleBlockCompressionProvider.TryProbeNativeLibrary(out string? oodleLibPath, out string? oodleDiag)
+            if (!BundleDecompressionOptimizationTests.RequireNativeOodle)
+            {
+                if (OodleBlockCompressionProvider.TryProbeNativeLibrary(out var path, out var diagnostic)
+                    || path != null || string.IsNullOrWhiteSpace(diagnostic))
+                    throw new InvalidOperationException("Expected the native Oodle library to be unavailable.");
+
+                // Only the Kraken header is needed. The bundle reader must reject the codec
+                // before decompressing the directory or touching the data blocks.
+                string rejectedPath = Path.Combine(benchDir, "unavailable_kraken.bundle");
+                WriteSyntheticCustomCodecUnityFs(rejectedPath, blockSize, blockSize,
+                    oodleCodecId, "CAB-unavailable-kraken", static _ => [0x8C, 0x06]);
+                foreach (bool lazy in new[] { true, false })
+                {
+                    string mode = lazy ? "lazy" : "eager";
+                    report.Scenarios.Add(MeasureScenario(
+                        $"bundle_oodle_rejection_{mode}", "BundleDecompression",
+                        "Reject unavailable Oodle Kraken", "UnityFS with Kraken directory",
+                        mode, "ExpectedRejection", "Uncached", "Oodle unavailable",
+                        config.Warmup, config.Iterations, _ =>
+                        {
+                            using var reader = new FileReader(rejectedPath);
+                            try
+                            {
+                                using var bundle = new BundleFile(reader, null,
+                                    allowParallelDecompression: !lazy, lazyBlockDecompression: lazy);
+                                return (false, "Unexpectedly accepted an unavailable codec.", null);
+                            }
+                            catch (BlockCompressionUnavailableException error)
+                            {
+                                return (error.CodecName == "Oodle" && error.CodecId == oodleCodecId
+                                    && error.DiagnosticDetail == diagnostic, error.Message, null);
+                            }
+                        }));
+                }
+            }
+            else if (!OodleBlockCompressionProvider.TryProbeNativeLibrary(out string? oodleLibPath, out string? oodleDiag)
                 || string.IsNullOrWhiteSpace(oodleLibPath))
             {
                 string failNote = oodleDiag ?? "Native Oodle library was not found.";
