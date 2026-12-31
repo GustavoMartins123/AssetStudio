@@ -718,7 +718,7 @@ public sealed class AdaptiveParallelismAndSchedulingTests
         using var stopCts = new CancellationTokenSource();
         var errors = new ConcurrentQueue<Exception>();
 
-        var readers = Enumerable.Range(0, 6).Select(readerId => Task.Run(() =>
+        var readers = Enumerable.Range(0, 6).Select(readerId => Task.Factory.StartNew(() =>
         {
             try
             {
@@ -813,9 +813,9 @@ public sealed class AdaptiveParallelismAndSchedulingTests
             {
                 errors.Enqueue(ex);
             }
-        })).ToArray();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
 
-        var writer = Task.Run(() =>
+        var writer = Task.Factory.StartNew(() =>
         {
             for (int round = 1; round <= 400; round++)
             {
@@ -840,11 +840,17 @@ public sealed class AdaptiveParallelismAndSchedulingTests
                     arena.SetSerializedFileName(idx, $"file_{idx % 4}.assets");
                 }
             }
-        });
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-        await writer.WaitAsync(TimeSpan.FromSeconds(15));
-        stopCts.Cancel();
-        await Task.WhenAll(readers).WaitAsync(TimeSpan.FromSeconds(10));
+        try
+        {
+            await writer.WaitAsync(TimeSpan.FromSeconds(15));
+        }
+        finally
+        {
+            stopCts.Cancel();
+            await Task.WhenAll(readers).WaitAsync(TimeSpan.FromSeconds(10));
+        }
 
         Assert.Empty(errors);
         Assert.Equal(rowCount, arena.Count);

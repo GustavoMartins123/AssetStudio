@@ -385,7 +385,7 @@ namespace AssetStudio.Tests
                 }
             })).ToArray();
 
-            Task[] readers = Enumerable.Range(0, 4).Select(readerId => Task.Run(() =>
+            Task[] readers = Enumerable.Range(0, 4).Select(readerId => Task.Factory.StartNew(() =>
             {
                 string targetFile = $"archive_cab_{readerId:D2}";
                 string originalPath = $@"C:\Games\StressTest\Bundles\{targetFile}.bundle";
@@ -410,11 +410,17 @@ namespace AssetStudio.Tests
                         Assert.Equal(probePathId, lookedUp.PathID);
                     }
                 }
-            })).ToArray();
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
 
-            await Task.WhenAll(writers);
-            cts.Cancel();
-            await Task.WhenAll(readers);
+            try
+            {
+                await Task.WhenAll(writers);
+            }
+            finally
+            {
+                cts.Cancel();
+                await Task.WhenAll(readers);
+            }
 
             // Drain any remaining handles
             drainedTotal += projectIndex.DrainPendingHandles().Count();
