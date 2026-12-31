@@ -1,0 +1,32 @@
+name: Set up software graphics tests
+description: Verify the software renderers and require explicit rejection of unavailable Oodle.
+runs:
+  using: composite
+  steps:
+    - name: Verify the Windows test drivers
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: '& "$env:GITHUB_ACTION_PATH/windows.ps1"'
+
+    - name: Verify headless Mesa and install FFmpeg runtime libraries
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools \
+          libegl-mesa0 libgl1-mesa-dri libva2 libva-drm2 libva-x11-2 libvdpau1
+        shopt -s nullglob
+        drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+        [[ ${#drivers[@]} -eq 1 ]] || { echo "Expected a single lavapipe ICD"; exit 1; }
+        export VK_DRIVER_FILES="${drivers[0]}"
+        vulkaninfo --summary | tee "$RUNNER_TEMP/vulkan-summary.txt"
+        grep -qi llvmpipe "$RUNNER_TEMP/vulkan-summary.txt"
+        {
+          echo "VK_DRIVER_FILES=$VK_DRIVER_FILES"
+          echo "ASSETSTUDIO_TEST_SOFTWARE=1"
+          echo "ASSETSTUDIO_TEST_OODLE=unavailable"
+          echo "EGL_PLATFORM=surfaceless"
+          echo "LIBGL_ALWAYS_SOFTWARE=1"
+          echo "LP_NUM_THREADS=2"
+        } >> "$GITHUB_ENV"

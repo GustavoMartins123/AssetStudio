@@ -63,6 +63,9 @@ jobs:
       - name: Set up SPIRV-Tools (spirv-val)
         uses: ./.github/actions/setup-spirv-tools
 
+      - name: Set up software graphics tests
+        uses: ./.github/actions/setup-test-graphics
+
       - name: Architectural Fitness Guards
         env:
           MSBUILDDISABLENODEREUSE: '1'
