@@ -1235,22 +1235,91 @@ public sealed class Scene3DVisualCaptureService
         ValidateDimensions(request.Width, request.Height);
         cancellationToken.ThrowIfCancellationRequested();
 
+        using var device = CreateHeadlessDevice(request.Backend, request.ForceSoftware);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
+        var draws = PrepareSyntheticSceneRenderer(renderer, syntheticScene, request, out var syntheticLighting);
+        return RenderSyntheticSceneWithDevice(
+            device,
+            renderer,
+            syntheticScene,
+            syntheticLighting,
+            draws,
+            request,
+            cloneOutputBuffers: false,
+            cancellationToken);
+    }
+
+    public Dictionary<Scene3DDiagnosticBufferMode, VisualCaptureResult> CaptureDiagnosticBuffers(
+        SyntheticVisualReferenceScene syntheticScene,
+        VisualCaptureRequest request,
+        IReadOnlyList<Scene3DDiagnosticBufferMode> modes,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(syntheticScene);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(modes);
+        ValidateDimensions(request.Width, request.Height);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var results = new Dictionary<Scene3DDiagnosticBufferMode, VisualCaptureResult>(modes.Count);
+        if (modes.Count == 0)
+        {
+            return results;
+        }
+
+        using var device = CreateHeadlessDevice(request.Backend, request.ForceSoftware);
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
+        var draws = PrepareSyntheticSceneRenderer(renderer, syntheticScene, request, out var syntheticLighting);
+
+        for (int i = 0; i < modes.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (i > 0)
+            {
+                renderer.NotifySceneSwap();
+            }
+
+            var mode = modes[i];
+            var effectiveRequest = request with
+            {
+                DiagnosticMode = mode,
+                CaptureIdBuffers = request.CaptureIdBuffers || mode is Scene3DDiagnosticBufferMode.ObjectId or Scene3DDiagnosticBufferMode.MaterialId
+            };
+            var result = RenderSyntheticSceneWithDevice(
+                device,
+                renderer,
+                syntheticScene,
+                syntheticLighting,
+                draws,
+                effectiveRequest,
+                cloneOutputBuffers: modes.Count > 1,
+                cancellationToken);
+            SaveDiagnosticArtifactIfRequested(
+                result.Image,
+                mode,
+                request.OutputArtifactsDirectory,
+                mode == Scene3DDiagnosticBufferMode.PrePostProcessing ? result.PreTonemapHdr : null);
+            results[mode] = result;
+        }
+
+        return results;
+    }
+
+    private Scene3DShaderDraw[] PrepareSyntheticSceneRenderer(
+        ShaderPreviewRenderer.SceneRenderer renderer,
+        SyntheticVisualReferenceScene syntheticScene,
+        VisualCaptureRequest request,
+        out Scene3DEffectiveLighting syntheticLighting)
+    {
         var cameraSettings = request.Camera ?? syntheticScene.Camera;
         var activeCamera = ReframeCamera(syntheticScene.EffectiveLighting.Camera,
             ToSceneCameraInfo(cameraSettings, request.Width, request.Height), cameraSettings);
         activeCamera = ApplyCaptureGrading(activeCamera, syntheticScene.EffectiveLighting.Environment, request);
-        var (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(
-            activeCamera.View,
-            activeCamera.Projection(request.Width, request.Height),
-            activeCamera.PositionRH);
-        var syntheticLighting = syntheticScene.EffectiveLighting with
+        syntheticLighting = syntheticScene.EffectiveLighting with
         {
             Camera = activeCamera,
             Environment = ApplyCaptureVolume(syntheticScene.EffectiveLighting.Environment, request)
         };
-
-        using var device = CreateHeadlessDevice(request.Backend, request.ForceSoftware);
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         if (syntheticScene.EnvironmentCubemap != null)
         {
@@ -1312,6 +1381,26 @@ public sealed class Scene3DVisualCaptureService
         }
 
         ApplyRequestPostFxOverrides(renderer, request);
+        return draws;
+    }
+
+    private VisualCaptureResult RenderSyntheticSceneWithDevice(
+        IShaderPreviewDevice device,
+        ShaderPreviewRenderer.SceneRenderer renderer,
+        SyntheticVisualReferenceScene syntheticScene,
+        Scene3DEffectiveLighting syntheticLighting,
+        Scene3DShaderDraw[] draws,
+        VisualCaptureRequest request,
+        bool cloneOutputBuffers,
+        CancellationToken cancellationToken)
+    {
+        var cameraSettings = request.Camera ?? syntheticScene.Camera;
+        var activeCamera = syntheticLighting.Camera!;
+        var (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(
+            activeCamera.View,
+            activeCamera.Projection(request.Width, request.Height),
+            activeCamera.PositionRH);
+
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with
         {
             EnableShadows = request.EnableShadows,
@@ -1329,6 +1418,7 @@ public sealed class Scene3DVisualCaptureService
 
         if (request.PreviousCamera != null)
         {
+            renderer.SetCapturePreTonemapHdr(false);
             var prevCamera = ReframeCamera(syntheticScene.EffectiveLighting.Camera,
                 ToSceneCameraInfo(request.PreviousCamera, request.Width, request.Height), request.PreviousCamera);
             prevCamera = ApplyCaptureGrading(prevCamera, syntheticLighting.Environment, request);
@@ -1442,8 +1532,15 @@ public sealed class Scene3DVisualCaptureService
                 out drawAttributionsByMaterialKey);
         }
 
-        var image = new VisualImageBuffer(frame.Width, frame.Height, frame.RgbaPixels, frame.HdrRgbaPixels);
-        var preTonemapHdr = BuildCapturedPreTonemapHdrBuffer(renderer, frame, request.CapturePreTonemapHdr);
+        byte[] rgbaPixels = cloneOutputBuffers ? (byte[])frame.RgbaPixels.Clone() : frame.RgbaPixels;
+        Half[]? hdrPixels = cloneOutputBuffers && frame.HdrRgbaPixels != null ? (Half[])frame.HdrRgbaPixels.Clone() : frame.HdrRgbaPixels;
+        float[]? depthBuffer = cloneOutputBuffers && frame.Depth != null ? (float[])frame.Depth.Clone() : frame.Depth;
+        int[]? objectIdBuffer = cloneOutputBuffers && frame.ObjectIdBuffer != null ? (int[])frame.ObjectIdBuffer.Clone() : frame.ObjectIdBuffer;
+        int[]? materialIdBuffer = cloneOutputBuffers && frame.MaterialIdBuffer != null ? (int[])frame.MaterialIdBuffer.Clone() : frame.MaterialIdBuffer;
+        Half[]? prePostHdr = cloneOutputBuffers && frame.PrePostProcessingHdrRgba != null ? (Half[])frame.PrePostProcessingHdrRgba.Clone() : frame.PrePostProcessingHdrRgba;
+
+        var image = new VisualImageBuffer(frame.Width, frame.Height, rgbaPixels, hdrPixels);
+        var preTonemapHdr = BuildCapturedPreTonemapHdrBuffer(renderer, frame, request.CapturePreTonemapHdr, prePostHdr);
         SaveCaptureArtifactIfRequested(image, preTonemapHdr, request.OutputArtifactsDirectory);
 
         return new VisualCaptureResult(
@@ -1455,10 +1552,10 @@ public sealed class Scene3DVisualCaptureService
             FallbackPbrDrawCount: draws.Length,
             RenderDurationMs: renderDurationMs,
             ActiveDiagnosticMode: frame.ActiveDiagnosticMode,
-            DepthBuffer: frame.Depth,
-            ObjectIdBuffer: frame.ObjectIdBuffer,
-            MaterialIdBuffer: frame.MaterialIdBuffer,
-            PrePostProcessingHdrRgba: frame.PrePostProcessingHdrRgba,
+            DepthBuffer: depthBuffer,
+            ObjectIdBuffer: objectIdBuffer,
+            MaterialIdBuffer: materialIdBuffer,
+            PrePostProcessingHdrRgba: prePostHdr,
             DrawAttributionsByItemIndex: drawAttributionsByItemIndex,
             DrawAttributionsByMaterialKey: drawAttributionsByMaterialKey,
             PreTonemapHdr: preTonemapHdr);
@@ -3346,7 +3443,8 @@ public sealed class Scene3DVisualCaptureService
     private static VisualHdrBuffer? BuildCapturedPreTonemapHdrBuffer(
         ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderFrame frame,
-        bool capturePreTonemapHdr)
+        bool capturePreTonemapHdr,
+        Half[]? prePostProcessingOverride = null)
     {
         if (capturePreTonemapHdr)
         {
@@ -3362,7 +3460,7 @@ public sealed class Scene3DVisualCaptureService
                 exposureState: exposureState,
                 stage: VisualHdrStage.PreTonemapping);
         }
-        return BuildPreTonemapHdrBuffer(frame);
+        return BuildPreTonemapHdrBuffer(frame, prePostProcessingOverride);
     }
 
     private static VisualRenderTargetFormat BuildRenderTargetFormat(bool captureHdrPixels) =>
@@ -3404,9 +3502,9 @@ public sealed class Scene3DVisualCaptureService
         return null;
     }
 
-    private static VisualHdrBuffer? BuildPreTonemapHdrBuffer(Scene3DShaderFrame frame)
+    private static VisualHdrBuffer? BuildPreTonemapHdrBuffer(Scene3DShaderFrame frame, Half[]? prePostProcessingOverride = null)
     {
-        if (frame.PrePostProcessingHdrRgba is not { } prePostHdr)
+        if ((prePostProcessingOverride ?? frame.PrePostProcessingHdrRgba) is not { } prePostHdr)
         {
             return null;
         }

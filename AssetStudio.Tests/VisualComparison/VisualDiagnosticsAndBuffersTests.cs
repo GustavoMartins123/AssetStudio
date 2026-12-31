@@ -332,28 +332,27 @@ public sealed class VisualDiagnosticsAndBuffersTests(ITestOutputHelper output)
         var capturesByBackend = new Dictionary<ShaderPreviewBackendKind, Dictionary<Scene3DDiagnosticBufferMode, VisualCaptureResult>>();
         foreach (var backend in backends)
         {
-            var modeMap = new Dictionary<Scene3DDiagnosticBufferMode, VisualCaptureResult>(CrossBackendModes.Length);
+            var request = new VisualCaptureRequest(
+                Backend: backend.Backend,
+                ForceSoftware: backend.ForceSoftware,
+                Width: width,
+                Height: height,
+                Camera: syntheticScene.Camera,
+                EnableShadows: true,
+                EnableSkybox: true,
+                EnableFog: false,
+                CaptureHdrPixels: false,
+                AnimationTimeSeconds: syntheticScene.AnimationTimeSeconds,
+                ParticleSimulationTimeSeconds: syntheticScene.ParticleSimulationTimeSeconds);
+
+            var modeMap = service.CaptureDiagnosticBuffers(syntheticScene, request, CrossBackendModes);
             foreach (var mode in CrossBackendModes)
             {
-                var request = new VisualCaptureRequest(
-                    Backend: backend.Backend,
-                    ForceSoftware: backend.ForceSoftware,
-                    Width: width,
-                    Height: height,
-                    Camera: syntheticScene.Camera,
-                    EnableShadows: true,
-                    EnableSkybox: true,
-                    EnableFog: false,
-                    CaptureHdrPixels: false,
-                    AnimationTimeSeconds: syntheticScene.AnimationTimeSeconds,
-                    ParticleSimulationTimeSeconds: syntheticScene.ParticleSimulationTimeSeconds);
-
-                var capture = service.CaptureDiagnosticBuffer(syntheticScene, request, mode);
+                var capture = modeMap[mode];
                 Assert.Equal(width, capture.Image.Width);
                 Assert.Equal(height, capture.Image.Height);
                 Assert.Equal(mode, capture.ActiveDiagnosticMode);
                 Assert.True(CountNonBlackPixels(capture.Image) > 0, $"{backend.Backend} mode '{mode}' rendered completely black.");
-                modeMap[mode] = capture;
             }
             capturesByBackend[backend.Backend] = modeMap;
         }
