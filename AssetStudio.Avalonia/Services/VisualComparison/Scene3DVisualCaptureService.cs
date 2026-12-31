@@ -79,6 +79,11 @@ public sealed class Scene3DVisualCaptureService
         {
             switch (backend)
             {
+                case ShaderPreviewBackendKind.Direct3D12:
+                    if (!OperatingSystem.IsWindows()) return false;
+                    using (var device = new D3D12PreviewDevice(forceSoftware: forceSoftware))
+                        return device.IsSoftware == forceSoftware;
+
                 case ShaderPreviewBackendKind.Direct3D11:
                     return OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost();
 
@@ -95,7 +100,7 @@ public sealed class Scene3DVisualCaptureService
                     return false;
             }
         }
-        catch (Exception ex) when (ex is PlatformNotSupportedException or NotSupportedException or InvalidOperationException or DllNotFoundException or BadImageFormatException)
+        catch (Exception ex) when (ex is PlatformNotSupportedException or NotSupportedException or InvalidOperationException or DllNotFoundException or BadImageFormatException or System.Runtime.InteropServices.COMException)
         {
             return false;
         }
@@ -107,6 +112,7 @@ public sealed class Scene3DVisualCaptureService
             ShaderPreviewBackendKind.Direct3D11 => OperatingSystem.IsWindows()
                 ? new D3D11PreviewDevice()
                 : throw new PlatformNotSupportedException("Direct3D 11 headless capture requires Windows."),
+            ShaderPreviewBackendKind.Direct3D12 => new D3D12PreviewDevice(forceSoftware: forceSoftware),
             ShaderPreviewBackendKind.Vulkan => new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: forceSoftware)),
             ShaderPreviewBackendKind.OpenGL => new OpenGlPreviewDevice(forceSoftware: forceSoftware),
             _ => throw new PlatformNotSupportedException($"Headless visual capture backend '{backend}' is not supported.")

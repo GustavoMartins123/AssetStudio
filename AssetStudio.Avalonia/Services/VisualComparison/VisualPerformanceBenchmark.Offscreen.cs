@@ -21,7 +21,8 @@ internal sealed record OffscreenScenario(
     int DrawCount = 2000, int MaterialVariants = 64, bool Capture = false, bool? GpuTiming = null,
     bool ForceSoftware = false, int HistoryCapacity = 0, float TimeStepSeconds = 0.016f,
     bool EnableShadows = true, bool EnableSkybox = true, bool? EnableFog = null,
-    bool EnableGpuOcclusionCulling = false, ShaderTranslationPolicy Policy = ShaderTranslationPolicy.Compatibility)
+    bool EnableGpuOcclusionCulling = false, ShaderTranslationPolicy Policy = ShaderTranslationPolicy.Compatibility,
+    int? Direct3D12FrameContexts = null)
 {
     internal static OffscreenScenario Read(string path)
     {
@@ -54,9 +55,11 @@ internal sealed record OffscreenScenario(
             throw new InvalidDataException("A serialized scene or reference metadata requires a Unity source.");
         if (GpuTiming == true && !Capture)
             throw new InvalidDataException("The GPU timing profiler requires direct readback. Request capture to measure it.");
+        if (Direct3D12FrameContexts is int count && (count <= 0 || Backend != ShaderPreviewBackendKind.Direct3D12))
+            throw new InvalidDataException("A positive D3D12 frame context count requires the Direct3D 12 backend.");
         if (AdapterLuid == 0 || !Enum.IsDefined(Policy))
             throw new InvalidDataException("Invalid graphics policy or adapter LUID.");
-        if (Backend is not (ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.OpenGL or ShaderPreviewBackendKind.Vulkan))
+        if (Backend is not (ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Direct3D12 or ShaderPreviewBackendKind.OpenGL or ShaderPreviewBackendKind.Vulkan))
             throw new NotSupportedException($"No offscreen device is registered for {Backend}.");
     }
 
@@ -139,7 +142,7 @@ public static partial class VisualPerformanceBenchmark
         private readonly Dictionary<string, object> _snapshots = [];
         private readonly Guid _session = Guid.NewGuid();
         private int _changes, _issues, _fallbacks, _incompleteFrames, _loadedFiles, _sceneItems;
-        private long _peakRam, _peakTracked, _allocationStart;
+        private long _peakRam, _peakTracked, _allocationStart, _processAllocationStart;
         private long? _peakDriver;
         private object? _device, _quality;
         private VisualCameraSettings? _camera;
@@ -221,6 +224,9 @@ public static partial class VisualPerformanceBenchmark
         internal IShaderPreviewDevice CreateDevice() => Request.Backend switch
         {
             ShaderPreviewBackendKind.Direct3D11 when OperatingSystem.IsWindows() => new D3D11PreviewDevice(Request.AdapterLuid),
+            ShaderPreviewBackendKind.Direct3D12 => Request.Direct3D12FrameContexts is int count
+                ? new D3D12PreviewDevice(Request.AdapterLuid, Request.ForceSoftware, count)
+                : new D3D12PreviewDevice(Request.AdapterLuid, Request.ForceSoftware),
             ShaderPreviewBackendKind.Vulkan => new VulkanPreviewDevice(new VulkanContextOptions(
                 ForceSoftware: Request.ForceSoftware, PreferredAdapterLuid: Request.AdapterLuid)),
             _ => Scene3DVisualCaptureService.CreateHeadlessDevice(Request.Backend, Request.ForceSoftware)
@@ -233,6 +239,7 @@ public static partial class VisualPerformanceBenchmark
             long luid = device switch
             {
                 D3D11PreviewDevice d3d => d3d.AdapterLuid,
+                D3D12PreviewDevice dx12 => dx12.AdapterLuid,
                 VulkanPreviewDevice vk when vk.ZeroCopyCapabilities.DeviceLuidValid => vk.ZeroCopyCapabilities.DeviceLuid,
                 OpenGlPreviewDevice gl => gl.ContextCapabilities.AdapterLuid,
                 _ => budget.AdapterLuid
@@ -241,7 +248,8 @@ public static partial class VisualPerformanceBenchmark
             {
                 device.BackendKind, device.BackendName, budget.AdapterName, adapterLuid = luid,
                 device.Capabilities.IsSoftwareRenderer, budget.Architecture, budget.BudgetSource,
-                dxgiDriverVersion = (device as D3D11PreviewDevice)?.QueryDriverVersion(),
+                dxgiDriverVersion = device is D3D12PreviewDevice dx ? (object)dx.DriverVersion : (device as D3D11PreviewDevice)?.QueryDriverVersion(),
+                direct3D12 = (device as D3D12PreviewDevice)?.Hardware,
                 openGl = (device as OpenGlPreviewDevice)?.ContextCapabilities.Profile,
                 vulkan = (device as VulkanPreviewDevice)?.ContextCapabilities
             };
@@ -301,6 +309,7 @@ public static partial class VisualPerformanceBenchmark
         internal long StartFrame()
         {
             _allocationStart = GC.GetAllocatedBytesForCurrentThread();
+            _processAllocationStart = GC.GetTotalAllocatedBytes();
             return Stopwatch.GetTimestamp();
         }
 
@@ -311,6 +320,7 @@ public static partial class VisualPerformanceBenchmark
             double elapsed = Stopwatch.GetElapsedTime(_started, end).TotalMilliseconds;
             double wall = Stopwatch.GetElapsedTime(start, end).TotalMilliseconds;
             long allocation = GC.GetAllocatedBytesForCurrentThread() - _allocationStart;
+            long processAllocation = GC.GetTotalAllocatedBytes() - _processAllocationStart;
             _firstRenderMs ??= elapsed;
             bool validPixels = frame.Width == Request.Width && frame.Height == Request.Height &&
                 frame.RgbaPixels.LongLength == (long)Request.Width * Request.Height * 4;
@@ -360,6 +370,16 @@ public static partial class VisualPerformanceBenchmark
                 renderer.LastFramePreparationMilliseconds, renderer.LastFrameDrawMilliseconds,
                 renderer.LastFramePostProcessingMilliseconds, renderer.LastFrameFinalCopyMilliseconds,
                 gpuSampleMs = gpuMs, gpu, allocatedThreadBytes = allocation, workingSet = ram,
+                allocatedProcessBytes = processAllocation, gc0 = GC.CollectionCount(0), gc1 = GC.CollectionCount(1), gc2 = GC.CollectionCount(2),
+                direct3D12 = device is D3D12PreviewDevice dx ? new
+                {
+                    dx.Generation, dx.LastSubmission, dx.PipelineCreations, dx.PipelineHits, dx.PipelineLibraryHits,
+                    dx.PipelineCreationMilliseconds, dx.PipelineLibraryMilliseconds,
+                    dx.DynamicUploadCreations, dx.DynamicUploadReuses, dx.ReturnedUploadBytes,
+                    dx.PoolDynamicBuffers, dx.TrimUploadPages, dx.PressureReclaimedBytes, dx.GpuClearBytes,
+                    dx.PassStateCalls, dx.PassStateReuses, dx.DescriptorReuses, dx.EnhancedBarrierCount, dx.EnhancedBarrierGroups,
+                    dx.DescriptorWrites, dx.DescriptorHeapSwitches, dx.RootChanges
+                } : null,
                 deviceBytes = tracked, driverLocalBytes = driver, eligible = _expected.Count, reported = reported.Count,
                 missing, coverageId = _changes, renderer.LastFrameDrawCallCount, renderer.LastFrameInstancedDrawCallCount,
                 renderer.LastFrameInstancedInstanceCount, renderer.LastFrameCbRingMapCount, renderer.LastFrameMdiDrawCount,
@@ -386,6 +406,7 @@ public static partial class VisualPerformanceBenchmark
             _snapshots[phase] = new
             {
                 logical = PreviewMemoryMetrics.CaptureDetailed(device), budget = device.QueryMemoryBudget(),
+                placement = device is D3D12PreviewDevice dx ? (GpuFragmentationMetrics?)dx.QueryFragmentationMetrics() : null,
                 openGlResources = (device as OpenGlPreviewDevice)?.CaptureResourceActivity(),
                 openGlTransfers = (device as OpenGlPreviewDevice)?.TransferMetrics,
                 stats = vk?.Stats, heaps = vk?.QueryHeapMetrics(), events = vk?.CaptureMemoryHistory()

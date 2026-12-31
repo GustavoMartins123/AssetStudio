@@ -131,7 +131,10 @@ public sealed class ScenePoseParityTests(ITestOutputHelper output)
         {
             var cases = new TheoryData<ShaderPreviewBackendKind>();
             if (OperatingSystem.IsWindows())
+            {
                 cases.Add(ShaderPreviewBackendKind.Direct3D11);
+                cases.Add(ShaderPreviewBackendKind.Direct3D12);
+            }
             cases.Add(ShaderPreviewBackendKind.Vulkan);
             cases.Add(ShaderPreviewBackendKind.OpenGL);
             return cases;

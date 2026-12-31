@@ -166,6 +166,8 @@ public static class GraphicsCompatibilityMatrixBuilder
         var urpRefs = unityRefs.Where(r => r.Contains("Urp", StringComparison.OrdinalIgnoreCase)).ToArray();
         bool multiBackend = hostBackends.Length >= 2;
         bool hasD3D11 = hostBackends.Any(b => b.Contains("Direct3D11", StringComparison.OrdinalIgnoreCase));
+        var direct12 = hostBackends.Where(b => b.Contains("Direct3D12", StringComparison.OrdinalIgnoreCase) ||
+            b.Contains("Direct3D 12", StringComparison.OrdinalIgnoreCase)).ToArray();
         bool hasVulkan = hostBackends.Any(b => b.Contains("Vulkan", StringComparison.OrdinalIgnoreCase));
         bool hasOpenGl = hostBackends.Any(b => b.Contains("OpenGL", StringComparison.OrdinalIgnoreCase));
 
@@ -198,7 +200,13 @@ public static class GraphicsCompatibilityMatrixBuilder
             new(GraphicsCompatibilityDimension.Shader, "Original Native DXBC (SM 4.0 / 5.0)", multiBackend ? GraphicsCompatibilityStatus.ConsistentAcrossBackends : GraphicsCompatibilityStatus.ValidatedStructurally, hostBackends, unityRefs, "Executed directly on Direct3D 11 and translated cleanly to SPIR-V (Vulkan) and GLSL (OpenGL)."),
             new(GraphicsCompatibilityDimension.Shader, "DXBC -> SPIR-V Translator", hasVulkan ? GraphicsCompatibilityStatus.ConsistentAcrossBackends : GraphicsCompatibilityStatus.ValidatedStructurally, hasVulkan ? ["Direct3D11", "Vulkan"] : [], [], "All builtin and fixture shaders pass real spirv-val and render numerically equivalent frames against D3D11."),
             new(GraphicsCompatibilityDimension.Shader, "DXBC -> GLSL Translator", hasOpenGl ? GraphicsCompatibilityStatus.ConsistentAcrossBackends : GraphicsCompatibilityStatus.ValidatedStructurally, hasOpenGl ? ["Direct3D11", "OpenGL"] : [], [], "Translates VS/PS/CS/GS/HS/DS stages with parity against D3D11 and Vulkan on live OpenGL GPU."),
-            new(GraphicsCompatibilityDimension.Shader, "DXIL SM 6.x", GraphicsCompatibilityStatus.PartiallySupported, hostBackends, [], "DXIL container parsing, reflection, fuzzing, and DXBC/compute diagnostics implemented; native SM6 execution depends on DXC/D3D12 runtime.", "Full D3D12 SM6 execution remains outside D3D11/Vulkan DXBC pipeline."),
+            new(GraphicsCompatibilityDimension.Backend, "Direct3D 12", direct12.Length > 0
+                ? GraphicsCompatibilityStatus.PartiallySupported : GraphicsCompatibilityStatus.Unverified,
+                direct12, [], "Explicit Windows selection. Graphics and compute use native command lists. Viewport frames use asynchronous readback.",
+                "Device verification alone does not establish image parity or accelerated presentation."),
+            new(GraphicsCompatibilityDimension.Shader, "DXIL SM 6.x", GraphicsCompatibilityStatus.PartiallySupported, direct12, [],
+                "Native Direct3D 12 programs use compatible original bytecode. Compiling generated HLSL requires DXC.",
+                "Shader model, reflection, bindings and pipeline creation must be verified for each program."),
             new(GraphicsCompatibilityDimension.Shader, "Compute Shaders", multiBackend ? GraphicsCompatibilityStatus.ConsistentAcrossBackends : GraphicsCompatibilityStatus.ValidatedStructurally, hostBackends, [], "Compute kernels (Hi-Z, culling, volumetric fog, auto-exposure, SSR, skinning) verified across D3D11, Vulkan, and OpenGL."),
             new(GraphicsCompatibilityDimension.Shader, "Tessellation (Hull / Domain)", GraphicsCompatibilityStatus.PartiallySupported, hostBackends, [], "TCS ControlBarrier SPIR-V emission passes spirv-val; D3D11 HS/DS execution verified on fixture shaders.", "Complex vendor-specific tessellation domains require shader-specific binding validation."),
 
