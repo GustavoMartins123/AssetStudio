@@ -67,10 +67,21 @@ public sealed class MaterialGpuAndPreviewParityTests(ITestOutputHelper output)
         Assert.True(vsProg.Instructions.Count > 0);
     }
 
+    public static TheoryData<ShaderPreviewBackendKind> MaterialBackends
+    {
+        get
+        {
+            var cases = new TheoryData<ShaderPreviewBackendKind>();
+            if (OperatingSystem.IsWindows())
+                cases.Add(ShaderPreviewBackendKind.Direct3D11);
+            cases.Add(ShaderPreviewBackendKind.Vulkan);
+            cases.Add(ShaderPreviewBackendKind.OpenGL);
+            return cases;
+        }
+    }
+
     [Theory]
-    [InlineData(ShaderPreviewBackendKind.Direct3D11)]
-    [InlineData(ShaderPreviewBackendKind.Vulkan)]
-    [InlineData(ShaderPreviewBackendKind.OpenGL)]
+    [MemberData(nameof(MaterialBackends))]
     public void ExtendedFallbackPbr_AllMaterialFeatures_ProduceVisibleGpuChanges(ShaderPreviewBackendKind backend)
     {
         AssertBackendAvailable(backend);
@@ -262,9 +273,8 @@ public sealed class MaterialGpuAndPreviewParityTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void ExtendedFallbackPbr_CrossBackendParity_D3D11VulkanOpenGl_MatchesClosely()
+    public void ExtendedFallbackPbr_CrossBackendParity_MatchesClosely()
     {
-        AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
         AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
         AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
 
@@ -323,17 +333,21 @@ public sealed class MaterialGpuAndPreviewParityTests(ITestOutputHelper output)
                 return frame.RgbaPixels;
             }
 
-            var d3d = RenderOn(ShaderPreviewBackendKind.Direct3D11);
             var vk = RenderOn(ShaderPreviewBackendKind.Vulkan);
             var gl = RenderOn(ShaderPreviewBackendKind.OpenGL);
 
-            double maeD3dVk = ComputeMaeRgb(d3d, vk);
-            double maeD3dGl = ComputeMaeRgb(d3d, gl);
+            if (OperatingSystem.IsWindows())
+            {
+                AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+                var d3d = RenderOn(ShaderPreviewBackendKind.Direct3D11);
+                double maeD3dVk = ComputeMaeRgb(d3d, vk);
+                double maeD3dGl = ComputeMaeRgb(d3d, gl);
+                _output.WriteLine($"Extended PBR parity MAE (0..255): D3D11-VK={maeD3dVk:F3}, D3D11-GL={maeD3dGl:F3}");
+                Assert.True(maeD3dVk <= 4.0, $"D3D11 vs Vulkan MAE too high: {maeD3dVk:F3}");
+                Assert.True(maeD3dGl <= 6.0, $"D3D11 vs OpenGL MAE too high: {maeD3dGl:F3}");
+            }
             double maeVkGl = ComputeMaeRgb(vk, gl);
-            _output.WriteLine($"Extended PBR parity MAE (0..255): D3D11-VK={maeD3dVk:F3}, D3D11-GL={maeD3dGl:F3}, VK-GL={maeVkGl:F3}");
-
-            Assert.True(maeD3dVk <= 4.0, $"D3D11 vs Vulkan MAE too high: {maeD3dVk:F3}");
-            Assert.True(maeD3dGl <= 6.0, $"D3D11 vs OpenGL MAE too high: {maeD3dGl:F3}");
+            _output.WriteLine($"Extended PBR parity MAE (0..255): VK-GL={maeVkGl:F3}");
             Assert.True(maeVkGl <= 6.0, $"Vulkan vs OpenGL MAE too high: {maeVkGl:F3}");
             Assert.Empty(errors);
         }
@@ -344,9 +358,10 @@ public sealed class MaterialGpuAndPreviewParityTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void ExtendedFallbackPbr_VulkanMdiBatch_MatchesDirect3D11Output()
+    public void ExtendedFallbackPbr_VulkanMdiBatch_MatchesReferenceOutput()
     {
-        AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+        var referenceBackend = OperatingSystem.IsWindows() ? ShaderPreviewBackendKind.Direct3D11 : ShaderPreviewBackendKind.OpenGL;
+        AssertBackendAvailable(referenceBackend);
         AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
 
         const int size = 64;
@@ -408,9 +423,9 @@ public sealed class MaterialGpuAndPreviewParityTests(ITestOutputHelper output)
             return frame.RgbaPixels;
         }
 
-        double mae = ComputeMaeRgb(RenderScene(ShaderPreviewBackendKind.Direct3D11), RenderScene(ShaderPreviewBackendKind.Vulkan));
-        _output.WriteLine($"Vulkan MDI mixed standard+extended vs D3D11 MAE = {mae:F3}");
-        Assert.True(mae <= 4.0, $"Expected Vulkan MDI mixed batch to match D3D11 closely, got MAE={mae:F3}.");
+        double mae = ComputeMaeRgb(RenderScene(referenceBackend), RenderScene(ShaderPreviewBackendKind.Vulkan));
+        _output.WriteLine($"Vulkan MDI mixed standard+extended vs {referenceBackend} MAE = {mae:F3}");
+        Assert.True(mae <= 4.0, $"Expected Vulkan MDI mixed batch to match {referenceBackend} closely, got MAE={mae:F3}.");
     }
 
     private static void ValidateSpirV(byte[] spirv, uint maxSpirVVersion, string targetEnv, string label)
@@ -448,13 +463,7 @@ public sealed class MaterialGpuAndPreviewParityTests(ITestOutputHelper output)
     }
 
     private static IShaderPreviewDevice CreateDevice(ShaderPreviewBackendKind backend) =>
-        backend switch
-        {
-            ShaderPreviewBackendKind.Direct3D11 => new D3D11PreviewDevice(),
-            ShaderPreviewBackendKind.Vulkan => new VulkanPreviewDevice(forceSoftware: false),
-            ShaderPreviewBackendKind.OpenGL => new OpenGlPreviewDevice(forceSoftware: false),
-            _ => throw new ArgumentOutOfRangeException(nameof(backend), backend, null)
-        };
+        GraphicsTestProfile.CreateDevice(backend);
 
     private static (NumericsMatrix4x4 View, NumericsMatrix4x4 Proj, NumericsVector3 Eye) BuildCamera(
         NumericsVector3 position,

@@ -1070,6 +1070,12 @@ public sealed class Scene3DMassiveStreamingTests
     [Fact]
     public void D3D11PreviewDevice_SetSampler_DefaultHandle_BindsNullWithoutThrowing()
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.False(D3D11PreviewDevice.IsSupportedOnCurrentHost());
+            Assert.Throws<PlatformNotSupportedException>(() => new D3D11PreviewDevice());
+            return;
+        }
         Assert.True(D3D11PreviewDevice.IsSupportedOnCurrentHost());
         using var device = new D3D11PreviewDevice();
         using (device.EnterContextScope())

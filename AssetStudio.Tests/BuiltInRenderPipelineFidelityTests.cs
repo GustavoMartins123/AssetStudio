@@ -35,6 +35,10 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
 
+    private static ShaderPreviewBackendKind SceneBackend => OperatingSystem.IsWindows()
+        ? ShaderPreviewBackendKind.Direct3D11
+        : ShaderPreviewBackendKind.Vulkan;
+
     private static ShaderPreviewBackendKind[] GetRequiredAndAvailableBackends()
     {
         var backends = new List<ShaderPreviewBackendKind>();
@@ -488,7 +492,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
 
         var camTexScene = BuildCameraTextureSamplingBuiltInMaterial();
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4f);
-        using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(ShaderPreviewBackendKind.Direct3D11);
+        using var device = GraphicsTestProfile.CreateDevice(SceneBackend);
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMaterial(1, camTexScene);
         AddUnitQuadMesh(renderer, 1);
@@ -618,7 +622,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
 
         foreach (var backend in GetRequiredAndAvailableBackends())
         {
-            using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+            using var device = GraphicsTestProfile.CreateDevice(backend);
             using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             renderer.AddMaterial(1, opaqueMat);
             renderer.AddMaterial(2, transparentMat);
@@ -703,7 +707,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
 
         foreach (var backend in GetRequiredAndAvailableBackends())
         {
-            using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+            using var device = GraphicsTestProfile.CreateDevice(backend);
             using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             renderer.AddMaterial(1, mat);
             AddUnitQuadMesh(renderer, 1);
@@ -747,7 +751,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
             new(1, 2, 1, NumericsMatrix4x4.CreateScale(1.4f, 2f, 1f) * NumericsMatrix4x4.CreateTranslation(-1.5f, 0f, 2.2f), 3.8f, CastShadows: Renderer.ShadowCastingModeShadowsOnly, ReceiveShadows: 0)
         ];
 
-        using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(ShaderPreviewBackendKind.Direct3D11);
+        using var device = GraphicsTestProfile.CreateDevice(SceneBackend);
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMaterial(1, receiverMat);
         renderer.AddMaterial(2, casterMat);
@@ -760,7 +764,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
         var litPx = ReadPixel(pixels, size, litX, litY);
 
         Assert.True(litPx.R > shadowPx.R + 60, $"Expected SHADOWS_SCREEN lit region ({litPx}) brighter than shadowed region ({shadowPx}).");
-        _output.WriteLine($"[D3D11] Built-in Linear SHADOWS_SCREEN OK: lit={litPx}, shadowed={shadowPx}");
+        _output.WriteLine($"[{device.BackendKind}] Built-in Linear SHADOWS_SCREEN OK: lit={litPx}, shadowed={shadowPx}");
     }
 
     [Fact]
@@ -777,7 +781,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
             EnableGpuOcclusionCulling = false
         };
 
-        using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(ShaderPreviewBackendKind.Direct3D11);
+        using var device = GraphicsTestProfile.CreateDevice(SceneBackend);
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         AddUnitQuadMesh(renderer, 1);
 
@@ -866,7 +870,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
             Scene3DSceneBuilder.ComputeEffectiveLighting([darkSun], true, darkAmbientEnv, eye), near, far).RgbaPixels.ToArray();
         var ldrPx = ReadPixel(ldrPixels, size, size / 2, size / 2);
         Assert.True(ldrPx.R > 160 && ldrPx.B > ldrPx.R && ldrPx.R > ldrPx.G, $"Expected LDR log-encoded _GBuffer3 decode near (0.8, 0.2, 1.2), got {ldrPx}.");
-        _output.WriteLine($"[D3D11] Built-in Deferred OK: occFull={occFull}, occDark={occDark}, spec={specHigh}, matte={specMatte}, ptL={leftLit}, ptR={rightDark}, near={nearPx}, far={farPx}, ldrLog={ldrPx}");
+        _output.WriteLine($"[{device.BackendKind}] Built-in Deferred OK: occFull={occFull}, occDark={occDark}, spec={specHigh}, matte={specMatte}, ptL={leftLit}, ptR={rightDark}, near={nearPx}, far={farPx}, ldrLog={ldrPx}");
     }
 
     [Fact]
@@ -896,7 +900,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
             EnableGpuOcclusionCulling = false
         };
 
-        using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(ShaderPreviewBackendKind.Direct3D11);
+        using var device = GraphicsTestProfile.CreateDevice(SceneBackend);
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         AddUnitQuadMesh(renderer, 1);
 
@@ -982,7 +986,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
             view, projection, eye, size, size, 0f, CancellationToken.None, options, lighting, near, far).RgbaPixels.ToArray(), size, size / 2, size / 2);
         Assert.True(maskPx.R > 200 && maskPx.G == bg.G && maskPx.B == bg.B, $"Expected ColorMask=1 to write red only; bg={bg}, mask={maskPx}.");
 
-        _output.WriteLine($"[D3D11] FallbackPbr OK: rgbmHalf={rgbmHalfPx}, rgbmFull={rgbmFullPx}, dldrHalf={dldrHalfPx}, add={addPx}, mul={mulPx}, mask={maskPx}");
+        _output.WriteLine($"[{device.BackendKind}] FallbackPbr OK: rgbmHalf={rgbmHalfPx}, rgbmFull={rgbmFullPx}, dldrHalf={dldrHalfPx}, add={addPx}, mul={mulPx}, mask={maskPx}");
     }
 
     [Fact]
@@ -1050,7 +1054,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
         var solidClearLighting = lighting with { Camera = skyboxCam with { ClearFlags = Scene3DCameraInfo.ClearFlagsSolidColor } };
         var skyboxLighting = lighting with { Camera = skyboxCam };
 
-        using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(ShaderPreviewBackendKind.Direct3D11);
+        using var device = GraphicsTestProfile.CreateDevice(SceneBackend);
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.SetSkyboxMaterial(skyScene);
         var skyOffPx = ReadPixel(renderer.Render([], view, projection, eye, size, size, 0f, CancellationToken.None, options with { EnableSkybox = false }, solidClearLighting, near, far).RgbaPixels.ToArray(), size, size / 2, size / 2);
@@ -1083,7 +1087,7 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
                 bundlePath,
                 new VisualCaptureRequest(
                     Backend: backend,
-                    ForceSoftware: false,
+                    ForceSoftware: GraphicsTestProfile.Software,
                     Width: 320,
                     Height: 180,
                     Camera: metadata!.CameraSettings,

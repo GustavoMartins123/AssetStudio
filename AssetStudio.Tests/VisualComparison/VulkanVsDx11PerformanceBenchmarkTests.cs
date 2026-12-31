@@ -14,13 +14,14 @@ namespace AssetStudio.Tests.VisualComparison;
 public sealed class VulkanVsDx11PerformanceBenchmarkTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
+    private static bool ForceSoftware => GraphicsTestProfile.Software;
 
     [Fact]
     [Trait("Category", "VisualRegression")]
     public void HighDrawCountScene_RendersWithParityAndCleanVramReset_AcrossDx11AndVulkan()
     {
-        bool hasD3D11 = OperatingSystem.IsWindows() && Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
-        bool hasVulkan = Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan);
+        bool hasD3D11 = OperatingSystem.IsWindows() && Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11, ForceSoftware);
+        bool hasVulkan = Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan, ForceSoftware);
         if (OperatingSystem.IsWindows())
         {
             Assert.True(hasD3D11, "Direct3D 11 backend must be available on Windows.");
@@ -28,6 +29,7 @@ public sealed class VulkanVsDx11PerformanceBenchmarkTests(ITestOutputHelper outp
         Assert.True(hasVulkan, "Vulkan backend must be available for Vulkan vs DX11 benchmark verification.");
 
         var opts = new HighDrawSceneBenchmarkOptions(
+            ForceSoftware: ForceSoftware,
             Width: 640,
             Height: 360,
             DrawCount: 512,
@@ -64,8 +66,8 @@ public sealed class VulkanVsDx11PerformanceBenchmarkTests(ITestOutputHelper outp
     [Trait("Category", "VisualRegression")]
     public void UnityVisualReferenceBundles_RenderAndCompareDx11VsVulkan_WithShaderRouteTelemetry()
     {
-        bool hasD3D11 = OperatingSystem.IsWindows() && Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
-        bool hasVulkan = Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan);
+        bool hasD3D11 = OperatingSystem.IsWindows() && Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11, ForceSoftware);
+        bool hasVulkan = Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan, ForceSoftware);
         if (OperatingSystem.IsWindows())
         {
             Assert.True(hasD3D11, "Direct3D 11 backend must be available on Windows.");
@@ -88,6 +90,7 @@ public sealed class VulkanVsDx11PerformanceBenchmarkTests(ITestOutputHelper outp
                 ?? throw new InvalidDataException($"Failed to read metadata for '{entry.ReferenceId}'.");
 
             var opts = new UnitySceneBenchmarkOptions(
+                ForceSoftware: ForceSoftware,
                 Width: metadata.Resolution.Width,
                 Height: metadata.Resolution.Height,
                 Camera: metadata.CameraSettings,
@@ -135,7 +138,7 @@ public sealed class VulkanVsDx11PerformanceBenchmarkTests(ITestOutputHelper outp
         var c = m.Core;
         var routes = m.ShaderRoutes;
         _output.WriteLine(
-            $"[{label}] {c.Width}x{c.Height} TTFF={c.TimeToFirstFrameMs:F2}ms Prep={c.ShaderPreparationMs:F2}ms " +
+            $"[{label}] software={c.IsSoftwareBackend} {c.Width}x{c.Height} TTFF={c.TimeToFirstFrameMs:F2}ms Prep={c.ShaderPreparationMs:F2}ms " +
             $"CPU={c.CpuFrameMeanMs:F3}ms (Med={c.CpuFrameMedianMs:F3}ms P99/Med={m.P99ToMedianRatio:F2}) " +
             $"GPU={(c.GpuFrameMeanMs.HasValue ? $"{c.GpuFrameMeanMs.Value:F3}ms" : "N/A")} FPS={c.SteadyStateFps:F1} " +
             $"Draws={c.DrawCallsPerFrame} Inst={c.InstancedDrawCallsPerFrame} MDI={m.MdiCallsPerFrame}({m.MdiDrawsPerFrame}d/{m.MdiCommandsPerFrame}c) " +
@@ -149,6 +152,7 @@ public sealed class VulkanVsDx11PerformanceBenchmarkTests(ITestOutputHelper outp
     private static void AssertMeasurementHealthy(ExtendedVisualPerformanceMeasurement m, int expectedFrames)
     {
         var c = m.Core;
+        Assert.Equal(ForceSoftware, c.IsSoftwareBackend);
         Assert.Equal(expectedFrames, c.SampleCount);
         Assert.True(c.TimeToFirstFrameMs > 0.0 && double.IsFinite(c.TimeToFirstFrameMs));
         Assert.True(c.CpuFrameMeanMs > 0.0 && double.IsFinite(c.CpuFrameMeanMs));

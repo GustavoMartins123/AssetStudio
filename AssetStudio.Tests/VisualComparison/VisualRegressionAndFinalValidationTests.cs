@@ -1217,31 +1217,10 @@ public sealed class VisualRegressionAndFinalValidationTests(ITestOutputHelper ou
         ?? throw new InvalidDataException($"Failed to deserialize VisualReferenceMetadata from '{path}'.");
 
     private static BackendSelection ResolvePreferredBackend() =>
-        EnumerateAvailableBackends()[0];
+        new(GraphicsTestProfile.RequiredBackends().First(), GraphicsTestProfile.Software);
 
-    private static List<BackendSelection> EnumerateAvailableBackends()
-    {
-        var list = new List<BackendSelection>();
-        var seen = new HashSet<ShaderPreviewBackendKind>();
-        foreach (var kind in new[] { ShaderPreviewBackendKind.Direct3D11, ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.OpenGL })
-        {
-            if (Scene3DVisualCaptureService.IsBackendAvailable(kind, forceSoftware: false))
-            {
-                list.Add(new BackendSelection(kind, false));
-                seen.Add(kind);
-            }
-        }
-        if (list.Count == 0)
-        {
-            foreach (var kind in new[] { ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.OpenGL })
-            {
-                if (!seen.Contains(kind) && Scene3DVisualCaptureService.IsBackendAvailable(kind, forceSoftware: true))
-                {
-                    list.Add(new BackendSelection(kind, true));
-                    seen.Add(kind);
-                }
-            }
-        }
-        return list;
-    }
+    private static List<BackendSelection> EnumerateAvailableBackends() =>
+        GraphicsTestProfile.RequiredBackends()
+            .Select(kind => new BackendSelection(kind, GraphicsTestProfile.Software))
+            .ToList();
 }

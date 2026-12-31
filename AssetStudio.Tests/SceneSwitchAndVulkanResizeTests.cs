@@ -766,7 +766,12 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
         {
             if (!device.Capabilities.SupportsZeroCopyPresentation)
             {
-                _output.WriteLine($"Skipping zero-copy resize test: {device.ZeroCopyCapabilities.UnavailableReason}");
+                using var unsupported = new VulkanZeroCopyPresentRing(device);
+                Assert.False(string.IsNullOrWhiteSpace(device.ZeroCopyCapabilities.UnavailableReason));
+                Assert.Throws<PlatformNotSupportedException>(() =>
+                    unsupported.EnsureSize(128, 72, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: false));
+                Assert.Equal(0, unsupported.PendingFrameCount);
+                Assert.Equal(0, unsupported.RetiredSlotCount);
                 return;
             }
 
@@ -787,11 +792,15 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
             Assert.Equal(2, ring.PendingFrameCount);
             Assert.Equal(0, ring.RetiredSlotCount);
 
-            // Resize to 192x108 while f1 and f2 are STILL in flight:
-            // Must NOT throw VulkanPresentBusyException and must incur ZERO synchronous GPU waits!
+            // Measure resize separately from the producer fence required by consumers without semaphores.
             device.ResetStats();
-            var f3 = RenderIntoRing(192, 108, new NVector4(0f, 0f, 1f, 1f));
+            ring.EnsureSize(192, 108, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: false);
+            var resized = ring.AcquireNextWriteSlot(out int resizedIndex);
+            device.ClearColor(resized, new NVector4(0f, 0f, 1f, 1f));
             Assert.Equal(0, device.Stats.GpuWaits);
+            var f3 = ring.EndFrameAndBuildPacket(resizedIndex);
+            Assert.Equal(device.Capabilities.SupportsZeroCopyExternalSemaphores, f3.UsesExternalSemaphores);
+            Assert.Equal(f3.UsesExternalSemaphores ? 0L : 1L, device.Stats.GpuWaits);
             Assert.Equal(192, f3.Width);
             Assert.Equal(108, f3.Height);
             Assert.NotEqual(f1.GenerationId, f3.GenerationId);

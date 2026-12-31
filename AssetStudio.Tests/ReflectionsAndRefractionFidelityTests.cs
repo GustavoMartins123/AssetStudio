@@ -6,7 +6,6 @@ using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
@@ -16,6 +15,7 @@ using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Avalonia.Services.VisualComparison;
 using AssetStudio.Models;
 using Xunit;
+using static AssetStudio.Tests.ShaderTranslationDxbcFixtures;
 using Xunit.Abstractions;
 using Mat4 = System.Numerics.Matrix4x4;
 using Quat = System.Numerics.Quaternion;
@@ -29,20 +29,6 @@ namespace AssetStudio.Tests;
 public sealed class ReflectionsAndRefractionFidelityTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
-
-    [DllImport("d3dcompiler_47.dll", CallingConvention = CallingConvention.Winapi, ExactSpelling = true)]
-    private static extern int D3DCompile(
-        byte[] pSrcData,
-        nuint srcDataSize,
-        nint pSourceName,
-        nint pDefines,
-        nint pInclude,
-        [MarshalAs(UnmanagedType.LPStr)] string pEntrypoint,
-        [MarshalAs(UnmanagedType.LPStr)] string pTarget,
-        uint flags1,
-        uint flags2,
-        out nint ppCode,
-        out nint ppErrorMsgs);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ProbeFilterCb
@@ -173,63 +159,6 @@ public sealed class ReflectionsAndRefractionFidelityTests(ITestOutputHelper outp
         byte[] bytes = new byte[checked((int)stream.Length)];
         stream.ReadExactly(bytes);
         return bytes;
-    }
-
-    private static byte[] CompileHlsl(string source, string entryPoint, string target)
-    {
-        Assert.True(OperatingSystem.IsWindows(), "Runtime HLSL compilation via d3dcompiler_47 requires Windows.");
-        byte[] srcBytes = Encoding.UTF8.GetBytes(source);
-        int hr = D3DCompile(srcBytes, (nuint)srcBytes.Length, 0, 0, 0, entryPoint, target, 0u, 0u, out nint codeBlob, out nint errBlob);
-        try
-        {
-            if (hr < 0 || codeBlob == 0)
-            {
-                string err = errBlob != 0 ? ReadD3DBlobString(errBlob) : $"HRESULT 0x{hr:X8}";
-                throw new InvalidOperationException($"D3DCompile({entryPoint}, {target}) failed: {err}");
-            }
-
-            nint vtable = Marshal.ReadIntPtr(codeBlob);
-            var getPtrFn = Marshal.GetDelegateForFunctionPointer<GetBufferPointerDelegate>(Marshal.ReadIntPtr(vtable, 3 * IntPtr.Size));
-            var getSizeFn = Marshal.GetDelegateForFunctionPointer<GetBufferSizeDelegate>(Marshal.ReadIntPtr(vtable, 4 * IntPtr.Size));
-            nint ptr = getPtrFn(codeBlob);
-            int size = checked((int)getSizeFn(codeBlob));
-            byte[] result = new byte[size];
-            Marshal.Copy(ptr, result, 0, size);
-            return result;
-        }
-        finally
-        {
-            ReleaseCom(errBlob);
-            ReleaseCom(codeBlob);
-        }
-    }
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate nint GetBufferPointerDelegate(nint thisPtr);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate nuint GetBufferSizeDelegate(nint thisPtr);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate uint ReleaseDelegate(nint thisPtr);
-
-    private static void ReleaseCom(nint ptr)
-    {
-        if (ptr == 0) return;
-        nint vtable = Marshal.ReadIntPtr(ptr);
-        var release = Marshal.GetDelegateForFunctionPointer<ReleaseDelegate>(Marshal.ReadIntPtr(vtable, 2 * IntPtr.Size));
-        release(ptr);
-    }
-
-    private static string ReadD3DBlobString(nint blob)
-    {
-        nint vtable = Marshal.ReadIntPtr(blob);
-        var getPtrFn = Marshal.GetDelegateForFunctionPointer<GetBufferPointerDelegate>(Marshal.ReadIntPtr(vtable, 3 * IntPtr.Size));
-        var getSizeFn = Marshal.GetDelegateForFunctionPointer<GetBufferSizeDelegate>(Marshal.ReadIntPtr(vtable, 4 * IntPtr.Size));
-        nint ptr = getPtrFn(blob);
-        int size = checked((int)getSizeFn(blob));
-        if (ptr == 0 || size <= 0) return string.Empty;
-        return Marshal.PtrToStringAnsi(ptr, size)?.TrimEnd('\0') ?? string.Empty;
     }
 
     private static GpuGraphicsPipelineHandle CreateFullscreenPipeline(
@@ -661,9 +590,9 @@ public sealed class ReflectionsAndRefractionFidelityTests(ITestOutputHelper outp
             }
             """;
 
-        byte[] cubePs = CompileHlsl(sampleCubeHlsl, "main", "ps_5_0");
-        byte[] cubeArrayPs = CompileHlsl(sampleCubeArrayHlsl, "main", "ps_5_0");
-        byte[] tex2DArrayPs = CompileHlsl(sample2DArrayHlsl, "main", "ps_5_0");
+        byte[] cubePs = GetDxbc(sampleCubeHlsl, "main", "ps_5_0");
+        byte[] cubeArrayPs = GetDxbc(sampleCubeArrayHlsl, "main", "ps_5_0");
+        byte[] tex2DArrayPs = GetDxbc(sample2DArrayHlsl, "main", "ps_5_0");
 
         Vec4[] faceColors =
         [
@@ -842,9 +771,9 @@ public sealed class ReflectionsAndRefractionFidelityTests(ITestOutputHelper outp
             }
             """;
 
-        byte[] vsDxbc = CompileHlsl(vsHlsl, "main", "vs_5_0");
-        byte[] psDxbc = CompileHlsl(psHlsl, "main", "ps_5_0");
-        byte[] csDxbc = CompileHlsl(csHlsl, "main", "cs_5_0");
+        byte[] vsDxbc = GetDxbc(vsHlsl, "main", "vs_5_0");
+        byte[] psDxbc = GetDxbc(psHlsl, "main", "ps_5_0");
+        byte[] csDxbc = GetDxbc(csHlsl, "main", "cs_5_0");
 
         var gfx = DxbcToGlslTranslator.TranslateGraphics(new DxbcGraphicsTranslationRequest(vsDxbc, psDxbc, GlslTargetProfile.OpenGl45Core));
         Assert.Contains("samplerCubeArrayShadow", gfx.Vertex.GlslSource, StringComparison.Ordinal);

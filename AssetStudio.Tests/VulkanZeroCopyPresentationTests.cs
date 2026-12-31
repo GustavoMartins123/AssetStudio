@@ -24,6 +24,157 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
 
+    private static bool SoftwareProfile => GraphicsTestProfile.Software;
+
+    private static void RequireGraphicsDrivers()
+    {
+        Assert.True(VulkanPreviewDevice.IsAvailable(out string? vkReason), vkReason);
+        Assert.True(OpenGlOffscreenContext.IsAvailable(out string? glReason), glReason);
+    }
+
+    private static bool CanExport(VulkanPreviewDevice device)
+    {
+        var caps = device.ZeroCopyCapabilities;
+        if (SoftwareProfile)
+            Assert.True(device.Capabilities.IsSoftwareRenderer, device.AdapterName);
+        if (!SoftwareProfile || !OperatingSystem.IsWindows() || caps.IsSupported)
+        {
+            Assert.True(caps.IsSupported, caps.UnavailableReason);
+            return true;
+        }
+
+        Assert.Contains("llvmpipe", device.AdapterName, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("VK_KHR_external_memory_win32", caps.UnavailableReason);
+        Assert.False(device.Capabilities.SupportsZeroCopyPresentation);
+        Assert.Equal(PreviewZeroCopyHandleType.None, caps.PrimaryHandleType);
+        Assert.False(caps.SupportsExternalSemaphores);
+        using var scope = device.EnterContextScope();
+        using var ring = new VulkanZeroCopyPresentRing(device);
+        var error = Assert.Throws<PlatformNotSupportedException>(() =>
+            ring.EnsureSize(64, 64, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: false));
+        Assert.Equal(caps.UnavailableReason, error.Message);
+        Assert.False(ring.GetSlotTexture(0).IsValid);
+        Assert.Equal(0, ring.PendingFrameCount);
+        return false;
+    }
+
+    private bool CanPresentDirectly(VulkanPreviewDevice device, OpenGlOffscreenContext context, VulkanGlZeroCopyInterop interop)
+    {
+        bool export = CanExport(device);
+        if (SoftwareProfile)
+            Assert.True(context.Capabilities.IsSoftwareRenderer, context.Capabilities.Renderer);
+        if (!SoftwareProfile || !OperatingSystem.IsWindows() || interop.IsAvailable)
+        {
+            Assert.True(interop.IsAvailable, interop.UnavailableReason);
+            Assert.True(export, device.ZeroCopyCapabilities.UnavailableReason);
+            Assert.True(interop.IsCompatibleWithVulkanDevice(device.ZeroCopyCapabilities, out var mismatch), mismatch);
+            return true;
+        }
+
+        using var glScope = context.EnterScope();
+        Assert.Contains("llvmpipe", context.Capabilities.Renderer, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("GL_EXT_memory_object_win32", interop.UnavailableReason);
+        Assert.False(interop.SupportsMemoryObjectWin32);
+        int extensionCount = context.Gl.GetInteger(GlDispatchTable.GL_NUM_EXTENSIONS);
+        Assert.True(extensionCount > 0);
+        for (uint i = 0; i < extensionCount; ++i)
+            Assert.NotEqual("GL_EXT_memory_object_win32", context.Gl.GetExtensionString(i));
+        Assert.False(VulkanGlZeroCopyInterop.TryCreate(context.GetProcAddress, out var candidate, context.NativeDisplayHandle));
+        Assert.Null(candidate);
+        Assert.False(interop.IsCompatibleWithVulkanDevice(device.ZeroCopyCapabilities, out var reason));
+        Assert.Equal(interop.UnavailableReason, reason);
+
+        using var vkScope = device.EnterContextScope();
+        var before = VulkanZeroCopyHandleTracker.CaptureSnapshot();
+        var texture = device.CreateExportablePresentTexture(64, 64);
+        try
+        {
+            Assert.Equal(export, device.TryExportTextureZeroCopy(texture, out var info));
+            Assert.Equal(export, info.IsValid);
+            if (!export)
+            {
+                // Exercise rejection of an owned Win32 handle even when Vulkan cannot produce one.
+                const int bytes = 64 * 64 * 4;
+                using var mapping = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(null, bytes);
+                var handle = mapping.SafeMemoryMappedFileHandle;
+                info = new PreviewZeroCopyExportInfo(PreviewZeroCopyHandleType.VulkanOpaqueWin32,
+                    handle.DangerousGetHandle(), bytes, 64, 64, PreviewTextureFormat.Rgba8Unorm, false, true);
+                handle.SetHandleAsInvalid();
+                VulkanZeroCopyHandleTracker.RecordExported();
+            }
+            Assert.True(info.IsValid);
+            Assert.False(interop.TryImportSurface(ref info, out var surface));
+            Assert.Null(surface);
+            Assert.False(info.HasValidMemoryHandle);
+            Assert.False(info.HasReadySemaphore);
+            Assert.False(info.HasCompleteSemaphore);
+            Assert.Equal(0, interop.ImportedSurfaceCount);
+        }
+        finally
+        {
+            device.DestroyTexture(texture);
+        }
+        var after = VulkanZeroCopyHandleTracker.CaptureSnapshot();
+        Assert.Equal(before.ActiveUnclosed, after.ActiveUnclosed);
+        Assert.Equal(before.TotalTransferredToGl, after.TotalTransferredToGl);
+        _output.WriteLine($"GL import refused: {reason} Vulkan export: {export}. Testing explicit readback separately.");
+        return false;
+    }
+
+    private static unsafe byte[] PresentReadback(OpenGlOffscreenContext context, VulkanGlZeroCopyOffscreenPresenter presenter,
+        VulkanZeroCopyFramePacket packet)
+    {
+        Assert.False(packet.IsZeroCopy);
+        Assert.False(packet.UsesExternalSemaphores);
+        var rgba = Assert.IsType<byte[]>(packet.FallbackRgbaPixels);
+        Assert.Equal(checked(packet.Width * packet.Height * 4), rgba.Length);
+        Assert.Equal(rgba.LongLength, packet.GpuToCpuBytesCopiedThisFrame);
+        using var scope = context.EnterScope();
+        var gl = context.Gl;
+        uint texture = gl.GenTexture();
+        try
+        {
+            gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, texture);
+            gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)GlDispatchTable.GL_NEAREST);
+            gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_NEAREST);
+            fixed (byte* pixels = rgba)
+                gl.TexImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, (int)GlDispatchTable.GL_RGBA8, packet.Width, packet.Height,
+                    0, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_UNSIGNED_BYTE, pixels);
+            var result = presenter.BlitAndReadTopDown(texture, packet.Width, packet.Height);
+            Assert.True(rgba.AsSpan().SequenceEqual(result), "The GL framebuffer differs from the Vulkan readback.");
+            return result;
+        }
+        finally
+        {
+            gl.DeleteTexture(texture);
+        }
+    }
+
+    private static void VerifyReadbackFrames(VulkanPreviewDevice device, VulkanZeroCopyPresentRing ring,
+        OpenGlOffscreenContext context, VulkanGlZeroCopyOffscreenPresenter presenter, int width, int height, int count)
+    {
+        using var scope = device.EnterContextScope();
+        ring.EnsureSize(width, height, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: true);
+        var slots = new byte[]?[ring.SlotCount];
+        var before = ring.CaptureTelemetry();
+        for (int i = 0; i < count; ++i)
+        {
+            var target = ring.AcquireNextWriteSlot(out int index);
+            var pattern = BuildAsymmetricTestPattern(width, height, i);
+            device.UpdateTexture2D(target, pattern, rowPitch: width * 4);
+            var packet = ring.EndFrameAndBuildPacket(index);
+            Assert.False(ring.TryExportSlot(packet, out _));
+            Assert.Equal(pattern, PresentReadback(context, presenter, packet));
+            slots[index] ??= packet.FallbackRgbaPixels;
+            Assert.Same(slots[index], packet.FallbackRgbaPixels);
+        }
+        var after = ring.CaptureTelemetry();
+        Assert.Equal(0L, after.ZeroCopyFramesPresented);
+        Assert.Equal(count, after.FallbackReadbackFramesPresented - before.FallbackReadbackFramesPresented);
+        Assert.Equal((long)count * width * height * 4, after.TotalGpuToCpuBytesCopied - before.TotalGpuToCpuBytesCopied);
+        Assert.Equal(0, ring.PendingFrameCount);
+    }
+
     // -------------------------------------------------------------------------
     // 1. ABI Struct Layout & Pure-Service Architectural Hygiene
     // -------------------------------------------------------------------------
@@ -131,11 +282,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
             noGl.Dispose();
         }
 
-        if (!VulkanPreviewDevice.IsAvailable(out string? reason))
-        {
-            _output.WriteLine($"Vulkan unavailable on host ({reason}); verified offline capability gating.");
-            return;
-        }
+        Assert.True(VulkanPreviewDevice.IsAvailable(out string? reason), reason);
 
         // Default Vulkan device must report honest physical-device probe results.
         using var defaultDevice = new VulkanPreviewDevice();
@@ -151,7 +298,11 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
             $"DmaBuf={zc.SupportsDmaBufExport}, Dedicated={zc.RequiresDedicatedAllocation}, Linear={zc.UsesLinearTiling}, " +
             $"Reason={zc.UnavailableReason ?? "none"}");
 
-        if (OperatingSystem.IsWindows())
+        if (!CanExport(defaultDevice))
+        {
+            _output.WriteLine($"Vulkan export rejected on the software device: {zc.UnavailableReason}");
+        }
+        else if (OperatingSystem.IsWindows())
         {
             Assert.True(caps.SupportsZeroCopyPresentation, $"Expected Windows Vulkan external memory export on {defaultDevice.AdapterName}: {zc.UnavailableReason}");
             Assert.Equal(PreviewZeroCopyHandleType.VulkanOpaqueWin32, caps.ZeroCopyHandleType);
@@ -212,16 +363,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
     [Fact]
     public void VulkanZeroCopy_LiveGpuToGpuPresentation_MatchesReadPixelsBitExactWithZeroCpuCopies()
     {
-        if (!VulkanPreviewDevice.IsAvailable(out string? vkReason))
-        {
-            _output.WriteLine($"Skipping live GPU parity test: Vulkan unavailable ({vkReason}).");
-            return;
-        }
-        if (!OpenGlOffscreenContext.IsAvailable(out string? glReason))
-        {
-            _output.WriteLine($"Skipping live GPU parity test: OpenGL offscreen context unavailable ({glReason}).");
-            return;
-        }
+        RequireGraphicsDrivers();
 
         var handlesBefore = VulkanZeroCopyHandleTracker.CaptureSnapshot();
 
@@ -240,20 +382,18 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
 
         try
         {
-            Assert.True(glInterop.IsAvailable, $"Expected GL zero-copy interop on {glCtx.Capabilities.Renderer}: {glInterop.UnavailableReason}");
-
             using var vkDevice = new VulkanPreviewDevice(new VulkanContextOptions(PreferredAdapterLuid: preferredLuid));
-            Assert.True(vkDevice.Capabilities.SupportsZeroCopyPresentation,
-                $"Expected Vulkan zero-copy support on {vkDevice.AdapterName}: {vkDevice.ZeroCopyCapabilities.UnavailableReason}");
-            Assert.True(glInterop.IsCompatibleWithVulkanDevice(vkDevice.ZeroCopyCapabilities, out string? mismatch),
-                $"Expected Vulkan/GL device compatibility: {mismatch}");
 
             const int width = 256;
             const int height = 144;
             using var ring = new VulkanZeroCopyPresentRing(vkDevice, slotCount: 2);
             using var presenter = new VulkanGlZeroCopyOffscreenPresenter(glCtx);
 
-            using (vkDevice.EnterContextScope())
+            if (!CanPresentDirectly(vkDevice, glCtx, glInterop))
+            {
+                VerifyReadbackFrames(vkDevice, ring, glCtx, presenter, width, height, 6);
+            }
+            else using (vkDevice.EnterContextScope())
             {
                 ring.EnsureSize(width, height, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: false);
                 Assert.True(ring.IsZeroCopyActive);
@@ -341,15 +481,68 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
         Assert.Equal(handlesBefore.ActiveUnclosed, handlesAfter.ActiveUnclosed);
     }
 
+    private static async Task<bool> VerifyWorkerExportSupport()
+    {
+        if (!SoftwareProfile || !OperatingSystem.IsWindows())
+            return true;
+
+        using var device = new VulkanPreviewDevice();
+        if (CanExport(device))
+            return true;
+
+        using var worker = Scene3DShaderViewWorker.CreateForVulkan();
+        var error = await Assert.ThrowsAsync<PlatformNotSupportedException>(() =>
+            worker.ScheduleVulkanPresentRenderAsync(128, 72, static (_, _, _, _, _) =>
+                throw new InvalidOperationException("The worker rendered despite an unsupported export request.")));
+        Assert.Equal(device.ZeroCopyCapabilities.UnavailableReason, error.Message);
+        return false;
+    }
+
+    private async Task VerifyReadbackWorkerResize()
+    {
+        using var worker = Scene3DShaderViewWorker.CreateForVulkan(enableZeroCopyPresent: false);
+        var first = await Render(128, 0);
+        for (int index = 1; index < VulkanZeroCopyPresentRing.DefaultSlotCount; ++index)
+            Assert.NotSame(first.FallbackRgbaPixels, (await Render(128, index)).FallbackRgbaPixels);
+        var next = await Render(128, 4);
+        Assert.Equal(first.SlotIndex, next.SlotIndex);
+        Assert.Same(first.FallbackRgbaPixels, next.FallbackRgbaPixels);
+        Assert.True(next.FrameSequence > first.FrameSequence);
+        var resized = await Render(192, 5);
+        Assert.NotSame(next.FallbackRgbaPixels, resized.FallbackRgbaPixels);
+        Assert.True(resized.FrameSequence > next.FrameSequence);
+        foreach (var stale in new[] { first, next })
+        {
+            Assert.False((await worker.TryExportVulkanPresentSlotAsync(stale)).Success);
+            Assert.False(await worker.FlushVulkanPresentSlotForFenceConsumerAsync(stale));
+            Assert.False(await worker.NotifyVulkanPresentConsumerCompletedAsync(stale, false));
+            Assert.False(await worker.DiscardVulkanPresentFrameAsync(stale));
+        }
+        Assert.Equal(0L, worker.CapturePresentationStats().ZeroCopyFrames);
+        _output.WriteLine("Native export rejected. Verified readback slot reuse, resize and stale packet rejection.");
+
+        async Task<VulkanZeroCopyFramePacket> Render(int width, int seed)
+        {
+            byte[] pattern = BuildAsymmetricTestPattern(width, 72, seed);
+            var packet = await worker.ScheduleVulkanPresentRenderAsync(width, 72,
+                (dev, target, _, _, _) => dev.UpdateTexture2D(target, pattern, width * 4));
+            Assert.False(packet.IsZeroCopy);
+            Assert.Equal(pattern, packet.FallbackRgbaPixels);
+            Assert.Equal(pattern.LongLength, packet.GpuToCpuBytesCopiedThisFrame);
+            return packet;
+        }
+    }
+
     [Fact]
     public async Task VulkanPresentationRejectsStaleFramesAfterResizeAndSlotReuse()
     {
-        if (!VulkanPreviewDevice.IsAvailable(out string? reason))
+        Assert.True(VulkanPreviewDevice.IsAvailable(out string? reason), reason);
+
+        if (!await VerifyWorkerExportSupport())
         {
-            _output.WriteLine($"Vulkan unavailable ({reason}).");
+            await VerifyReadbackWorkerResize();
             return;
         }
-
         using var worker = Scene3DShaderViewWorker.CreateForVulkan();
         foreach (bool skipped in new[] { true, false })
         {
@@ -414,14 +607,11 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
     [Fact]
     public async Task Scene3DShaderViewWorker_VulkanZeroCopyRequiresExportSupportAndExplicitReadbackReusesBuffers()
     {
-        if (!VulkanPreviewDevice.IsAvailable(out string? reason))
-        {
-            _output.WriteLine($"Skipping worker test: Vulkan unavailable ({reason}).");
-            return;
-        }
+        Assert.True(VulkanPreviewDevice.IsAvailable(out string? reason), reason);
 
         var handlesBefore = VulkanZeroCopyHandleTracker.CaptureSnapshot();
 
+        if (await VerifyWorkerExportSupport())
         using (var worker = Scene3DShaderViewWorker.CreateForVulkan(enableZeroCopyPresent: true))
         {
             for (int i = 0; i < 4; i++)
@@ -466,6 +656,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                 Assert.False(packet.IsZeroCopy);
                 Assert.NotNull(packet.FallbackRgbaPixels);
                 Assert.Equal(96 * 64 * 4, packet.FallbackRgbaPixels!.Length);
+                AssertCenterPixelNear(packet.FallbackRgbaPixels, 96, 64, 64, 128, 191, tolerance: 1);
                 Assert.Equal(96L * 64 * 4, packet.GpuToCpuBytesCopiedThisFrame);
                 Assert.False(string.IsNullOrWhiteSpace(packet.FallbackReason));
 
@@ -494,12 +685,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
     [Fact]
     public void VulkanZeroCopy_500RapidResizePresentDisposeCycles_ZeroLeakedHandlesAndFlatMemory()
     {
-        string? glReason = null;
-        if (!VulkanPreviewDevice.IsAvailable(out string? vkReason) || !OpenGlOffscreenContext.IsAvailable(out glReason))
-        {
-            _output.WriteLine($"Skipping 500-cycle handle-leak stress test: Vulkan={vkReason ?? "ok"}, GL={glReason ?? "ok"}.");
-            return;
-        }
+        RequireGraphicsDrivers();
 
         var result = RunHandleLeakStress(cycles: 500);
         _output.WriteLine(
@@ -509,7 +695,10 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
 
         Assert.Equal(500, result.Cycles);
         Assert.Equal(0L, result.TrackerActiveHandleDelta);
-        Assert.True(result.HandlesExported >= 500, $"Expected >= 500 exported handles, got {result.HandlesExported}.");
+        if (result.DirectPresentation)
+            Assert.True(result.HandlesExported >= 500, $"Expected >= 500 exported handles, got {result.HandlesExported}.");
+        else
+            Assert.Equal(0L, result.HandlesExported);
         Assert.Equal(result.HandlesExported, result.HandlesClosed + result.HandlesTransferredToGl);
         // OS handle count should stay tightly flat (no monotonic leak across 500 resize/import/evict cycles).
         Assert.InRange(result.OsHandleDelta, -64, 64);
@@ -522,12 +711,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
     [Fact]
     public void VulkanZeroCopy_BeforeVsAfterBenchmark_MeasuresLatencyFpsBandwidthMemoryAndParity()
     {
-        string? glReason = null;
-        if (!VulkanPreviewDevice.IsAvailable(out string? vkReason) || !OpenGlOffscreenContext.IsAvailable(out glReason))
-        {
-            _output.WriteLine($"Skipping benchmark test: Vulkan={vkReason ?? "ok"}, GL={glReason ?? "ok"}.");
-            return;
-        }
+        RequireGraphicsDrivers();
 
         bool fullHeavyBench = string.Equals(Environment.GetEnvironmentVariable("ASSETSTUDIO_RUN_VK_ZEROCOPY_BENCH"), "1", StringComparison.Ordinal);
         string? outputDir = Environment.GetEnvironmentVariable("ASSETSTUDIO_VK_ZEROCOPY_BENCH_OUT");
@@ -549,9 +733,8 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
 
         try
         {
-            Assert.True(glInterop.IsAvailable, glInterop.UnavailableReason);
             using var vkDevice = new VulkanPreviewDevice(new VulkanContextOptions(PreferredAdapterLuid: preferredLuid));
-            Assert.True(vkDevice.Capabilities.SupportsZeroCopyPresentation, vkDevice.ZeroCopyCapabilities.UnavailableReason);
+            bool direct = CanPresentDirectly(vkDevice, glCtx, glInterop);
 
             var baselineEntries = new List<ResolutionBenchEntry>(resolutions.Length);
             var afterEntries = new List<ResolutionBenchEntry>(resolutions.Length);
@@ -562,10 +745,16 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
             foreach (var (w, h) in resolutions)
             {
                 var before = MeasureBeforeReadPixelsPath(vkDevice, glCtx, presenter, w, h, warmupFrames, timedFrames);
+                Assert.Equal((long)w * h * 4, before.GpuToCpuBytesPerFrame);
+                if (!direct)
+                {
+                    VerifyReadbackFrames(vkDevice, ring, glCtx, presenter, w, h, timedFrames);
+                    _output.WriteLine($"{w}x{h} ({timedFrames}f) explicit readback median={before.MedianMs:F3}ms, {before.GpuToCpuBytesPerFrame} B/f. Direct presentation unavailable.");
+                    continue;
+                }
                 var after = MeasureAfterZeroCopyPath(vkDevice, ring, glCtx, glInterop, presenter, w, h, warmupFrames, timedFrames);
 
                 Assert.Equal(0L, after.GpuToCpuBytesPerFrame);
-                Assert.Equal((long)w * h * 4, before.GpuToCpuBytesPerFrame);
                 Assert.Equal(0.0, after.ParityMae);
                 Assert.Equal(0, after.ParityMaxDiff);
                 Assert.Equal(after.ParityVkSha256, after.ParityGlSha256);
@@ -584,7 +773,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                 glInterop.ReleaseAllSurfaces();
             }
 
-            if (fullHeavyBench && !string.IsNullOrWhiteSpace(outputDir))
+            if (direct && fullHeavyBench && !string.IsNullOrWhiteSpace(outputDir))
             {
                 Directory.CreateDirectory(outputDir);
                 var stress = RunHandleLeakStress(cycles: 500);
@@ -633,7 +822,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
     // Benchmark & Stress Helpers
     // -------------------------------------------------------------------------
 
-    private static HandleLeakStressResult RunHandleLeakStress(int cycles)
+    private HandleLeakStressResult RunHandleLeakStress(int cycles)
     {
         GC.Collect();
         GC.WaitForPendingFinalizers();
@@ -658,6 +847,24 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
             using var vkDevice = new VulkanPreviewDevice(new VulkanContextOptions(PreferredAdapterLuid: preferredLuid));
             using var ring = new VulkanZeroCopyPresentRing(vkDevice, slotCount: 2);
             using var presenter = new VulkanGlZeroCopyOffscreenPresenter(glCtx);
+            bool direct = CanPresentDirectly(vkDevice, glCtx, glInterop);
+
+            void ResizeAndPresent(int width, int height, int seed)
+            {
+                if (direct)
+                    ExecuteOneResizePresentCycle(vkDevice, ring, glCtx, glInterop!, presenter, width, height, seed);
+                else
+                {
+                    ring.EnsureSize(width, height, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: true);
+                    var target = ring.AcquireNextWriteSlot(out int index);
+                    byte[] expected = BuildAsymmetricTestPattern(width, height, seed);
+                    vkDevice.UpdateTexture2D(target, expected, width * 4);
+                    var packet = ring.EndFrameAndBuildPacket(index);
+                    Assert.True(expected.AsSpan().SequenceEqual(PresentReadback(glCtx, presenter, packet)));
+                    Assert.Equal(0, ring.PendingFrameCount);
+                    Assert.Equal(0, ring.RetiredSlotCount);
+                }
+            }
 
             // Warm up 5 cycles before sampling OS handle baseline so one-time driver init handles are excluded.
             (int W, int H)[] sizes = [(128, 72), (192, 108), (256, 144), (320, 180), (400, 225)];
@@ -666,7 +873,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                 for (int w = 0; w < 5; w++)
                 {
                     var (sw, sh) = sizes[w % sizes.Length];
-                    ExecuteOneResizePresentCycle(vkDevice, ring, glCtx, glInterop, presenter, sw, sh, w);
+                    ResizeAndPresent(sw, sh, w);
                 }
                 using (glCtx.EnterScope()) { glInterop.ReleaseAllSurfaces(); }
             }
@@ -679,7 +886,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                 for (int i = 0; i < cycles; i++)
                 {
                     var (cw, ch) = sizes[i % sizes.Length];
-                    ExecuteOneResizePresentCycle(vkDevice, ring, glCtx, glInterop, presenter, cw, ch, i);
+                    ResizeAndPresent(cw, ch, i);
                 }
                 using (glCtx.EnterScope()) { glInterop.ReleaseAllSurfaces(); }
             }
@@ -700,6 +907,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
             var trackerEnd = VulkanZeroCopyHandleTracker.CaptureSnapshot();
 
             return new HandleLeakStressResult(
+                DirectPresentation: direct,
                 Cycles: cycles,
                 HandlesExported: exportedInStress,
                 HandlesClosed: closedInStress,
@@ -958,12 +1166,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
     [Fact]
     public async Task VulkanZeroCopy_VulkanExternalSemaphoresWithNonSemaphoreGlConsumer_NoDeadlockAndBitExactParity()
     {
-        string? glReason = null;
-        if (!VulkanPreviewDevice.IsAvailable(out string? vkReason) || !OpenGlOffscreenContext.IsAvailable(out glReason))
-        {
-            _output.WriteLine($"Skipping semaphore-mismatch regression test: Vulkan={vkReason ?? "ok"}, GL={glReason ?? "ok"}.");
-            return;
-        }
+        RequireGraphicsDrivers();
 
         var handlesBefore = VulkanZeroCopyHandleTracker.CaptureSnapshot();
 
@@ -980,22 +1183,21 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
 
             try
             {
-                Assert.True(glInterop.IsAvailable, glInterop.UnavailableReason);
                 Assert.False(glInterop.SupportsExternalSemaphores);
 
                 using var vkDevice = new VulkanPreviewDevice(new VulkanContextOptions(PreferredAdapterLuid: preferredLuid));
-                if (!vkDevice.Capabilities.SupportsZeroCopyPresentation)
-                {
-                    _output.WriteLine($"Skipping semaphore-mismatch test: Vulkan zero-copy unavailable ({vkDevice.ZeroCopyCapabilities.UnavailableReason}).");
-                    return;
-                }
 
                 const int width = 192;
                 const int height = 108;
                 using var ring = new VulkanZeroCopyPresentRing(vkDevice, slotCount: 2);
                 using var presenter = new VulkanGlZeroCopyOffscreenPresenter(glCtx);
 
-                using (vkDevice.EnterContextScope())
+                if (!CanPresentDirectly(vkDevice, glCtx, glInterop))
+                {
+                    VerifyReadbackFrames(vkDevice, ring, glCtx, presenter, width, height, 12);
+                    Assert.False(ring.CaptureTelemetry().UsesExternalSemaphores);
+                }
+                else using (vkDevice.EnterContextScope())
                 {
                     ring.EnsureSize(width, height, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: false);
 
@@ -1066,15 +1268,24 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
         }
 
         // Also verify worker path with mismatched non-semaphore consumer across 6 ping-pong frames without deadlock.
+        bool canExport = await VerifyWorkerExportSupport();
         using (var worker = Scene3DShaderViewWorker.CreateForVulkan(
             new VulkanContextOptions(PreferredAdapterLuid: preferredLuid),
-            enableZeroCopyPresent: true))
+            enableZeroCopyPresent: canExport))
         {
             for (int i = 0; i < 6; i++)
             {
                 var packet = await worker.ScheduleVulkanPresentRenderAsync(
                     128, 72,
                     (dev, target, _, _, _) => dev.ClearColor(target, new NumericsVector4((i + 1) / 8f, 0.25f, 0.75f, 1.0f)));
+                Assert.Equal(canExport, packet.IsZeroCopy);
+                if (!canExport)
+                {
+                    Assert.False(packet.UsesExternalSemaphores);
+                    AssertCenterPixelNear(Assert.IsType<byte[]>(packet.FallbackRgbaPixels), 128, 72,
+                        (byte)Math.Round((i + 1) * 255 / 8.0), 64, 191, tolerance: 1);
+                    continue;
+                }
                 if (packet.UsesExternalSemaphores)
                 {
                     await worker.FlushVulkanPresentSlotForFenceConsumerAsync(packet);
@@ -1083,7 +1294,8 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
             }
 
             var stats = worker.CapturePresentationStats();
-            Assert.Equal(6L, stats.ZeroCopyFrames);
+            Assert.Equal(canExport ? 6L : 0L, stats.ZeroCopyFrames);
+            Assert.Equal(canExport ? 0L : 6L, stats.FallbackFrames);
             Assert.False(stats.UsesExternalSemaphores);
         }
 
@@ -1098,12 +1310,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
     [Fact]
     public void VulkanZeroCopy_AsyncCommandRing_UpdateBufferAcrossConsecutiveFrames_ZeroDataRaceAndExactPixels()
     {
-        string? glReason = null;
-        if (!VulkanPreviewDevice.IsAvailable(out string? vkReason) || !OpenGlOffscreenContext.IsAvailable(out glReason))
-        {
-            _output.WriteLine($"Skipping async UpdateBuffer race regression test: Vulkan={vkReason ?? "ok"}, GL={glReason ?? "ok"}.");
-            return;
-        }
+        RequireGraphicsDrivers();
 
         using var glCtx = OpenGlOffscreenContext.Create();
         long? preferredLuid = null;
@@ -1116,13 +1323,8 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
 
         try
         {
-            Assert.True(glInterop.IsAvailable, glInterop.UnavailableReason);
             using var vkDevice = new VulkanPreviewDevice(new VulkanContextOptions(PreferredAdapterLuid: preferredLuid));
-            if (!vkDevice.Capabilities.SupportsZeroCopyPresentation)
-            {
-                _output.WriteLine($"Skipping async UpdateBuffer race test: Vulkan zero-copy unavailable ({vkDevice.ZeroCopyCapabilities.UnavailableReason}).");
-                return;
-            }
+            bool direct = CanPresentDirectly(vkDevice, glCtx, glInterop);
 
             const int width = 128;
             const int height = 128;
@@ -1131,7 +1333,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
 
             using (vkDevice.EnterContextScope())
             {
-                ring.EnsureSize(width, height, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: false);
+                ring.EnsureSize(width, height, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: !direct);
 
                 float[] verts =
                 [
@@ -1167,6 +1369,11 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                     GpuTextureHandle warmTex = ring.AcquireNextWriteSlot(out int warmSlot);
                     vkDevice.ClearColor(warmTex, new NumericsVector4(0, 0, 0, 1));
                     var warmPacket = ring.EndFrameAndBuildPacket(warmSlot);
+                    if (!direct)
+                    {
+                        AssertCenterPixelNear(PresentReadback(glCtx, presenter, warmPacket), width, height, 0, 0, 0, tolerance: 0);
+                        continue;
+                    }
                     bool warmSignaled;
                     using (glCtx.EnterScope())
                     {
@@ -1220,6 +1427,15 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                         vkDevice.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, activeUbo);
                         vkDevice.DrawIndexed(6);
                         var packetB = ring.EndFrameAndBuildPacket(slotB);
+
+                        if (!direct)
+                        {
+                            Assert.NotEqual(packetA.SlotIndex, packetB.SlotIndex);
+                            Assert.NotSame(packetA.FallbackRgbaPixels, packetB.FallbackRgbaPixels);
+                            AssertCenterPixelNear(PresentReadback(glCtx, presenter, packetA), width, height, rA, gA, bA, tolerance: 2);
+                            AssertCenterPixelNear(PresentReadback(glCtx, presenter, packetB), width, height, rB, gB, bB, tolerance: 2);
+                            continue;
+                        }
 
                         // Now sample BOTH Frame A and Frame B on GL and assert ZERO cross-frame UBO corruption!
                         byte[] pixelsA;
@@ -1275,12 +1491,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
     [Fact]
     public void VulkanZeroCopy_UnsupportedGlImportFormatAndLongWglProcName_FailClosedWithoutLeaks()
     {
-        string? glReason = null;
-        if (!OpenGlOffscreenContext.IsAvailable(out glReason))
-        {
-            _output.WriteLine($"Skipping defensive-guard test: GL unavailable ({glReason}).");
-            return;
-        }
+        RequireGraphicsDrivers();
 
         using var glCtx = OpenGlOffscreenContext.Create();
         using (glCtx.EnterScope())
@@ -1291,15 +1502,13 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
             Assert.Equal((nint)0, glCtx.GetProcAddress(new string('B', 512)));
 
             using var glInterop = new VulkanGlZeroCopyInterop(glCtx.GetProcAddress, glCtx.NativeDisplayHandle);
-            if (!glInterop.IsAvailable || !VulkanPreviewDevice.IsAvailable(out _))
-            {
-                return;
-            }
-
             long? preferredLuid = glInterop.HasDeviceLuid ? glInterop.DeviceLuid : null;
             using var vkDevice = new VulkanPreviewDevice(new VulkanContextOptions(PreferredAdapterLuid: preferredLuid));
-            if (!vkDevice.Capabilities.SupportsZeroCopyPresentation)
+            if (!CanPresentDirectly(vkDevice, glCtx, glInterop))
             {
+                using var readback = new VulkanZeroCopyPresentRing(vkDevice, slotCount: 2);
+                using var presenter = new VulkanGlZeroCopyOffscreenPresenter(glCtx);
+                VerifyReadbackFrames(vkDevice, readback, glCtx, presenter, 64, 64, 2);
                 return;
             }
 
@@ -1622,6 +1831,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
     }
 
     private sealed record HandleLeakStressResult(
+        bool DirectPresentation,
         int Cycles,
         long HandlesExported,
         long HandlesClosed,

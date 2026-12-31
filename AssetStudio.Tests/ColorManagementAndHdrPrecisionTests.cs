@@ -617,17 +617,17 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         Assert.Equal(56, D3D11PreviewDevice.ToDxgiFormat(PreviewTextureFormat.R16Unorm));
         Assert.Equal(95, D3D11PreviewDevice.ToDxgiFormat(PreviewTextureFormat.Bc6hUf16));
 
-        AssertD3D11AvailableOnWindows();
-        using var d3d = new D3D11PreviewDevice();
+        using var device = GraphicsTestProfile.CreateDevice(RequireSceneBackend());
+        using var context = device.EnterContextScope();
         var sub8 = new PreviewTextureSubresource(0, eacSnormBlock.Length, eacSnormBlock.Length, eacSnormBlock.Length);
         var sub16 = new PreviewTextureSubresource(0, eacRgSnormBlock.Length, eacRgSnormBlock.Length, eacRgSnormBlock.Length);
-        var hEacR = d3d.CreateTexture(new PreviewTextureDesc(4, 4, PreviewTextureFormat.EacR11Snorm, PreviewTextureUsage.ShaderResource), eacSnormBlock, [sub8]);
-        var hEacRg = d3d.CreateTexture(new PreviewTextureDesc(4, 4, PreviewTextureFormat.EacRg11Snorm, PreviewTextureUsage.ShaderResource), eacRgSnormBlock, [sub16]);
-        var hBc6h = d3d.CreateTexture(new PreviewTextureDesc(4, 4, PreviewTextureFormat.Bc6hUf16, PreviewTextureUsage.ShaderResource), bc6hBlock, [sub16]);
+        var hEacR = device.CreateTexture(new PreviewTextureDesc(4, 4, PreviewTextureFormat.EacR11Snorm, PreviewTextureUsage.ShaderResource), eacSnormBlock, [sub8]);
+        var hEacRg = device.CreateTexture(new PreviewTextureDesc(4, 4, PreviewTextureFormat.EacRg11Snorm, PreviewTextureUsage.ShaderResource), eacRgSnormBlock, [sub16]);
+        var hBc6h = device.CreateTexture(new PreviewTextureDesc(4, 4, PreviewTextureFormat.Bc6hUf16, PreviewTextureUsage.ShaderResource), bc6hBlock, [sub16]);
         Assert.True(hEacR.IsValid && hEacRg.IsValid && hBc6h.IsValid);
-        d3d.DestroyTexture(hBc6h);
-        d3d.DestroyTexture(hEacRg);
-        d3d.DestroyTexture(hEacR);
+        device.DestroyTexture(hBc6h);
+        device.DestroyTexture(hEacRg);
+        device.DestroyTexture(hEacR);
     }
 
     [Fact]
@@ -823,13 +823,12 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
     }
 
     [Fact]
-    public void D3D11BuiltinGamma_PreservesUnclampedHdrTransparentAndOutputAlpha()
+    public void BuiltinGamma_PreservesUnclampedHdrTransparentAndOutputAlpha()
     {
-        AssertD3D11AvailableOnWindows();
         const int width = 64;
         const int height = 32;
 
-        using var device = new D3D11PreviewDevice();
+        using var device = GraphicsTestProfile.CreateDevice(RequireSceneBackend());
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         byte[] vs = BuildFullscreenNdcVsDxbc();
@@ -918,7 +917,9 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
                 unityVersion: c.Version,
                 externalCount: 1);
 
-            string tempPath = Path.Combine(Path.GetTempPath(), $"assetstudio-ps-{Guid.NewGuid():N}.assets");
+            // Resolving the missing external probes sibling files. The shared temp directory can contain runtime FIFOs.
+            var directory = Directory.CreateTempSubdirectory("assetstudio-ps-");
+            string tempPath = Path.Combine(directory.FullName, "player.assets");
             try
             {
                 File.WriteAllBytes(tempPath, fileBytes);
@@ -938,10 +939,8 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
             }
             finally
             {
-                if (File.Exists(tempPath))
-                {
-                    File.Delete(tempPath);
-                }
+                File.Delete(tempPath);
+                directory.Delete();
             }
         }
     }
@@ -1022,13 +1021,12 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
     }
 
     [Fact]
-    public void D3D11GammaTransparentQueue_UnblendedZeroAlphaAndMultiplicativeBlend_RenderCorrectly()
+    public void GammaTransparentQueue_UnblendedZeroAlphaAndMultiplicativeBlend_RenderCorrectly()
     {
-        AssertD3D11AvailableOnWindows();
         const int width = 64;
         const int height = 32;
 
-        using var device = new D3D11PreviewDevice();
+        using var device = GraphicsTestProfile.CreateDevice(RequireSceneBackend());
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         byte[] vs = BuildFullscreenNdcVsDxbc();
@@ -1114,13 +1112,12 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
     }
 
     [Fact]
-    public void D3D11BuiltinGammaOpaqueCopy_SurvivesTargetRecreateOnStencilMaterialAndResetScene()
+    public void BuiltinGammaOpaqueCopy_SurvivesTargetRecreateOnStencilMaterialAndResetScene()
     {
-        AssertD3D11AvailableOnWindows();
         const int width = 64;
         const int height = 32;
 
-        using var device = new D3D11PreviewDevice();
+        using var device = GraphicsTestProfile.CreateDevice(RequireSceneBackend());
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         byte[] vs = BuildFullscreenNdcVsDxbc();
@@ -1221,15 +1218,15 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
     [Fact]
     public void DualCapture_SyntheticHdrProbesAndRealUrpBundle_PreserveUnclampedHdrAndTonemappedLdr()
     {
-        AssertD3D11AvailableOnWindows();
+        var primaryBackend = RequireSceneBackend();
         const int width = 320;
         const int height = 180;
         var service = new Scene3DVisualCaptureService();
 
         var syntheticScene = SyntheticVisualReferenceBuilder.BuildReferenceScene(width, height, animationTimeSeconds: 0.5f);
         var syntheticDualReq = new VisualCaptureRequest(
-            Backend: ShaderPreviewBackendKind.Direct3D11,
-            ForceSoftware: false,
+            Backend: primaryBackend,
+            ForceSoftware: GraphicsTestProfile.Software,
             Width: width,
             Height: height,
             Camera: syntheticScene.Camera,
@@ -1262,8 +1259,8 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         Assert.NotNull(urpMetadata);
 
         var urpDualReq = new VisualCaptureRequest(
-            Backend: ShaderPreviewBackendKind.Direct3D11,
-            ForceSoftware: false,
+            Backend: primaryBackend,
+            ForceSoftware: GraphicsTestProfile.Software,
             Width: width,
             Height: height,
             Camera: urpMetadata!.CameraSettings,
@@ -1292,20 +1289,18 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         var equivalenceWithHdr = VisualConditionEquivalenceEvaluator.Evaluate(refWithHdrSidecar, urpDual.Conditions);
         Assert.Contains(equivalenceWithHdr.Items, static item => item.Condition == "HdrCaptureEnabled" && item.Status == VisualConditionStatus.Exact);
 
-        ShaderPreviewBackendKind? secondaryBackend = Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan)
+        var secondaryBackend = OperatingSystem.IsWindows()
             ? ShaderPreviewBackendKind.Vulkan
-            : Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.OpenGL)
-                ? ShaderPreviewBackendKind.OpenGL
-                : null;
-        if (secondaryBackend.HasValue)
-        {
-            var secondaryDual = service.CaptureSyntheticScene(syntheticScene, syntheticDualReq with { Backend = secondaryBackend.Value });
-            Assert.NotNull(secondaryDual.PreTonemapHdr);
-            var crossCmp = VisualImageMetrics.CompareDualStage(syntheticDual.Image, secondaryDual.Image, syntheticDual.PreTonemapHdr, secondaryDual.PreTonemapHdr);
-            Assert.NotNull(crossCmp.PreTonemapHdrReport);
-            Assert.Equal(0, crossCmp.PreTonemapHdrReport!.FullFrameMetrics.NonFiniteActualCount);
-            Assert.True(crossCmp.PreTonemapHdrReport.FullFrameMetrics.PeakValueActual > 5.0);
-        }
+            : ShaderPreviewBackendKind.OpenGL;
+        Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(secondaryBackend), $"{secondaryBackend} is required for HDR parity.");
+        var secondaryDual = service.CaptureSyntheticScene(syntheticScene, syntheticDualReq with { Backend = secondaryBackend });
+        Assert.Equal(primaryBackend, syntheticDual.Conditions.BackendKind);
+        Assert.Equal(secondaryBackend, secondaryDual.Conditions.BackendKind);
+        Assert.NotNull(secondaryDual.PreTonemapHdr);
+        var crossCmp = VisualImageMetrics.CompareDualStage(syntheticDual.Image, secondaryDual.Image, syntheticDual.PreTonemapHdr, secondaryDual.PreTonemapHdr);
+        Assert.NotNull(crossCmp.PreTonemapHdrReport);
+        Assert.Equal(0, crossCmp.PreTonemapHdrReport!.FullFrameMetrics.NonFiniteActualCount);
+        Assert.True(crossCmp.PreTonemapHdrReport.FullFrameMetrics.PeakValueActual > 5.0);
     }
 
     [Fact]
@@ -1518,10 +1513,11 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
             throw new NotSupportedException();
     }
 
-    private static void AssertD3D11AvailableOnWindows()
+    private static ShaderPreviewBackendKind RequireSceneBackend()
     {
-        Assert.True(OperatingSystem.IsWindows(), "Direct3D 11 verification requires Windows.");
-        Assert.True(D3D11PreviewDevice.IsSupportedOnCurrentHost(), "Direct3D 11 device is unavailable on this Windows host.");
+        var backend = OperatingSystem.IsWindows() ? ShaderPreviewBackendKind.Direct3D11 : ShaderPreviewBackendKind.Vulkan;
+        Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(backend, GraphicsTestProfile.Software), $"{backend} device is unavailable.");
+        return backend;
     }
 
     private static void AssertVec4Near(NumericsVector4 expected, NumericsVector4 actual, float tolerance)

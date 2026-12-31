@@ -1520,9 +1520,10 @@ public sealed class CameraTransformsAndDepthTests
     [Fact]
     public void RealVisualReferenceBundles_CameraExtractionSolidColorViewportRectCullingMaskAndLinearDepth()
     {
-        Assert.True(
-            Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11),
-            "Direct3D11 backend must be available on Windows for visual reference capture verification.");
+        var backend = OperatingSystem.IsWindows() ? ShaderPreviewBackendKind.Direct3D11 : ShaderPreviewBackendKind.Vulkan;
+        bool software = GraphicsTestProfile.Software;
+        Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(backend, software),
+            $"{backend} is required for visual reference capture verification.");
 
         var service = new Scene3DVisualCaptureService();
         const int width = 160;
@@ -1533,7 +1534,7 @@ public sealed class CameraTransformsAndDepthTests
 
         var urpCapture = service.CaptureUnityBundleScene(
             urpBundle,
-            new VisualCaptureRequest(ShaderPreviewBackendKind.Direct3D11, Width: width, Height: height));
+            new VisualCaptureRequest(backend, ForceSoftware: software, Width: width, Height: height));
         Assert.True(urpCapture.RenderedDrawCount > 0);
         Assert.Equal(42f, urpCapture.Conditions.CameraSettings.FieldOfView, 2);
         Assert.Equal(0.1f, urpCapture.Conditions.CameraSettings.NearClip, 3);
@@ -1544,7 +1545,7 @@ public sealed class CameraTransformsAndDepthTests
 
         var builtInDefault = service.CaptureUnityBundleScene(
             builtInBundle,
-            new VisualCaptureRequest(ShaderPreviewBackendKind.Direct3D11, Width: width, Height: height));
+            new VisualCaptureRequest(backend, ForceSoftware: software, Width: width, Height: height));
         Assert.True(builtInDefault.RenderedDrawCount > 0);
         Assert.Equal(42f, builtInDefault.Conditions.CameraSettings.FieldOfView, 2);
         Assert.Equal(0.1f, builtInDefault.Conditions.CameraSettings.NearClip, 3);
@@ -1559,7 +1560,7 @@ public sealed class CameraTransformsAndDepthTests
         };
         var solidCapture = service.CaptureUnityBundleScene(
             builtInBundle,
-            new VisualCaptureRequest(ShaderPreviewBackendKind.Direct3D11, Width: width, Height: height, Camera: solidRedCamera));
+            new VisualCaptureRequest(backend, ForceSoftware: software, Width: width, Height: height, Camera: solidRedCamera));
         Assert.Equal(0, solidCapture.RenderedDrawCount);
         var redCenter = SampleRgba(solidCapture.Image.Rgba8, width, width / 2, height / 2);
         Assert.True(redCenter.R > redCenter.G * 2 && redCenter.R > redCenter.B * 2, $"Expected solid red clear pixel, got {redCenter}.");
@@ -1573,7 +1574,7 @@ public sealed class CameraTransformsAndDepthTests
         };
         var subRectCapture = service.CaptureUnityBundleScene(
             builtInBundle,
-            new VisualCaptureRequest(ShaderPreviewBackendKind.Direct3D11, Width: width, Height: height, Camera: subRectGreenCamera));
+            new VisualCaptureRequest(backend, ForceSoftware: software, Width: width, Height: height, Camera: subRectGreenCamera));
         Assert.Equal(0, subRectCapture.RenderedDrawCount);
         var insidePixel = SampleRgba(subRectCapture.Image.Rgba8, width, width / 2, height / 2);
         Assert.True(insidePixel.G > insidePixel.R * 2 && insidePixel.G > insidePixel.B * 2, $"Expected green pixel inside sub-rect, got {insidePixel}.");
@@ -1592,7 +1593,7 @@ public sealed class CameraTransformsAndDepthTests
         };
         var subRectSkyboxScene = service.CaptureUnityBundleScene(
             urpBundle,
-            new VisualCaptureRequest(ShaderPreviewBackendKind.Direct3D11, Width: width, Height: height, Camera: subRectSkyboxSceneCamera));
+            new VisualCaptureRequest(backend, ForceSoftware: software, Width: width, Height: height, Camera: subRectSkyboxSceneCamera));
         Assert.True(subRectSkyboxScene.RenderedDrawCount > 0);
         bool sawNonBlackInside = false;
         for (int y = height / 4 + 4; y < (3 * height) / 4 - 4 && !sawNonBlackInside; y += 2)
@@ -1616,7 +1617,7 @@ public sealed class CameraTransformsAndDepthTests
 
         var depthCamera = urpCapture.Conditions.CameraSettings with { NearClip = 0.1f, FarClip = 100f };
         var depthReq = new VisualCaptureRequest(
-            ShaderPreviewBackendKind.Direct3D11,
+            backend, ForceSoftware: software,
             Width: width,
             Height: height,
             Camera: depthCamera,

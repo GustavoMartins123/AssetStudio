@@ -639,10 +639,13 @@ public sealed class VisualComparisonInfrastructureTests(ITestOutputHelper output
         const int width = 192, height = 108;
         var scene = HdrpVisualReferenceBuilder.BuildReferenceScene(HdrpReferenceSceneKind.NightLighting, width, height);
         var service = new Scene3DVisualCaptureService();
-        foreach (var backend in new[] { ShaderPreviewBackendKind.Direct3D11, ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.OpenGL })
+        ShaderPreviewBackendKind[] backends = OperatingSystem.IsWindows()
+            ? [ShaderPreviewBackendKind.Direct3D11, ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.OpenGL]
+            : [ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.OpenGL];
+        foreach (var backend in backends)
         {
             VisualCaptureResult Capture(PostFxIsolationMask mask, bool fog) =>
-                service.CaptureSyntheticScene(scene, new VisualCaptureRequest(backend, Width: width, Height: height,
+                service.CaptureSyntheticScene(scene, new VisualCaptureRequest(backend, ForceSoftware: GraphicsTestProfile.Software, Width: width, Height: height,
                     EnableFog: fog, CaptureHdrPixels: true) { PostFxIsolationMask = mask, CapturePreTonemapHdr = true });
 
             var clear = Capture(PostFxIsolationMask.None, false);
@@ -1264,68 +1267,13 @@ public sealed class VisualComparisonInfrastructureTests(ITestOutputHelper output
             ?? newestGroup.First();
     }
 
-    private static BackendSelection ResolvePreferredBackend()
-    {
-        BackendSelection[] candidates =
-        [
-            new(ShaderPreviewBackendKind.Direct3D11, false),
-            new(ShaderPreviewBackendKind.Vulkan, false),
-            new(ShaderPreviewBackendKind.OpenGL, false),
-            new(ShaderPreviewBackendKind.Vulkan, true),
-            new(ShaderPreviewBackendKind.OpenGL, true)
-        ];
+    private static BackendSelection ResolvePreferredBackend() =>
+        new(GraphicsTestProfile.RequiredBackends().First(), GraphicsTestProfile.Software);
 
-        foreach (var candidate in candidates)
-        {
-            if (Scene3DVisualCaptureService.IsBackendAvailable(candidate.Backend, candidate.ForceSoftware))
-            {
-                return candidate;
-            }
-        }
-
-        throw new InvalidOperationException("No live rendering backend (Direct3D11, Vulkan, or OpenGL) is available on this host.");
-    }
-
-    private static List<BackendSelection> EnumerateAvailableBackends()
-    {
-        var selected = new List<BackendSelection>();
-        var seenKinds = new HashSet<ShaderPreviewBackendKind>();
-
-        ShaderPreviewBackendKind[] hardwareOrder =
-        [
-            ShaderPreviewBackendKind.Direct3D11,
-            ShaderPreviewBackendKind.Vulkan,
-            ShaderPreviewBackendKind.OpenGL
-        ];
-
-        foreach (var kind in hardwareOrder)
-        {
-            if (Scene3DVisualCaptureService.IsBackendAvailable(kind, forceSoftware: false))
-            {
-                selected.Add(new BackendSelection(kind, false));
-                seenKinds.Add(kind);
-            }
-        }
-
-        if (selected.Count < 2)
-        {
-            ShaderPreviewBackendKind[] softwareOrder =
-            [
-                ShaderPreviewBackendKind.Vulkan,
-                ShaderPreviewBackendKind.OpenGL
-            ];
-            foreach (var kind in softwareOrder)
-            {
-                if (!seenKinds.Contains(kind) && Scene3DVisualCaptureService.IsBackendAvailable(kind, forceSoftware: true))
-                {
-                    selected.Add(new BackendSelection(kind, true));
-                    seenKinds.Add(kind);
-                }
-            }
-        }
-
-        return selected;
-    }
+    private static List<BackendSelection> EnumerateAvailableBackends() =>
+        GraphicsTestProfile.RequiredBackends()
+            .Select(kind => new BackendSelection(kind, GraphicsTestProfile.Software))
+            .ToList();
 
     private static VisualCaptureRequest BuildCalibrationRequest(BackendSelection backend, SyntheticVisualReferenceScene scene) =>
         new(

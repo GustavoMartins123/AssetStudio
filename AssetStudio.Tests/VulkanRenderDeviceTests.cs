@@ -200,7 +200,9 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [Fact]
     public void VulkanPreview_AndroidMaterialUsesSerializedVertexChannels()
     {
-        if (!TryEnsureVulkanAvailable(false)) return;
+        bool software = GraphicsTestProfile.Software;
+        Assert.True(TryEnsureVulkanAvailable(software));
+        using var route = GraphicsRouting.Push(GraphicsRouting.Current with { Backend = ShaderPreviewBackendKind.Vulkan });
         using var manager = new AssetsManager { LazyLoading = true };
         manager.LoadFiles(UnityFixtureCorpus.File("6000.5/fixture/Android/lz4/fixture"));
         var shader = manager.ProjectIndex.GetHandles().Where(h => h.Type == ClassIDType.Shader)

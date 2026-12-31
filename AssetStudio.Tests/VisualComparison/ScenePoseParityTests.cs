@@ -147,12 +147,15 @@ public sealed class ScenePoseParityTests(ITestOutputHelper output)
     {
         var scene = CreatePoseScene();
         var service = new Scene3DVisualCaptureService();
+        bool software = GraphicsTestProfile.Software;
         var capture = service.CaptureSyntheticScene(scene,
-            new VisualCaptureRequest(api, Width: Width, Height: Height, CaptureIdBuffers: true,
+            new VisualCaptureRequest(api, Width: Width, Height: Height, CaptureIdBuffers: true, ForceSoftware: software,
                 DiagnosticMode: Scene3DDiagnosticBufferMode.ObjectId, AnimationTimeSeconds: .5f));
         output.WriteLine($"{api} {capture.Conditions.BackendDeviceName} software={capture.Conditions.IsSoftwareBackend}, " +
             $"synthetic material draws={capture.FallbackPbrDrawCount}, original shader draws={capture.RealShaderDrawCount}");
         Assert.Equal(api, capture.Conditions.BackendKind);
+        if (software)
+            Assert.True(capture.Conditions.IsSoftwareBackend);
         if (Environment.GetEnvironmentVariable("ASSETSTUDIO_REQUIRE_POSE_HARDWARE") == "1")
             Assert.False(capture.Conditions.IsSoftwareBackend);
         Assert.Equal(3, capture.RenderedDrawCount);

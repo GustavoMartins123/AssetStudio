@@ -1884,7 +1884,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void LiveGpu_AlphaToMask_NonMsaaAndDepthOnly_MatchAcrossD3D11VulkanAndOpenGl()
+    public void LiveGpu_AlphaToMask_NonMsaaAndDepthOnly_MatchAcrossDesktopBackends()
     {
         const int size = 128;
         const float cutoffX = 64f;
@@ -1894,7 +1894,8 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         byte expectedB = (byte)MathF.Round(expectedColor.Z * 255f);
 
         var backends = GetAvailableBackends(includeOpenGl: true);
-        Assert.Contains(ShaderPreviewBackendKind.Direct3D11, backends);
+        var referenceBackend = OperatingSystem.IsWindows() ? ShaderPreviewBackendKind.Direct3D11 : ShaderPreviewBackendKind.Vulkan;
+        Assert.Equal(referenceBackend, backends[0]);
         Assert.Contains(ShaderPreviewBackendKind.Vulkan, backends);
         Assert.Contains(ShaderPreviewBackendKind.OpenGL, backends);
 
@@ -2022,7 +2023,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
                     if (d > 2) mismatched++;
                 }
                 Assert.True(mismatched == 0,
-                    $"[{backend}] AlphaToMask non-MSAA cutout parity diverged from Direct3D11: mismatched={mismatched}, maxDelta={maxDelta}.");
+                    $"[{backend}] AlphaToMask non-MSAA cutout parity diverged from {referenceBackend}: mismatched={mismatched}, maxDelta={maxDelta}.");
             }
 
             _output.WriteLine($"[{backend}] AlphaToMask non-MSAA+DepthOnly OK: discarded={discardedCount}, colored={coloredCount}, sample={ReadPixel(pixels, size, 96, 64)}");
@@ -2180,12 +2181,13 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void LiveGpu_GpuOcclusionCulling_MidChunkCbRingWrapSafety_MatchesReferenceOnD3D11AndVulkan()
+    public void LiveGpu_GpuOcclusionCulling_MidChunkCbRingWrapSafety_MatchesUnculledReference()
     {
         const int size = 128;
         const int maxInstances = 16;
         var backends = GetAvailableBackends(includeOpenGl: false);
-        Assert.Contains(ShaderPreviewBackendKind.Direct3D11, backends);
+        if (OperatingSystem.IsWindows())
+            Assert.Contains(ShaderPreviewBackendKind.Direct3D11, backends);
         Assert.Contains(ShaderPreviewBackendKind.Vulkan, backends);
 
         var (_, _, eye, _, _) = CreateFrontCamera(distance: 6f);

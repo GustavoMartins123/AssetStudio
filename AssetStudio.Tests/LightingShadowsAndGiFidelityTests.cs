@@ -25,6 +25,7 @@ using AssetStudio.Avalonia.Services.Vulkan;
 using AssetStudio.Indexing;
 using AssetStudio.Models;
 using Xunit;
+using static AssetStudio.Tests.ShaderTranslationDxbcFixtures;
 using Xunit.Abstractions;
 using NMatrix = System.Numerics.Matrix4x4;
 using NVec2 = System.Numerics.Vector2;
@@ -37,6 +38,13 @@ namespace AssetStudio.Tests;
 public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
+
+    private static IShaderPreviewDevice CreateSceneDevice()
+    {
+        var backend = OperatingSystem.IsWindows() ? ShaderPreviewBackendKind.Direct3D11 : ShaderPreviewBackendKind.Vulkan;
+        Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(backend, GraphicsTestProfile.Software), $"{backend} device is unavailable.");
+        return GraphicsTestProfile.CreateDevice(backend);
+    }
 
     private const string Quality5_3Hash = "4D47EB52C44B5042B1D33F9885218658";
     private const string Quality5_6To2018_1Hash = "581BD504AF272E053722C99937B4C64C";
@@ -95,20 +103,6 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
             return c;
         }
         """;
-
-    [DllImport("d3dcompiler_47.dll", CallingConvention = CallingConvention.Winapi, ExactSpelling = true)]
-    private static extern int D3DCompile(
-        byte[] pSrcData,
-        nuint srcDataSize,
-        nint pSourceName,
-        nint pDefines,
-        nint pInclude,
-        [MarshalAs(UnmanagedType.LPStr)] string pEntrypoint,
-        [MarshalAs(UnmanagedType.LPStr)] string pTarget,
-        uint flags1,
-        uint flags2,
-        out nint ppCode,
-        out nint ppErrorMsgs);
 
     [Fact]
     public void DirectLights_AllTypes_AndPlanckianKelvinCurve_MatchPhysicalExpectations()
@@ -342,8 +336,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
     [Fact]
     public void LightCookies_DynamicAtlasGrowsPastSixteenCookies_AndReusesSlotsInPlace_LiveGpu()
     {
-        Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost(), "D3D11 backend is required on Windows.");
-        using var device = new D3D11PreviewDevice();
+        using var device = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         const int cookieCount = 20;
@@ -582,8 +575,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
         Assert.Equal(NVec4.Zero, sh4.ShAb);
 
         // Gamma project preserves linear unity_SHAr/g/b without re-encoding to sRGB.
-        Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
-        using var device = new D3D11PreviewDevice();
+        using var device = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var lighting = new Scene3DEffectiveLighting(
             NVec3.UnitY, NVec3.One, -NVec3.UnitY, NVec3.Zero, NVec3.Zero, UsingSceneLights: true, "gamma")
@@ -748,8 +740,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
         }
 
         // Per-draw LPPV selection prefers explicit LightProbeVolumeOverridePathId, then smallest containing bounds.
-        Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
-        using var device = new D3D11PreviewDevice();
+        using var device = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var large = new Scene3DLightProbeProxyVolumeInfo(
             GameObjectPathId: 100, "scene.assets", BoundingBoxMode: 0,
@@ -783,9 +774,11 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
         var missingOverride = drawSmallest with { LightProbeVolumeOverridePathId = 300 };
         Assert.Null(resolveMethod.Invoke(renderer, [missingOverride, NVec3.Zero]));
 
-        // D3D11_REQ_TEXTURE3D_U_V_OR_W_DIMENSION applies to the packed four-band width.
+        // Exceed the D3D11 texture limit on Windows. Vulkan has a device-specific limit,
+        // so exercise checked four-band width overflow before any allocation there.
         const int d3d11MaxTexture3dDimension = 2048;
-        var rejected = small with { SourceFileName = "broken.assets", ResolutionX = d3d11MaxTexture3dDimension / 4 + 1 };
+        int maxPackedWidth = device.BackendKind == ShaderPreviewBackendKind.Direct3D11 ? d3d11MaxTexture3dDimension : int.MaxValue;
+        var rejected = small with { SourceFileName = "broken.assets", ResolutionX = maxPackedWidth / 4 + 1 };
         var other = large with { SourceFileName = "other.assets" };
         renderer.SetLightProbeProxyVolumes([rejected, large, other, small]);
         using (device.EnterContextScope())
@@ -1029,14 +1022,13 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void AlphaCutoutShadowMetadata_BuiltInUrpHdrp_AndEvictionSafety_LiveD3D11()
+    public void AlphaCutoutShadowMetadata_BuiltInUrpHdrp_AndEvictionSafety_LiveGpu()
     {
-        Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
-        using var device = new D3D11PreviewDevice();
+        using var device = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
-        byte[] vs = CompileHlsl(SimplePassthroughVsHlsl, "main", "vs_4_0");
-        byte[] ps = CompileHlsl(SimpleAlphaPsHlsl, "main", "ps_4_0");
+        byte[] vs = GetDxbc(SimplePassthroughVsHlsl, "main", "vs_4_0");
+        byte[] ps = GetDxbc(SimpleAlphaPsHlsl, "main", "ps_4_0");
 
         var alphaTex = CreateCheckerAlphaTexture(16, 16) with { AssetCacheKey = "cutout_alpha_tex" };
         var urpPass = new LegacyShaderPreviewPass(
@@ -1147,11 +1139,13 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
         var backends = new List<(string Name, IShaderPreviewDevice Device)>();
         try
         {
-            Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost(), "D3D11 must be available on Windows.");
-            backends.Add(("D3D11", new D3D11PreviewDevice()));
+            if (OperatingSystem.IsWindows())
+            {
+                backends.Add(("D3D11", CreateSceneDevice()));
+            }
 
-            backends.Add(("Vulkan", new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false))));
-            backends.Add(("OpenGL", new OpenGlPreviewDevice()));
+            backends.Add(("Vulkan", GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan)));
+            backends.Add(("OpenGL", GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.OpenGL)));
             string? captureDir = Environment.GetEnvironmentVariable("AS_CAPTURE_LIGHTING_DIR");
             var renders = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             const int w = 160;
@@ -1183,15 +1177,14 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
                 renders[name] = frame.RgbaPixels;
             }
 
-            if (renders.TryGetValue("D3D11", out var d3dPx))
+            string reference = OperatingSystem.IsWindows() ? "D3D11" : "Vulkan";
+            var referencePixels = renders[reference];
+            foreach (var kv in renders)
             {
-                foreach (var kv in renders)
-                {
-                    if (kv.Key == "D3D11") continue;
-                    double mae = ComputeMae(d3dPx, kv.Value);
-                    _output.WriteLine($"Parity D3D11 vs {kv.Key}: MAE={mae:F2}");
-                    Assert.True(mae < 28.0, $"Cross-backend parity MAE too high between D3D11 and {kv.Key}: {mae:F2}");
-                }
+                if (kv.Key == reference) continue;
+                double mae = ComputeMae(referencePixels, kv.Value);
+                _output.WriteLine($"Parity {reference} vs {kv.Key}: MAE={mae:F2}");
+                Assert.True(mae < 28.0, $"Cross-backend parity MAE too high between {reference} and {kv.Key}: {mae:F2}");
             }
         }
         finally
@@ -1204,10 +1197,9 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void ShadowCache_DynamicCubeUpdates_StaticCacheReused_AndMovedStaticClearsGhost_LiveD3D11()
+    public void ShadowCache_DynamicCubeUpdates_StaticCacheReused_AndMovedStaticClearsGhost_LiveGpu()
     {
-        Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
-        using var device = new D3D11PreviewDevice();
+        using var device = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         var (groundVerts, groundIdx) = CreateQuadMesh(12f, 12f);
@@ -2284,7 +2276,7 @@ public sealed class LightingShadowsAndGiFidelityTests(ITestOutputHelper output)
     public void HdrpPhysicalSunlight_WithoutExposureOverride_AppliesAutomaticExposureInsteadOfBlowingOut()
     {
         const int size = 64;
-        using var device = new D3D11PreviewDevice();
+        using var device = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var (verts, idx) = CreateQuadMesh(10f, 10f);
         renderer.AddMesh(1, verts, idx);
@@ -2367,8 +2359,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     int2 coord = int2(uv * _ScreenSize.xy);
     return _BlitTexture.Load(int3(coord, 0));
 }";
-        byte[] vsBc = CompileHlsl(vsHlsl, "main", "vs_4_0");
-        byte[] psBc = CompileHlsl(psHlsl, "main", "ps_4_0");
+        byte[] vsBc = GetDxbc(vsHlsl, "main", "vs_4_0");
+        byte[] psBc = GetDxbc(psHlsl, "main", "ps_4_0");
         var vsStage = new ShaderPreviewStage(vsBc,
             [new ShaderPreviewBuffer("Params", 0, 16, [new ShaderPreviewParameter("_ScreenSize", 1, 1, 4, false, 0, 0)])],
             []);
@@ -2428,7 +2420,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], useSceneLights: true, env, cam.PositionRH) with { Camera = cam };
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false, EnableFog = false, RequireCpuReadback = true };
 
-        using var device = new D3D11PreviewDevice();
+        using var device = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.SetUrpFeatureMaterial(feature.OrderIndex, fsScene, bindBlitToCameraOpaque: true);
         var frame = renderer.Render([], cam.View, cam.Projection(size, size), cam.PositionRH, size, size, 0f, CancellationToken.None, opts, lighting, 0.1f, 50f);
@@ -2467,7 +2459,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], useSceneLights: true, env, cam.PositionRH) with { Camera = cam };
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = true, EnableFog = true, RequireCpuReadback = true };
 
-        using var device = new D3D11PreviewDevice();
+        using var device = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var frame = renderer.Render([], cam.View, cam.Projection(size, size), cam.PositionRH, size, size, 0f, CancellationToken.None, opts, lighting, 0.3f, 1000f);
 
@@ -2651,61 +2643,6 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         ["z"] = z,
         ["w"] = w
     };
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate nint BlobGetBufferPointerProc(nint self);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate nuint BlobGetBufferSizeProc(nint self);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate uint ComReleaseProc(nint self);
-
-    private static byte[] CompileHlsl(string hlsl, string entryPoint, string profile)
-    {
-        byte[] srcBytes = Encoding.UTF8.GetBytes(hlsl);
-        int hr = D3DCompile(srcBytes, (nuint)srcBytes.Length, 0, 0, 0, entryPoint, profile, 0, 0, out nint codeBlob, out nint errBlob);
-        try
-        {
-            if (hr < 0 || codeBlob == 0)
-            {
-                string errText = errBlob != 0 ? Encoding.UTF8.GetString(ReadBlobBytes(errBlob)) : $"HRESULT 0x{hr:X8}";
-                throw new InvalidOperationException($"HLSL compilation ({profile}/{entryPoint}) failed: {errText}");
-            }
-            return ReadBlobBytes(codeBlob);
-        }
-        finally
-        {
-            ReleaseCom(codeBlob);
-            ReleaseCom(errBlob);
-        }
-    }
-
-    private static byte[] ReadBlobBytes(nint blob)
-    {
-        nint vtbl = Marshal.ReadIntPtr(blob);
-        var getPtr = Marshal.GetDelegateForFunctionPointer<BlobGetBufferPointerProc>(Marshal.ReadIntPtr(vtbl, 3 * IntPtr.Size));
-        var getSize = Marshal.GetDelegateForFunctionPointer<BlobGetBufferSizeProc>(Marshal.ReadIntPtr(vtbl, 4 * IntPtr.Size));
-        nint ptr = getPtr(blob);
-        int size = checked((int)getSize(blob));
-        if (ptr == 0 || size == 0)
-        {
-            return [];
-        }
-        var result = new byte[size];
-        Marshal.Copy(ptr, result, 0, size);
-        return result;
-    }
-
-    private static void ReleaseCom(nint comPtr)
-    {
-        if (comPtr != 0)
-        {
-            nint vtbl = Marshal.ReadIntPtr(comPtr);
-            var release = Marshal.GetDelegateForFunctionPointer<ComReleaseProc>(Marshal.ReadIntPtr(vtbl, 2 * IntPtr.Size));
-            _ = release(comPtr);
-        }
-    }
 
     private static byte[] BuildQualitySettingsBinary(
         string unityVersion,
@@ -3570,10 +3507,9 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     }
 
     [Fact]
-    public void AdditionalLightShadowPass_WithoutDirectionalShadowCaster_ExecutesCleanlyLiveD3D11()
+    public void AdditionalLightShadowPass_WithoutDirectionalShadowCaster_ExecutesCleanlyLiveGpu()
     {
-        Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
-        using var device = new D3D11PreviewDevice();
+        using var device = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         var (groundVerts, groundIdx) = CreateQuadMesh(12f, 12f);
@@ -3758,8 +3694,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     [Fact]
     public void HdrpSky_AmbientModeZeroWithZeroProbe_DoesNotHijackIblWithBuiltinAmbientSkyColor()
     {
-        Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
-        using var device = new D3D11PreviewDevice();
+        using var device = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         var resolveMethod = typeof(ShaderPreviewRenderer.SceneRenderer).GetMethod(

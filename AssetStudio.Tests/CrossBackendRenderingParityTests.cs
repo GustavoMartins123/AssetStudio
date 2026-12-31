@@ -2,9 +2,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using System.Text;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.OpenGl;
@@ -12,6 +12,7 @@ using AssetStudio.Avalonia.Services.SpirV;
 using AssetStudio.Avalonia.Services.VisualComparison;
 using AssetStudio.Avalonia.Services.Vulkan;
 using Xunit;
+using static AssetStudio.Tests.ShaderTranslationDxbcFixtures;
 using Xunit.Abstractions;
 using Mat4 = System.Numerics.Matrix4x4;
 using Vec2 = System.Numerics.Vector2;
@@ -43,48 +44,13 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
         public uint Pad0;
     }
 
-    private static BackendChoice[] GetRequiredBackends()
-    {
-        var choices = new List<BackendChoice>(3);
-        if (OperatingSystem.IsWindows())
-        {
-            Assert.True(
-                Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11),
-                "Direct3D11 backend must be available on Windows.");
-            choices.Add(new(ShaderPreviewBackendKind.Direct3D11, false));
-        }
-
-        if (Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan, forceSoftware: false))
-        {
-            choices.Add(new(ShaderPreviewBackendKind.Vulkan, false));
-        }
-        else if (Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan, forceSoftware: true))
-        {
-            choices.Add(new(ShaderPreviewBackendKind.Vulkan, true));
-        }
-        else
-        {
-            Assert.Fail("Vulkan backend must be available (hardware or software).");
-        }
-
-        if (Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.OpenGL, forceSoftware: false))
-        {
-            choices.Add(new(ShaderPreviewBackendKind.OpenGL, false));
-        }
-        else if (Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.OpenGL, forceSoftware: true))
-        {
-            choices.Add(new(ShaderPreviewBackendKind.OpenGL, true));
-        }
-        else
-        {
-            Assert.Fail("OpenGL backend must be available (hardware or software).");
-        }
-
-        return choices.ToArray();
-    }
+    private static BackendChoice[] GetRequiredBackends() =>
+        GraphicsTestProfile.RequiredBackends()
+            .Select(kind => new BackendChoice(kind, GraphicsTestProfile.Software))
+            .ToArray();
 
     private static IShaderPreviewDevice CreateDevice(BackendChoice backend) =>
-        Scene3DVisualCaptureService.CreateHeadlessDevice(backend.Kind, backend.ForceSoftware);
+        GraphicsTestProfile.CreateDevice(backend.Kind);
 
     private static void ValidateSpirV(byte[] spirv, string label, string targetEnv = "vulkan1.1")
     {
@@ -239,7 +205,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
             struct VsIn { float3 pos : POSITION; };
             float4 main(VsIn input) : SV_Position { return float4(input.pos, 1.0); }
             """;
-        byte[] fsVsDxbc = CompileHlslDxbc(fsVsHlsl, "main", "vs_5_0");
+        byte[] fsVsDxbc = GetDxbc(fsVsHlsl, "main", "vs_5_0");
 
         // Verify sample_c_lz broadcast across all four channels (.y, .z, .w == .x).
         const string sampleCPsHlsl = """
@@ -251,7 +217,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                 return float4(s.x, s.y, s.z, s.w);
             }
             """;
-        byte[] sampleCPsDxbc = CompileHlslDxbc(sampleCPsHlsl, "main", "ps_5_0");
+        byte[] sampleCPsDxbc = GetDxbc(sampleCPsHlsl, "main", "ps_5_0");
         byte[] sampleCSpv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(sampleCPsDxbc), VulkanShaderTargetProfile.DefaultVulkan11);
         ValidateSpirV(sampleCSpv, "SampleCBroadcastPs");
         var sampleCGlsl = DxbcToGlslTranslator.TranslateGraphics(new DxbcGraphicsTranslationRequest(fsVsDxbc, sampleCPsDxbc, GlslTargetProfile.OpenGl45Core));
@@ -291,7 +257,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                 return float4(r, g, b, 1.0);
             }
             """;
-        byte[] numericPsDxbc = CompileHlslDxbc(numericPsHlsl, "main", "ps_5_0");
+        byte[] numericPsDxbc = GetDxbc(numericPsHlsl, "main", "ps_5_0");
         ValidateSpirV(VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(numericPsDxbc), VulkanShaderTargetProfile.DefaultVulkan11), "NumericEdgeCasesPs");
 
         // Validate RawBuffer resinfo byte length and typed Buffer<float2> stride via both SPIR-V and GLSL translators.
@@ -309,7 +275,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                 gOut[0] = byteLen + elemCount + (uint)(gBuf2.Load(1).y * 100.0);
             }
             """;
-        byte[] resinfoCsDxbc = CompileHlslDxbc(resinfoCsHlsl, "main", "cs_5_0");
+        byte[] resinfoCsDxbc = GetDxbc(resinfoCsHlsl, "main", "cs_5_0");
         ValidateSpirV(VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(resinfoCsDxbc), VulkanShaderTargetProfile.DefaultVulkan11), "RawResinfoAndTypedBufCs");
         var resinfoGlsl = DxbcToGlslTranslator.TranslateCompute(new DxbcComputeTranslationRequest(resinfoCsDxbc, GlslTargetProfile.OpenGl45Core));
         Assert.Contains(".data.length()) * 4u", resinfoGlsl.Compute.GlslSource, StringComparison.Ordinal);
@@ -325,7 +291,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                 return o;
             }
             """;
-        byte[] cullVsDxbc = CompileHlslDxbc(cullVsHlsl, "main", "vs_5_0");
+        byte[] cullVsDxbc = GetDxbc(cullVsHlsl, "main", "vs_5_0");
         var cullProfile = VulkanShaderTargetProfile.DefaultVulkan11 with { SupportsCullDistance = true };
         ValidateSpirV(VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(cullVsDxbc), cullProfile), "CullDistanceVs");
         var cullGlsl = DxbcToGlslTranslator.TranslateGraphics(new DxbcGraphicsTranslationRequest(cullVsDxbc, sampleCPsDxbc, GlslTargetProfile.OpenGl45Core));
@@ -347,7 +313,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
             [patchconstantfunc("PatchConst")]
             Cp main(InputPatch<Cp, 3> p, uint id : SV_OutputControlPointID) { return p[id]; }
             """;
-        byte[] hsDxbc = CompileHlslDxbc(hsHlsl, "main", "hs_5_0");
+        byte[] hsDxbc = GetDxbc(hsHlsl, "main", "hs_5_0");
         ValidateSpirV(VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(hsDxbc), VulkanShaderTargetProfile.DefaultVulkan11 with { SupportsTessellationShader = true }), "MultiTessFactorHs");
 
         byte[] passDepthData = new byte[4 * 4];
@@ -442,8 +408,8 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                 return gTex.SampleLevel(gSamp, float2(0.5, 0.5), 0.0);
             }
             """;
-        byte[] vsDxbc = CompileHlslDxbc(fsVsHlsl, "main", "vs_5_0");
-        byte[] psDxbc = CompileHlslDxbc(sampleA8PsHlsl, "main", "ps_5_0");
+        byte[] vsDxbc = GetDxbc(fsVsHlsl, "main", "vs_5_0");
+        byte[] psDxbc = GetDxbc(sampleA8PsHlsl, "main", "ps_5_0");
 
         byte[] srgbSrcBytes = new byte[4 * 4 * 4];
         for (int i = 0; i < 16; i++)
@@ -572,7 +538,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                             return gCube.SampleLevel(gSamp, dir, mip);
                         }
                         """;
-                    byte[] cubeSamplePsDxbc = CompileHlslDxbc(cubeSamplePsHlsl, "main", "ps_5_0");
+                    byte[] cubeSamplePsDxbc = GetDxbc(cubeSamplePsHlsl, "main", "ps_5_0");
                     byte[] cubePx = RenderFullscreen(device, vsDxbc, cubeSamplePsDxbc, 6, 2, PreviewTextureFormat.Rgba8Unorm, d =>
                     {
                         d.SetTexture(ShaderPreviewProgramKind.Pixel, 0, cube);
@@ -601,7 +567,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                             return gVol.SampleLevel(gSamp, float3(0.5, 0.5, 0.875), mip);
                         }
                         """;
-                    byte[] tex3DSamplePsDxbc = CompileHlslDxbc(tex3DSamplePsHlsl, "main", "ps_5_0");
+                    byte[] tex3DSamplePsDxbc = GetDxbc(tex3DSamplePsHlsl, "main", "ps_5_0");
                     byte[] volPx = RenderFullscreen(device, vsDxbc, tex3DSamplePsDxbc, 2, 2, PreviewTextureFormat.Rgba8Unorm, d =>
                     {
                         d.SetTexture(ShaderPreviewProgramKind.Pixel, 0, tex3DDst);
@@ -660,8 +626,8 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                 tri.Append(input[2]);
             }
             """;
-        byte[] vsDxbc = CompileHlslDxbc(vsHlsl, "main", "vs_5_0");
-        byte[] gsDxbc = CompileHlslDxbc(gsHlsl, "main", "gs_5_0");
+        byte[] vsDxbc = GetDxbc(vsHlsl, "main", "vs_5_0");
+        byte[] gsDxbc = GetDxbc(gsHlsl, "main", "gs_5_0");
 
         var baseProfile = VulkanShaderTargetProfile.DefaultVulkan11 with
         {
@@ -702,7 +668,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                 return float4(a, b, c, 1.0);
             }
             """;
-        byte[] shadowAllPsDxbc = CompileHlslDxbc(shadowAllPsHlsl, "main", "ps_5_0");
+        byte[] shadowAllPsDxbc = GetDxbc(shadowAllPsHlsl, "main", "ps_5_0");
         ValidateSpirV(VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(shadowAllPsDxbc), VulkanShaderTargetProfile.DefaultVulkan11), "ShadowAllDimsPs");
 
         byte[] depthPass1 = new byte[4 * 4];
@@ -810,9 +776,9 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
             float4 main(float4 pos : SV_Position) : SV_Target0 { return gIn[0]; }
             """;
 
-        byte[] csDxbc = CompileHlslDxbc(writeCsHlsl, "main", "cs_5_0");
-        byte[] vsDxbc = CompileHlslDxbc(vsHlsl, "main", "vs_5_0");
-        byte[] psDxbc = CompileHlslDxbc(readPsHlsl, "main", "ps_5_0");
+        byte[] csDxbc = GetDxbc(writeCsHlsl, "main", "cs_5_0");
+        byte[] vsDxbc = GetDxbc(vsHlsl, "main", "vs_5_0");
+        byte[] psDxbc = GetDxbc(readPsHlsl, "main", "ps_5_0");
         ValidateSpirV(VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(csDxbc), VulkanShaderTargetProfile.DefaultVulkan11), "ComputeWriteCs");
         ValidateSpirV(VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(psDxbc), VulkanShaderTargetProfile.DefaultVulkan11), "GraphicsReadPs");
 
@@ -822,8 +788,8 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
         const string redPsHlsl = """
             float4 main(float4 pos : SV_Position) : SV_Target0 { return float4(1.0, 0.0, 0.0, 1.0); }
             """;
-        byte[] greenPsDxbc = CompileHlslDxbc(greenPsHlsl, "main", "ps_5_0");
-        byte[] redPsDxbc = CompileHlslDxbc(redPsHlsl, "main", "ps_5_0");
+        byte[] greenPsDxbc = GetDxbc(greenPsHlsl, "main", "ps_5_0");
+        byte[] redPsDxbc = GetDxbc(redPsHlsl, "main", "ps_5_0");
 
         foreach (var backend in GetRequiredBackends())
         {
@@ -968,62 +934,5 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
             }
             _output.WriteLine($"{backend.Kind}: compute->graphics barrier, depth/stencil clear preservation, and VRAM metrics verified.");
         }
-    }
-
-    [DllImport("d3dcompiler_47.dll", CallingConvention = CallingConvention.Winapi)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern int D3DCompile(
-        byte[] srcData, nuint srcDataSize, nint sourceName, nint defines, nint include,
-        [MarshalAs(UnmanagedType.LPStr)] string entrypoint, [MarshalAs(UnmanagedType.LPStr)] string target,
-        uint flags1, uint flags2, out nint code, out nint errorMsgs);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate nint BlobGetBufferPointerProc(nint blob);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate nuint BlobGetBufferSizeProc(nint blob);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate uint ComReleaseProc(nint obj);
-
-    private static byte[] CompileHlslDxbc(string hlsl, string entry, string target)
-    {
-        byte[] src = Encoding.UTF8.GetBytes(hlsl);
-        int hr = D3DCompile(src, (nuint)src.Length, 0, 0, 0, entry, target, 0, 0, out nint code, out nint err);
-        try
-        {
-            if (hr < 0 || code == 0)
-            {
-                string msg = err != 0 ? Encoding.UTF8.GetString(ReadComBlob(err)) : $"0x{hr:X8}";
-                throw new InvalidOperationException($"D3DCompile({target}) failed: {msg}");
-            }
-            return ReadComBlob(code);
-        }
-        finally
-        {
-            ReleaseCom(err);
-            ReleaseCom(code);
-        }
-    }
-
-    private static byte[] ReadComBlob(nint blob)
-    {
-        nint vtbl = Marshal.ReadIntPtr(blob);
-        var getPtr = Marshal.GetDelegateForFunctionPointer<BlobGetBufferPointerProc>(Marshal.ReadIntPtr(vtbl, 3 * IntPtr.Size));
-        var getSize = Marshal.GetDelegateForFunctionPointer<BlobGetBufferSizeProc>(Marshal.ReadIntPtr(vtbl, 4 * IntPtr.Size));
-        nint ptr = getPtr(blob);
-        int len = checked((int)getSize(blob));
-        if (ptr == 0 || len == 0) return [];
-        byte[] data = new byte[len];
-        Marshal.Copy(ptr, data, 0, len);
-        return data;
-    }
-
-    private static void ReleaseCom(nint obj)
-    {
-        if (obj == 0) return;
-        nint vtbl = Marshal.ReadIntPtr(obj);
-        var release = Marshal.GetDelegateForFunctionPointer<ComReleaseProc>(Marshal.ReadIntPtr(vtbl, 2 * IntPtr.Size));
-        _ = release(obj);
     }
 }

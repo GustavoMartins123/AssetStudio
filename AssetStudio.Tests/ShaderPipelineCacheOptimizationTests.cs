@@ -885,7 +885,13 @@ public sealed class ShaderPipelineCacheOptimizationTests
     [Fact]
     public void D3D11PreviewDevice_DeduplicatesShadersInputLayoutsAndStatesWithoutLeaks()
     {
-        Assert.True(OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost(), "D3D11 device must be available on this Windows host.");
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.False(D3D11PreviewDevice.IsSupportedOnCurrentHost());
+            Assert.Throws<PlatformNotSupportedException>(() => new D3D11PreviewDevice());
+            return;
+        }
+        Assert.True(D3D11PreviewDevice.IsSupportedOnCurrentHost(), "D3D11 device must be available on this Windows host.");
 
         using var device = new D3D11PreviewDevice();
         byte[] vsCode = SceneRendererBuiltinShaders.FallbackPbrVs;

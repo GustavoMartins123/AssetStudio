@@ -50,6 +50,7 @@ public sealed class HdrpReferenceScenesTests(ITestOutputHelper output)
         var service = new Scene3DVisualCaptureService();
         var request = new VisualCaptureRequest(
             Backend: backend,
+            ForceSoftware: GraphicsTestProfile.Software,
             Width: CaptureWidth,
             Height: CaptureHeight,
             EnableShadows: true,
@@ -261,28 +262,30 @@ public sealed class HdrpReferenceScenesTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void LiveGpu_D3D11VsVulkanParity_MatchesAcrossAllFourHdrpReferenceScenes()
+    public void LiveGpu_VulkanParity_MatchesAcrossAllFourHdrpReferenceScenes()
     {
-        Assert.True(OperatingSystem.IsWindows(), "D3D11 vs Vulkan parity requires Windows host.");
-        Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11),
-            "Direct3D11 backend must be available.");
+        var referenceBackend = OperatingSystem.IsWindows() ? ShaderPreviewBackendKind.Direct3D11 : ShaderPreviewBackendKind.OpenGL;
+        Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(referenceBackend),
+            $"{referenceBackend} backend must be available.");
         Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan),
             "Vulkan backend must be available.");
 
         foreach (var kind in HdrpVisualReferenceBuilder.AllKinds)
         {
             var scene = HdrpVisualReferenceBuilder.BuildReferenceScene(kind, CaptureWidth, CaptureHeight);
-            var d3d = Capture(scene, ShaderPreviewBackendKind.Direct3D11, captureHdr: true);
+            var reference = Capture(scene, referenceBackend, captureHdr: true);
             var vk = Capture(scene, ShaderPreviewBackendKind.Vulkan, captureHdr: true);
+            Assert.Equal(referenceBackend, reference.Conditions.BackendKind);
+            Assert.Equal(ShaderPreviewBackendKind.Vulkan, vk.Conditions.BackendKind);
 
-            var (metrics, regionResults, _, _) = VisualImageMetrics.Compare(d3d.Image, vk.Image, scene.RegionsOfInterest);
+            var (metrics, regionResults, _, _) = VisualImageMetrics.Compare(reference.Image, vk.Image, scene.RegionsOfInterest);
             _output.WriteLine(
-                $"[{kind}] D3D11 vs Vulkan: SSIM={metrics.Ssim:F4}, MAE={metrics.MaeRgb:F2}, RMSE={metrics.RmseRgb:F2}, DeltaE={metrics.MeanDeltaE76:F2}");
+                $"[{kind}] {referenceBackend} vs Vulkan: SSIM={metrics.Ssim:F4}, MAE={metrics.MaeRgb:F2}, RMSE={metrics.RmseRgb:F2}, DeltaE={metrics.MeanDeltaE76:F2}");
 
             Assert.True(metrics.Ssim >= 0.90,
-                $"[{kind}] D3D11 vs Vulkan SSIM must remain high; got {metrics.Ssim:F4} (MAE={metrics.MaeRgb:F2}).");
+                $"[{kind}] {referenceBackend} vs Vulkan SSIM must remain high. Got {metrics.Ssim:F4} (MAE={metrics.MaeRgb:F2}).");
             Assert.True(metrics.MaeRgb <= 12.0,
-                $"[{kind}] D3D11 vs Vulkan MAE must stay tightly bounded; got {metrics.MaeRgb:F2} (SSIM={metrics.Ssim:F4}).");
+                $"[{kind}] {referenceBackend} vs Vulkan MAE must stay tightly bounded. Got {metrics.MaeRgb:F2} (SSIM={metrics.Ssim:F4}).");
             Assert.Equal(scene.RegionsOfInterest.Count, regionResults.Count);
         }
     }

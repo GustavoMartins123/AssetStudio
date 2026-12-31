@@ -28,19 +28,14 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
 
     private static readonly Lazy<(bool Available, string? Reason)> VulkanAvailability = new(static () =>
     {
-        bool available = VulkanPreviewDevice.IsAvailable(out string? reason, forceSoftware: false);
+        bool available = VulkanPreviewDevice.IsAvailable(out string? reason, forceSoftware: GraphicsTestProfile.Software);
         return (available, reason);
     });
 
-    private static readonly Lazy<bool> D3D11Supported = new(static () =>
-        OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
-
-    private bool EnsureVulkanAvailable()
+    private static void EnsureVulkanAvailable()
     {
         var (available, reason) = VulkanAvailability.Value;
-        if (available) return true;
-        _output.WriteLine($"Skipping live Vulkan GPU test: {reason}");
-        return false;
+        Assert.True(available, reason);
     }
 
     // -------------------------------------------------------------------------
@@ -87,7 +82,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
     [Fact]
     public void SceneRenderer_VulkanBindlessAndMdi_MatchesFallbackAndD3D11_WithReducedDrawsAndDescriptors()
     {
-        if (!EnsureVulkanAvailable()) return;
+        EnsureVulkanAvailable();
 
         const int width = 160;
         const int height = 120;
@@ -110,7 +105,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         VulkanDeviceStats fbStats;
         int fbSrDraws;
         using (var vkFb = new VulkanPreviewDevice(new VulkanContextOptions(
-            ForceSoftware: false,
+            ForceSoftware: GraphicsTestProfile.Software,
             DisableMultiDrawIndirect: true,
             DisableDrawIndirectCount: true,
             DisableBindlessTextures: true)))
@@ -131,7 +126,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
 
         byte[] defPixels;
         VulkanDeviceStats defStats;
-        using (var vkDef = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false)))
+        using (var vkDef = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software)))
         using (var srDef = new ShaderPreviewRenderer.SceneRenderer(vkDef))
         {
             scene.Upload(srDef);
@@ -172,7 +167,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         Assert.Equal(0.0, maeFb);
 
         // Verify MDI-only mode (bindless disabled, MDI enabled) matches fallback bit-for-bit.
-        using (var vkMdi = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false, DisableBindlessTextures: true)))
+        using (var vkMdi = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software, DisableBindlessTextures: true)))
         using (var srMdi = new ShaderPreviewRenderer.SceneRenderer(vkMdi))
         {
             scene.Upload(srMdi);
@@ -193,9 +188,9 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         }
 
         // Verify native Windows Direct3D 11 preservation & visual parity.
-        if (D3D11Supported.Value)
+        if (OperatingSystem.IsWindows())
         {
-            using var d3d = new D3D11PreviewDevice();
+            using var d3d = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
             using var srD3d = new ShaderPreviewRenderer.SceneRenderer(d3d);
             scene.Upload(srD3d);
             var d3dFrame = srD3d.Render(scene.Draws, scene.View, scene.Proj, scene.Eye, width, height, 0f, CancellationToken.None, opts, null, scene.Near, scene.Far);
@@ -211,7 +206,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
     [Fact]
     public void SceneRenderer_VulkanCapabilityGatingMatrix_DegradesGracefullyWithExactParity()
     {
-        if (!EnsureVulkanAvailable()) return;
+        EnsureVulkanAvailable();
 
         const int width = 128;
         const int height = 96;
@@ -227,7 +222,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
 
         byte[] referencePixels;
         using (var vkRef = new VulkanPreviewDevice(new VulkanContextOptions(
-            ForceSoftware: false,
+            ForceSoftware: GraphicsTestProfile.Software,
             DisableMultiDrawIndirect: true,
             DisableDrawIndirectCount: true,
             DisableBindlessTextures: true)))
@@ -240,12 +235,12 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
 
         var configs = new (string Name, VulkanContextOptions Options, bool ExpectMdiDisabled)[]
         {
-            ("NoPartiallyBound", new VulkanContextOptions(ForceSoftware: false, DisablePartiallyBoundDescriptors: true), false),
-            ("NoUpdateAfterBind", new VulkanContextOptions(ForceSoftware: false, DisableUpdateAfterBindDescriptors: true), false),
-            ("NoFirstInstance", new VulkanContextOptions(ForceSoftware: false, DisableDrawIndirectFirstInstance: true), true),
-            ("NoIndirectCount", new VulkanContextOptions(ForceSoftware: false, DisableDrawIndirectCount: true), false),
-            ("NoMdi", new VulkanContextOptions(ForceSoftware: false, DisableMultiDrawIndirect: true), true),
-            ("NoBindless", new VulkanContextOptions(ForceSoftware: false, DisableBindlessTextures: true), false),
+            ("NoPartiallyBound", new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software, DisablePartiallyBoundDescriptors: true), false),
+            ("NoUpdateAfterBind", new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software, DisableUpdateAfterBindDescriptors: true), false),
+            ("NoFirstInstance", new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software, DisableDrawIndirectFirstInstance: true), true),
+            ("NoIndirectCount", new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software, DisableDrawIndirectCount: true), false),
+            ("NoMdi", new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software, DisableMultiDrawIndirect: true), true),
+            ("NoBindless", new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software, DisableBindlessTextures: true), false),
         };
 
         foreach (var (name, vkOpts, expectMdiDisabled) in configs)
@@ -268,7 +263,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
     [Fact]
     public void SceneRenderer_VulkanGpuOcclusionCulling_MdiCountAndNoCountModes_MatchNonCulledAndRescueDisocclusion()
     {
-        if (!EnsureVulkanAvailable()) return;
+        EnsureVulkanAvailable();
 
         const int width = 160;
         const int height = 120;
@@ -298,7 +293,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         // 4: static camera with occluder wall removed (draw-list change forces disocclusion rescue)
         byte[][] refFrames = new byte[frameCount][];
         using (var vkRef = new VulkanPreviewDevice(new VulkanContextOptions(
-            ForceSoftware: false, DisableMultiDrawIndirect: true, DisableDrawIndirectCount: true, DisableBindlessTextures: true)))
+            ForceSoftware: GraphicsTestProfile.Software, DisableMultiDrawIndirect: true, DisableDrawIndirectCount: true, DisableBindlessTextures: true)))
         using (var srRef = new ShaderPreviewRenderer.SceneRenderer(vkRef))
         {
             scene.Upload(srRef);
@@ -317,9 +312,9 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
 
         var modes = new (string Name, VulkanContextOptions Options, bool ExpectCount, bool ExpectMdi)[]
         {
-            ("Vulkan_Default_MdiCount", new VulkanContextOptions(ForceSoftware: false), true, true),
-            ("Vulkan_MdiNoIndirectCount", new VulkanContextOptions(ForceSoftware: false, DisableDrawIndirectCount: true), false, true),
-            ("Vulkan_FallbackNoMdi", new VulkanContextOptions(ForceSoftware: false, DisableMultiDrawIndirect: true, DisableDrawIndirectCount: true, DisableBindlessTextures: true), false, false),
+            ("Vulkan_Default_MdiCount", new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software), true, true),
+            ("Vulkan_MdiNoIndirectCount", new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software, DisableDrawIndirectCount: true), false, true),
+            ("Vulkan_FallbackNoMdi", new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software, DisableMultiDrawIndirect: true, DisableDrawIndirectCount: true, DisableBindlessTextures: true), false, false),
         };
 
         foreach (var (name, vkOpts, expectCount, expectMdi) in modes)
@@ -370,9 +365,9 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         }
 
         // Cross-check D3D11 GPU culling parity on Windows.
-        if (D3D11Supported.Value)
+        if (OperatingSystem.IsWindows())
         {
-            using var d3d = new D3D11PreviewDevice();
+            using var d3d = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
             using var srD3d = new ShaderPreviewRenderer.SceneRenderer(d3d);
             scene.Upload(srD3d);
             for (int f = 0; f < frameCount; f++)
@@ -397,7 +392,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
     [Fact]
     public void SceneRenderer_VulkanRealInstancedMultiSubmeshMdi_MatchesD3D11AndFallback()
     {
-        if (!EnsureVulkanAvailable()) return;
+        EnsureVulkanAvailable();
 
         const int width = 160;
         const int height = 120;
@@ -446,7 +441,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         byte[] fbPixels;
         long fbDrawCalls;
         using (var vkFb = new VulkanPreviewDevice(new VulkanContextOptions(
-            ForceSoftware: false, DisableMultiDrawIndirect: true, DisableDrawIndirectCount: true, DisableBindlessTextures: true)))
+            ForceSoftware: GraphicsTestProfile.Software, DisableMultiDrawIndirect: true, DisableDrawIndirectCount: true, DisableBindlessTextures: true)))
         using (var srFb = new ShaderPreviewRenderer.SceneRenderer(vkFb))
         {
             srFb.AddSharedVertexMeshSlices(s0, s1, null, indices, slices);
@@ -458,7 +453,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         }
 
         byte[] mdiPixels;
-        using (var vkMdi = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false)))
+        using (var vkMdi = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software)))
         using (var srMdi = new ShaderPreviewRenderer.SceneRenderer(vkMdi))
         {
             srMdi.AddSharedVertexMeshSlices(s0, s1, null, indices, slices);
@@ -482,21 +477,62 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         Assert.Equal(0, maxFb);
         Assert.Equal(0.0, maeFb);
 
-        if (D3D11Supported.Value)
+        byte[] RenderReference(ShaderPreviewBackendKind backend)
         {
-            using var d3d = new D3D11PreviewDevice();
-            using var srD3d = new ShaderPreviewRenderer.SceneRenderer(d3d);
-            srD3d.AddSharedVertexMeshSlices(s0, s1, null, indices, slices);
-            srD3d.AddMaterial(1, instMat);
-            var d3dPixels = srD3d.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, opts, null, 0.2f, 100f).RgbaPixels.ToArray();
-            var (maeD3d, maxD3d) = ComparePixels(mdiPixels, d3dPixels);
-            Assert.Equal(0, maxD3d);
-            Assert.Equal(0.0, maeD3d);
+            using var device = GraphicsTestProfile.CreateDevice(backend);
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
+            renderer.AddSharedVertexMeshSlices(s0, s1, null, indices, slices);
+            renderer.AddMaterial(1, instMat);
+            var frame = renderer.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, opts, null, 0.2f, 100f);
+            Assert.True(renderer.LastFrameDrawCallCount > 0);
+            return frame.RgbaPixels.ToArray();
+        }
+
+        void RequireIdentical(string pair, byte[] left, byte[] right)
+        {
+            Assert.Equal(width * height * 4, left.Length);
+            Assert.Equal(left.Length, right.Length);
+            var (mae, max) = ComparePixels(left, right);
+            _output.WriteLine($"{pair}: MAE={mae:F6}, max={max}");
+            Assert.Equal(0, max);
+            Assert.Equal(0.0, mae);
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            var d3dPixels = RenderReference(ShaderPreviewBackendKind.Direct3D11);
+            if (GraphicsTestProfile.Software)
+            {
+                // Vulkan MDI and individual draws were compared on lavapipe above.
+                // WARP cannot run Vulkan. Compare its two Direct3D APIs on the same adapter.
+                var (mae, max) = ComparePixels(mdiPixels, d3dPixels);
+                _output.WriteLine($"Different adapters (lavapipe/WARP): MAE={mae:F6}, max={max}");
+                RequireIdentical("WARP D3D11/D3D12", d3dPixels, RenderReference(ShaderPreviewBackendKind.Direct3D12));
+            }
+            else
+            {
+                RequireIdentical("Vulkan/D3D11", mdiPixels, d3dPixels);
+            }
         }
     }
 
-    [Fact]
-    public void SceneRenderer_GpuOcclusionCulling_StaticCameraAdvancingTime_SkipsRescueForStaticAndRescuesAnimated()
+    public static TheoryData<ShaderPreviewBackendKind> ScenePassBackends
+    {
+        get
+        {
+            var cases = new TheoryData<ShaderPreviewBackendKind> { ShaderPreviewBackendKind.Vulkan };
+            if (OperatingSystem.IsWindows())
+                cases.Add(ShaderPreviewBackendKind.Direct3D11);
+            return cases;
+        }
+    }
+
+    private static IShaderPreviewDevice CreateScenePassDevice(ShaderPreviewBackendKind backend) =>
+        GraphicsTestProfile.CreateDevice(backend);
+
+    [Theory]
+    [MemberData(nameof(ScenePassBackends))]
+    public void SceneRenderer_GpuOcclusionCulling_StaticCameraAdvancingTime_SkipsRescueForStaticAndRescuesAnimated(ShaderPreviewBackendKind backend)
     {
         const int width = 160;
         const int height = 120;
@@ -537,61 +573,53 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         };
         var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], false, env, eye);
 
-        Func<IShaderPreviewDevice>[] devices =
-        [
-            static () => new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false)),
-            static () => new D3D11PreviewDevice()
-        ];
-
-        foreach (var createDevice in devices)
+        using (var dev = CreateScenePassDevice(backend))
+        using (var srStatic = new ShaderPreviewRenderer.SceneRenderer(dev))
         {
-            using (var dev = createDevice())
-            using (var srStatic = new ShaderPreviewRenderer.SceneRenderer(dev))
+            srStatic.AddMesh(1, quadVerts, quadIdx);
+            srStatic.AddMaterial(1, staticMat);
+            byte[]? prevStatic = null;
+            for (int f = 0; f < 3; f++)
             {
-                srStatic.AddMesh(1, quadVerts, quadIdx);
-                srStatic.AddMaterial(1, staticMat);
-                byte[]? prevStatic = null;
-                for (int f = 0; f < 3; f++)
+                var frame = srStatic.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, opts, lighting, 0.2f, 100f);
+                Assert.True(srStatic.LastGpuHiZBuildActive);
+                Assert.False(srStatic.LastGpuPhase2RescueDispatched,
+                    $"[{dev.BackendName}] Frame {f}: static non-animated scene must not dispatch rescue when only Time advances.");
+                if (prevStatic != null)
                 {
-                    var frame = srStatic.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, opts, lighting, 0.2f, 100f);
-                    Assert.True(srStatic.LastGpuHiZBuildActive);
-                    Assert.False(srStatic.LastGpuPhase2RescueDispatched,
-                        $"[{dev.BackendName}] Frame {f}: static non-animated scene must not dispatch rescue when only Time advances.");
-                    if (prevStatic != null)
-                    {
-                        var (mae, maxDiff) = ComparePixels(frame.RgbaPixels.ToArray(), prevStatic);
-                        Assert.Equal(0, maxDiff);
-                        Assert.Equal(0.0, mae);
-                    }
-                    prevStatic = frame.RgbaPixels.ToArray();
+                    var (mae, maxDiff) = ComparePixels(frame.RgbaPixels.ToArray(), prevStatic);
+                    Assert.Equal(0, maxDiff);
+                    Assert.Equal(0.0, mae);
                 }
+                prevStatic = frame.RgbaPixels.ToArray();
             }
+        }
 
-            using (var dev = createDevice())
-            using (var srAnim = new ShaderPreviewRenderer.SceneRenderer(dev))
+        using (var dev = CreateScenePassDevice(backend))
+        using (var srAnim = new ShaderPreviewRenderer.SceneRenderer(dev))
+        {
+            srAnim.AddMesh(1, quadVerts, quadIdx);
+            srAnim.AddMaterial(1, animatedMat);
+            for (int f = 0; f < 3; f++)
             {
-                srAnim.AddMesh(1, quadVerts, quadIdx);
-                srAnim.AddMaterial(1, animatedMat);
-                for (int f = 0; f < 3; f++)
+                srAnim.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, opts, lighting, 0.2f, 100f);
+                Assert.True(srAnim.LastGpuHiZBuildActive);
+                if (f == 0)
                 {
-                    srAnim.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, opts, lighting, 0.2f, 100f);
-                    Assert.True(srAnim.LastGpuHiZBuildActive);
-                    if (f == 0)
-                    {
-                        Assert.False(srAnim.LastGpuPhase2RescueDispatched);
-                    }
-                    else
-                    {
-                        Assert.True(srAnim.LastGpuPhase2RescueDispatched,
-                            $"[{dev.BackendName}] Frame {f}: animated opaque scene must dispatch rescue when Time advances.");
-                    }
+                    Assert.False(srAnim.LastGpuPhase2RescueDispatched);
+                }
+                else
+                {
+                    Assert.True(srAnim.LastGpuPhase2RescueDispatched,
+                        $"[{dev.BackendName}] Frame {f}: animated opaque scene must dispatch rescue when Time advances.");
                 }
             }
         }
     }
 
-    [Fact]
-    public void SceneRenderer_GpuOcclusionCulling_FrameLevelHiZProvenance_DetectsRemovedPass()
+    [Theory]
+    [MemberData(nameof(ScenePassBackends))]
+    public void SceneRenderer_GpuOcclusionCulling_FrameLevelHiZProvenance_DetectsRemovedPass(ShaderPreviewBackendKind backend)
     {
         const int width = 128;
         const int height = 128;
@@ -641,7 +669,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
                 WorldCenterUnity: new NumericsVector3(0f, 0f, 1.5f), WorldBoundsExtentUnity: new NumericsVector3(1f, 1f, 0.1f))
         };
 
-        using var devCull = new D3D11PreviewDevice();
+        using var devCull = CreateScenePassDevice(backend);
         using var srCull = new ShaderPreviewRenderer.SceneRenderer(devCull);
         srCull.AddMesh(1, quadVerts, quadIdx);
         srCull.AddMaterial(1, passAMat);
@@ -656,7 +684,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         Assert.True(srCull.LastGpuHiZBuildActive);
         Assert.True(srCull.LastGpuPhase2RescueDispatched);
 
-        using var devRef = new D3D11PreviewDevice();
+        using var devRef = CreateScenePassDevice(backend);
         using var srRef = new ShaderPreviewRenderer.SceneRenderer(devRef);
         srRef.AddMesh(1, quadVerts, quadIdx);
         srRef.AddMaterial(1, passAMat);
@@ -666,8 +694,9 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         Assert.Equal(0.0, mae);
     }
 
-    [Fact]
-    public void SceneRenderer_GpuOcclusionCulling_MissingFrameProducerSigAndStaticSnapshotGuard()
+    [Theory]
+    [MemberData(nameof(ScenePassBackends))]
+    public void SceneRenderer_GpuOcclusionCulling_MissingFrameProducerSigAndStaticSnapshotGuard(ShaderPreviewBackendKind backend)
     {
         const int width = 128;
         const int height = 128;
@@ -704,7 +733,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
                 WorldCenterUnity: NumericsVector3.Zero, WorldBoundsExtentUnity: new NumericsVector3(1f, 1f, 0.1f))
         };
 
-        using var dev = new D3D11PreviewDevice();
+        using var dev = CreateScenePassDevice(backend);
         using var sr = new ShaderPreviewRenderer.SceneRenderer(dev);
         sr.AddMesh(1, quadVerts, quadIdx);
         sr.AddMaterial(1, staticMat);
@@ -787,8 +816,9 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         endPasses.Invoke(sr, [frameCtx]);
     }
 
-    [Fact]
-    public void SceneRenderer_GpuOcclusionCulling_MixedStaticAndAnimated_SkipsRescueAndMatchesReference()
+    [Theory]
+    [MemberData(nameof(ScenePassBackends))]
+    public void SceneRenderer_GpuOcclusionCulling_MixedStaticAndAnimated_SkipsRescueAndMatchesReference(ShaderPreviewBackendKind backend)
     {
         const int width = 128;
         const int height = 128;
@@ -831,7 +861,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
                 WorldCenterUnity: new NumericsVector3(0.4f, 0f, 0.5f), WorldBoundsExtentUnity: new NumericsVector3(0.35f, 0.35f, 0.1f))
         };
 
-        using var devCull = new D3D11PreviewDevice();
+        using var devCull = CreateScenePassDevice(backend);
         using var srCull = new ShaderPreviewRenderer.SceneRenderer(devCull);
         srCull.AddMesh(1, quadVerts, quadIdx);
         srCull.AddMaterial(1, staticMat);
@@ -846,7 +876,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
                 $"Frame {f}: static-only Hi-Z must keep rescue disabled when advancing Time with mixed static and animated opaques.");
         }
 
-        using var devRef = new D3D11PreviewDevice();
+        using var devRef = CreateScenePassDevice(backend);
         using var srRef = new ShaderPreviewRenderer.SceneRenderer(devRef);
         srRef.AddMesh(1, quadVerts, quadIdx);
         srRef.AddMaterial(1, staticMat);
@@ -857,8 +887,9 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         Assert.Equal(0.0, mae);
     }
 
-    [Fact]
-    public void SceneRenderer_UrpCameraDepthOpaqueSplit_EliminatesPrepassAndSamplesOpaqueDepth()
+    [Theory]
+    [MemberData(nameof(ScenePassBackends))]
+    public void SceneRenderer_UrpCameraDepthOpaqueSplit_EliminatesPrepassAndSamplesOpaqueDepth(ShaderPreviewBackendKind backend)
     {
         const int width = 128;
         const int height = 128;
@@ -929,71 +960,62 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         var lightingNoPre = Scene3DSceneBuilder.ComputeEffectiveLighting([], false, envNoPreOpaque, eye);
         var lightingWithPre = Scene3DSceneBuilder.ComputeEffectiveLighting([], false, envWithPreOpaque, eye);
 
-        Func<IShaderPreviewDevice>[] devices =
-        [
-            static () => new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false)),
-            static () => new D3D11PreviewDevice()
-        ];
-
         int centerOffset = ((height / 2) * width + (width / 2)) * 4;
-        foreach (var createDevice in devices)
+        byte[] splitPixels;
+        byte splitCenterR;
+        using (var dev = CreateScenePassDevice(backend))
+        using (var srSplit = new ShaderPreviewRenderer.SceneRenderer(dev))
         {
-            byte[] splitPixels;
-            byte splitCenterR;
-            using (var dev = createDevice())
-            using (var srSplit = new ShaderPreviewRenderer.SceneRenderer(dev))
-            {
-                srSplit.AddMesh(1, quadVerts, quadIdx);
-                srSplit.AddMaterial(1, bgMat);
-                srSplit.AddMaterial(2, depthReaderMat);
+            srSplit.AddMesh(1, quadVerts, quadIdx);
+            srSplit.AddMaterial(1, bgMat);
+            srSplit.AddMaterial(2, depthReaderMat);
 
-                var splitFrame = srSplit.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, optsNoCull, lightingNoPre, 0.2f, 100f);
-                Assert.False(srSplit.LastUrpDepthPrepassRan, $"[{dev.BackendName}] Expected CPU depth prepass to be skipped without pre-opaque consumers.");
-                Assert.Equal(2, srSplit.LastFrameDrawCallCount);
-                splitPixels = splitFrame.RgbaPixels.ToArray();
-                splitCenterR = splitPixels[centerOffset];
-                Assert.True(splitCenterR > 80,
-                    $"[{dev.BackendName}] Expected split camera-depth opaque draw to sample real background depth, got R={splitCenterR}.");
-            }
+            var splitFrame = srSplit.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, optsNoCull, lightingNoPre, 0.2f, 100f);
+            Assert.False(srSplit.LastUrpDepthPrepassRan, $"[{dev.BackendName}] Expected CPU depth prepass to be skipped without pre-opaque consumers.");
+            Assert.Equal(2, srSplit.LastFrameDrawCallCount);
+            splitPixels = splitFrame.RgbaPixels.ToArray();
+            splitCenterR = splitPixels[centerOffset];
+            Assert.True(splitCenterR > 80,
+                $"[{dev.BackendName}] Expected split camera-depth opaque draw to sample real background depth, got R={splitCenterR}.");
+        }
 
-            using (var dev = createDevice())
-            using (var srSplitGpuCull = new ShaderPreviewRenderer.SceneRenderer(dev))
+        using (var dev = CreateScenePassDevice(backend))
+        using (var srSplitGpuCull = new ShaderPreviewRenderer.SceneRenderer(dev))
+        {
+            srSplitGpuCull.AddMesh(1, quadVerts, quadIdx);
+            srSplitGpuCull.AddMaterial(1, bgMat);
+            srSplitGpuCull.AddMaterial(2, depthReaderMat);
+            for (int f = 0; f < 3; f++)
             {
-                srSplitGpuCull.AddMesh(1, quadVerts, quadIdx);
-                srSplitGpuCull.AddMaterial(1, bgMat);
-                srSplitGpuCull.AddMaterial(2, depthReaderMat);
-                for (int f = 0; f < 3; f++)
-                {
-                    var cullFrame = srSplitGpuCull.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, optsCull, lightingNoPre, 0.2f, 100f);
-                    Assert.False(srSplitGpuCull.LastUrpDepthPrepassRan);
-                    Assert.False(srSplitGpuCull.LastGpuPhase2RescueDispatched,
-                        $"[{dev.BackendName}] Frame {f}: expected static split pass with advancing Time to skip rescue.");
-                    var (mae, maxDiff) = ComparePixels(cullFrame.RgbaPixels.ToArray(), splitPixels);
-                    Assert.Equal(0, maxDiff);
-                    Assert.Equal(0.0, mae);
-                }
+                var cullFrame = srSplitGpuCull.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, optsCull, lightingNoPre, 0.2f, 100f);
+                Assert.False(srSplitGpuCull.LastUrpDepthPrepassRan);
+                Assert.False(srSplitGpuCull.LastGpuPhase2RescueDispatched,
+                    $"[{dev.BackendName}] Frame {f}: expected static split pass with advancing Time to skip rescue.");
+                var (mae, maxDiff) = ComparePixels(cullFrame.RgbaPixels.ToArray(), splitPixels);
+                Assert.Equal(0, maxDiff);
+                Assert.Equal(0.0, mae);
             }
+        }
 
-            using (var dev = createDevice())
-            using (var srPrepass = new ShaderPreviewRenderer.SceneRenderer(dev))
-            {
-                srPrepass.AddMesh(1, quadVerts, quadIdx);
-                srPrepass.AddMaterial(1, bgMat);
-                srPrepass.AddMaterial(2, depthReaderMat);
-                var preFrame = srPrepass.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, optsNoCull, lightingWithPre, 0.2f, 100f);
-                Assert.True(srPrepass.LastUrpDepthPrepassRan, $"[{dev.BackendName}] Expected CPU depth prepass when a genuine pre-opaque consumer exists.");
-                Assert.Equal(4, srPrepass.LastFrameDrawCallCount);
-                byte preCenterR = preFrame.RgbaPixels[centerOffset];
-                Assert.True(preCenterR > splitCenterR,
-                    $"[{dev.BackendName}] Expected prepass self-depth R={preCenterR} > split background-depth R={splitCenterR}.");
-            }
+        using (var dev = CreateScenePassDevice(backend))
+        using (var srPrepass = new ShaderPreviewRenderer.SceneRenderer(dev))
+        {
+            srPrepass.AddMesh(1, quadVerts, quadIdx);
+            srPrepass.AddMaterial(1, bgMat);
+            srPrepass.AddMaterial(2, depthReaderMat);
+            var preFrame = srPrepass.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, optsNoCull, lightingWithPre, 0.2f, 100f);
+            Assert.True(srPrepass.LastUrpDepthPrepassRan, $"[{dev.BackendName}] Expected CPU depth prepass when a genuine pre-opaque consumer exists.");
+            Assert.Equal(4, srPrepass.LastFrameDrawCallCount);
+            byte preCenterR = preFrame.RgbaPixels[centerOffset];
+            Assert.True(preCenterR > splitCenterR,
+                $"[{dev.BackendName}] Expected prepass self-depth R={preCenterR} > split background-depth R={splitCenterR}.");
         }
     }
 
     [Fact]
     public void SceneRenderer_VulkanMdiAndGpuCulling_RepeatedLifecycleDispose_NoLeaksOrErrors()
     {
-        if (!EnsureVulkanAvailable()) return;
+        EnsureVulkanAvailable();
 
         const int width = 96;
         const int height = 72;
@@ -1010,7 +1032,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         byte[]? firstHashPixels = null;
         for (int cycle = 0; cycle < 3; cycle++)
         {
-            using var vk = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
+            using var vk = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software));
             using var sr = new ShaderPreviewRenderer.SceneRenderer(vk);
             scene.Upload(sr);
             var (v, p, e) = scene.Cameras[0];
@@ -1032,7 +1054,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
     [Fact]
     public void SceneRenderer_VulkanMdi_HdrpPhysicalExposure_MatchesNonMdiAndD3D11()
     {
-        if (!EnsureVulkanAvailable()) return;
+        EnsureVulkanAvailable();
 
         const int width = 128;
         const int height = 96;
@@ -1144,7 +1166,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         byte[] repeatedReference, pairedReference;
         byte[] nonMdiPixels;
         using (var vkFb = new VulkanPreviewDevice(new VulkanContextOptions(
-            ForceSoftware: false,
+            ForceSoftware: GraphicsTestProfile.Software,
             DisableMultiDrawIndirect: true,
             DisableDrawIndirectCount: true,
             DisableBindlessTextures: true)))
@@ -1158,7 +1180,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         }
 
         byte[] mdiPixels;
-        using (var vkMdi = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false)))
+        using (var vkMdi = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software)))
         using (var srMdi = new ShaderPreviewRenderer.SceneRenderer(vkMdi))
         {
             UploadScene(srMdi);
@@ -1192,7 +1214,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         Assert.Equal(0.0, maeMdi);
 
         // Also confirm MDI-only (bindless disabled) matches bit-for-bit under physical HDRP exposure.
-        using (var vkMdiOnly = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false, DisableBindlessTextures: true)))
+        using (var vkMdiOnly = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software, DisableBindlessTextures: true)))
         using (var srMdiOnly = new ShaderPreviewRenderer.SceneRenderer(vkMdiOnly))
         {
             UploadScene(srMdiOnly);
@@ -1215,9 +1237,9 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         double whiteRatio = whitePixels / (double)totalPixels;
         Assert.True(whiteRatio < 0.05, $"Expected properly pre-exposed HDRP FallbackPBR Vulkan MDI output (white ratio < 5%), got {whiteRatio:P2}.");
 
-        if (D3D11Supported.Value)
+        if (OperatingSystem.IsWindows())
         {
-            using var d3d = new D3D11PreviewDevice();
+            using var d3d = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
             using var srD3d = new ShaderPreviewRenderer.SceneRenderer(d3d);
             UploadScene(srD3d);
             var d3dPixels = srD3d.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, opts, sceneLighting, 0.2f, 120f).RgbaPixels.ToArray();
@@ -2198,8 +2220,8 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
 
     private void VerifyVulkanShaderModuleCompilesIfAvailable(byte[] spirv)
     {
-        if (!VulkanAvailability.Value.Available) return;
-        using var ctx = VulkanContext.Create(new VulkanContextOptions(ForceSoftware: false));
+        EnsureVulkanAvailable();
+        using var ctx = VulkanContext.Create(new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software));
         ulong module = ctx.CreateShaderModule(spirv);
         try
         {

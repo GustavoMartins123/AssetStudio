@@ -14,10 +14,12 @@ namespace AssetStudio.Tests;
 
 public sealed class SceneHighlightPlusRenderingTests
 {
+    public static TheoryData<string> Backends => OperatingSystem.IsWindows()
+        ? new() { "dx11", "opengl", "vulkan" }
+        : new() { "opengl", "vulkan" };
+
     [Theory]
-    [InlineData("dx11")]
-    [InlineData("opengl")]
-    [InlineData("vulkan")]
+    [MemberData(nameof(Backends))]
     public void HighlightPlus_RespectsTargetsSilhouetteVisibilityAndCameraDepth(string backend)
     {
         IShaderPreviewDevice device = backend switch

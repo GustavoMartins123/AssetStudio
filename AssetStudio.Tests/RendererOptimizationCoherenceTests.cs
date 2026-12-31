@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
@@ -35,7 +33,7 @@ public sealed class RendererOptimizationCoherenceTests
     [Fact]
     public void HdrpShadowPass_IncludesReconstructedMaterialsAfterPipelineChange()
     {
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateSceneDevice());
         renderer.SetFallbackMaterial(-1, new FallbackPbrMaterialData(
             Vector4.One, Vector4.Zero, new Vector4(1f, 1f, 0f, 0f)));
         AddCompactBoxMesh(renderer, meshKey: 1);
@@ -57,7 +55,7 @@ public sealed class RendererOptimizationCoherenceTests
     [Fact]
     public void LightCookies_GrowToSourceResolutionAndRejectAmbiguousReferences()
     {
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateSceneDevice());
         var first = new Scene3DAssetRef("shared.assets", 42, "first");
         var second = first with { AssetUniqueId = "second" };
         var small = new ShaderPreviewTexture(8, 8, 1, PreviewTextureFormat.Rgba8Unorm, 4, false,
@@ -81,7 +79,7 @@ public sealed class RendererOptimizationCoherenceTests
     [Fact]
     public void UrpCameraMovement_KeepsSpotShadowsAlignedWithThePackedLights()
     {
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateSceneDevice());
         renderer.SetFallbackMaterial(-1, new FallbackPbrMaterialData(
             Vector4.One, Vector4.Zero, new Vector4(1f, 1f, 0f, 0f), 0f, 0.25f));
         AddCompactBoxMesh(renderer, meshKey: 1);
@@ -299,11 +297,6 @@ public sealed class RendererOptimizationCoherenceTests
     [Fact]
     public void SplitMultiStreamVertexBuffers_ProduceZeroPixelDiffVsMonolithic_AcrossBuiltinUrpHdrpAndFallbackPbr()
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int width = 128;
         const int height = 128;
 
@@ -349,7 +342,7 @@ public sealed class RendererOptimizationCoherenceTests
 
             byte[] splitPixels;
             HashSet<PreviewVertexLayoutKind> seenLayouts;
-            using (var dev = new TelemetryPreviewDevice(new D3D11PreviewDevice()))
+            using (var dev = new TelemetryPreviewDevice(CreateSceneDevice()))
             using (var renderer = new ShaderPreviewRenderer.SceneRenderer(dev))
             {
                 renderer.AddMaterial(1, builtinMat);
@@ -370,7 +363,7 @@ public sealed class RendererOptimizationCoherenceTests
             Assert.Contains(PreviewVertexLayoutKind.SplitDepth20, seenLayouts);
 
             byte[] monoPixels;
-            using (var dev = new TelemetryPreviewDevice(new D3D11PreviewDevice()))
+            using (var dev = new TelemetryPreviewDevice(CreateSceneDevice()))
             using (var renderer = new ShaderPreviewRenderer.SceneRenderer(dev))
             {
                 renderer.ForceMonolithicVertexLayout = true;
@@ -416,7 +409,7 @@ public sealed class RendererOptimizationCoherenceTests
 
             byte[] splitPixels;
             byte[] monoPixels;
-            using (var dev = new TelemetryPreviewDevice(new D3D11PreviewDevice()))
+            using (var dev = new TelemetryPreviewDevice(CreateSceneDevice()))
             using (var renderer = new ShaderPreviewRenderer.SceneRenderer(dev))
             {
                 renderer.AddMaterial(1, hdrpMat);
@@ -431,7 +424,7 @@ public sealed class RendererOptimizationCoherenceTests
                 Assert.Contains(PreviewVertexLayoutKind.SplitDepth20, dev.CreatedPipelineLayouts);
             }
 
-            using (var dev = new TelemetryPreviewDevice(new D3D11PreviewDevice()))
+            using (var dev = new TelemetryPreviewDevice(CreateSceneDevice()))
             using (var renderer = new ShaderPreviewRenderer.SceneRenderer(dev))
             {
                 renderer.ForceMonolithicVertexLayout = true;
@@ -458,11 +451,6 @@ public sealed class RendererOptimizationCoherenceTests
     [Fact]
     public void HdrpSinglePassGBuffer_ProducesZeroPixelDiffVsForcedDepthPrepass_AndReEnablesPrepassForConsumers()
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int size = 128;
         var envPlain = CreateHdrpEnvironment(decals: false, ssao: false);
         var prepPlain = Scene3DShaderPrepareOptions.ForEnvironment(null, envPlain);
@@ -484,7 +472,7 @@ public sealed class RendererOptimizationCoherenceTests
             new(1, MaterialKey: 2, MeshKey: 1, WorldUnity: Matrix4x4.CreateScale(2.0f, 2.0f, 1f) * Matrix4x4.CreateTranslation(0f, 0f,  0.5f), ViewDepth: 4.0f)
         ];
 
-        using var dev = new TelemetryPreviewDevice(new D3D11PreviewDevice());
+        using var dev = new TelemetryPreviewDevice(CreateSceneDevice());
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(dev);
         renderer.AddMaterial(1, solidGbuf);
         renderer.AddMaterial(2, cutoutGbuf);
@@ -605,11 +593,6 @@ public sealed class RendererOptimizationCoherenceTests
     [Fact]
     public void DynamicConstantBufferRing_ProducesZeroPixelDiffVsLegacyUpdateBuffer_AcrossAllPipelinesAndChunkBoundaries()
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int width = 160;
         const int height = 120;
 
@@ -685,11 +668,8 @@ public sealed class RendererOptimizationCoherenceTests
             distinctMixedDraws.Add(mixedDraws[i] with { MeshKey = 1 + i });
         }
 
-        using var device = new D3D11PreviewDevice();
-        if (!device.Capabilities.SupportsConstantBufferRange)
-        {
-            return;
-        }
+        using var device = CreateSceneDevice();
+        Assert.True(device.Capabilities.SupportsConstantBufferRange, $"{device.BackendName} must support constant buffer ranges.");
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMaterial(1, builtinMat);
         renderer.AddMaterial(2, urpMat);
@@ -776,11 +756,6 @@ public sealed class RendererOptimizationCoherenceTests
     [Fact]
     public void LbvhShadowCullingAndCoherentCache_ProduceZeroPixelDiffVsBruteForce_BuiltinUrpAndHdrp()
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int size = 128;
 
         // A. Built-in / URP Directional Shadow LBVH + Cache
@@ -828,7 +803,7 @@ public sealed class RendererOptimizationCoherenceTests
                     ViewDepth: 700f, IsFallbackPbr: true, CastShadows: 1, ReceiveShadows: 0, ShadowPassOnly: true));
             }
 
-            using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateSceneDevice());
             renderer.SetFallbackMaterial(-1, fallbackMat);
             AddHorizontalPlaneMesh(renderer, meshKey: 1);
             AddCompactBoxMesh(renderer, meshKey: 2);
@@ -922,7 +897,7 @@ public sealed class RendererOptimizationCoherenceTests
                     ViewDepth: 1500f, CastShadows: 1, ReceiveShadows: 0, ShadowPassOnly: true));
             }
 
-            using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateSceneDevice());
             renderer.AddMaterial(1, hdrpMat);
             AddHorizontalPlaneMesh(renderer, meshKey: 1);
             AddCompactBoxMesh(renderer, meshKey: 2);
@@ -974,11 +949,6 @@ public sealed class RendererOptimizationCoherenceTests
     [Fact]
     public void RenderedItemIndices_RingPool_DoesNotAliasConsecutiveFrames()
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int size = 32;
         var fallbackMat = new FallbackPbrMaterialData(
             BaseColorLinear: new Vector4(0.6f, 0.7f, 0.8f, 1f),
@@ -989,7 +959,7 @@ public sealed class RendererOptimizationCoherenceTests
         var (view, proj, eye) = ConvertCamera(camera, 1f);
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateSceneDevice());
         renderer.SetFallbackMaterial(-1, fallbackMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -1011,11 +981,6 @@ public sealed class RendererOptimizationCoherenceTests
     [Fact]
     public void NativeGpuInstancing_ProducesZeroPixelDiffVsNonInstanced_AcrossBuiltinUrpAndHdrp()
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int width = 160;
         const int height = 128;
 
@@ -1062,7 +1027,7 @@ public sealed class RendererOptimizationCoherenceTests
                 draws.Add(new Scene3DShaderDraw(1 + i, MaterialKey: 1, MeshKey: 2, WorldUnity: world, ViewDepth: 8f + z * 0.2f, CastShadows: 1, ReceiveShadows: 1));
             }
 
-            using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateSceneDevice());
             renderer.AddMaterial(1, builtinMat);
             renderer.SetFallbackMaterial(-1, fallbackGround);
             AddHorizontalPlaneMesh(renderer, meshKey: 1);
@@ -1170,7 +1135,7 @@ public sealed class RendererOptimizationCoherenceTests
                     CastShadows: 1, ReceiveShadows: 1, LightmapIndex: 0, LightmapScaleOffset: lmSt, ReflectionProbeIndex: probeIdx));
             }
 
-            using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateSceneDevice());
             renderer.AddMaterial(1, urpMat);
             renderer.SetLightmaps([new Scene3DLightmapGpuEntry(0, lmTex)]);
             renderer.SetReflectionProbes([probeA, probeB]);
@@ -1239,7 +1204,7 @@ public sealed class RendererOptimizationCoherenceTests
                     CastShadows: 1, ReceiveShadows: 1, RenderingLayerMask: layerMask));
             }
 
-            using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+            using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateSceneDevice());
             renderer.AddMaterial(1, hdrpMat);
             AddHorizontalPlaneMesh(renderer, meshKey: 1);
             AddCompactBoxMesh(renderer, meshKey: 2);
@@ -1295,11 +1260,6 @@ public sealed class RendererOptimizationCoherenceTests
     [Fact]
     public void InstancedFallbackPbrAndShadowCaster_ProduceZeroPixelDiffVsNonInstanced_WithMirroredCutoutAndLightmaps()
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int width = 160;
         const int height = 128;
 
@@ -1389,7 +1349,8 @@ public sealed class RendererOptimizationCoherenceTests
                 IsFallbackPbr: true, CastShadows: 2, ReceiveShadows: 1));
         }
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        // This test counts individual instanced batches. Multi-draw groups several batches into one call.
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateSceneDevice(disableMultiDraw: true));
         renderer.SetFallbackMaterial(-1, solidMat);
         renderer.SetFallbackMaterial(-2, cutoutMat);
         renderer.SetLightmaps([new Scene3DLightmapGpuEntry(0, lmTex)]);
@@ -1512,13 +1473,19 @@ public sealed class RendererOptimizationCoherenceTests
     [InlineData("opengl41")]
     public void ReusableReadbackBuffer_PreservesDefaultIsolation_ReusesFourSlotRingWithZeroPixelDiff_AndCutsPerFrameAllocs(string backend)
     {
-        if (backend == "dx11" && !IsD3D11Available() ||
-            backend == "vulkan" && !VulkanPreviewDevice.IsAvailable() ||
-            backend is "opengl" or "opengl41" && !OpenGlOffscreenContext.IsAvailable(out _))
+        if (backend == "dx11" && !OperatingSystem.IsWindows())
         {
-            return;
+            Assert.False(D3D11PreviewDevice.IsSupportedOnCurrentHost());
+            Assert.Throws<PlatformNotSupportedException>(() => new D3D11PreviewDevice());
         }
+        else
+        {
+            VerifyReusableReadbackBuffer(backend);
+        }
+    }
 
+    private void VerifyReusableReadbackBuffer(string backend)
+    {
         const int width = 256;
         const int height = 256;
         int expectedBytes = width * height * 4; // 262,144 bytes
@@ -1633,18 +1600,10 @@ public sealed class RendererOptimizationCoherenceTests
     [Fact]
     public void DxbcDynamicInstancedBufferExpansionAndPerFrameUniformShCoherence()
     {
-        if (!IsD3D11Available())
-        {
-            _output.WriteLine("Skipping GPU test: D3D11 unavailable.");
-            return;
-        }
-
         // Mirrors compiled Unity D3D11 shaders where UNITY_INSTANCED_ARRAY_SIZE = 2 in DXBC metadata
         // (dcl_constantbuffer CBx[18], dynamicIndexed for PerDraw0 and CBx[14], dynamicIndexed for PerDraw2 SH).
-        // Verifies that:
-        // 1. TryExpandInstancedStageBytecodeCore patches DXBC CB bounds + recomputes valid MD5 checksums up to 455/511.
-        // 2. 20 instances (> 2!) render in a single DrawIndexedInstanced batch on live D3D11 with 0 px diff.
-        // 3. Uniform instanced PerDraw2 (unity_SHArArray..unity_SHCArray) refreshes per-frame from ambient SH with 0 px diff.
+        // Expansion updates the DXBC bounds and checksum so 20 instances can share one draw.
+        // PerDraw2 must refresh the ambient SH each frame and match the unbatched pixels exactly.
         const string nonInstVsHlsl = """
             cbuffer UnityPerDraw : register(b0) {
                 float4x4 unity_ObjectToWorld;
@@ -1831,7 +1790,7 @@ public sealed class RendererOptimizationCoherenceTests
         UrpRenderPipelineProvider.ComputeDxbcChecksum(expandedPs.Bytecode, expectedDigest);
         Assert.True(expectedDigest.SequenceEqual(expandedPs.Bytecode.AsSpan(4, 16)));
 
-        // 2. Live D3D11 GPU rendering of 20 instances (> original MaxInstances=2!) with custom ambient SH lighting.
+        // Render 20 instances beyond the original two slots with custom ambient SH lighting.
         var passDef = new SyntheticPassDef("UniversalForward", "UniversalForward",
             [([], nonInstVs), (["INSTANCING_ON"], instVs)],
             [([], nonInstPs), (["INSTANCING_ON"], instPs)])
@@ -1854,7 +1813,7 @@ public sealed class RendererOptimizationCoherenceTests
         var scene = ShaderPreviewService.PrepareFromReader(reader, sceneOptions: prepOpts, isPassCompatible: _ => true);
         Assert.NotNull(((ShaderPreviewDraw)scene.Operations[0]).InstancedPass);
 
-        using var rawDevice = new D3D11PreviewDevice();
+        using var rawDevice = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(rawDevice);
         renderer.AddMaterial(1, scene);
         AddCompactBoxMesh(renderer, meshKey: 1);
@@ -2025,7 +1984,7 @@ public sealed class RendererOptimizationCoherenceTests
         Assert.False(ShaderPreviewRenderer.SceneRenderer.TrySynthesizeInstancedPass(
             rejectedOverlapPass, isSrp: true, isForwardBase: false, isForwardAdd: false, allowSoft: true, out _));
 
-        using var device = new D3D11PreviewDevice();
+        using var device = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMaterial(1, scene);
         AddCompactBoxMesh(renderer, meshKey: 1);
@@ -2219,7 +2178,7 @@ public sealed class RendererOptimizationCoherenceTests
         var probeField = LightProbeField.FromFlatCoefficients(probePositions, probeCoeffs, probeOcc);
         Assert.NotEqual(probeField.Evaluate(drawPositions[0]).Sh, probeField.Evaluate(drawPositions[1]).Sh);
 
-        using var device = new D3D11PreviewDevice();
+        using var device = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMaterial(1, scene);
         renderer.SetLightProbeField(probeField);
@@ -2354,19 +2313,11 @@ public sealed class RendererOptimizationCoherenceTests
         }
     }
 
-    private static bool IsD3D11Available()
-    {
-        if (!OperatingSystem.IsWindows()) return false;
-        try
-        {
-            using var dev = new D3D11PreviewDevice();
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+    private static IShaderPreviewDevice CreateSceneDevice(bool disableMultiDraw = false) =>
+        OperatingSystem.IsWindows()
+            ? GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11)
+            : new VulkanPreviewDevice(new VulkanContextOptions(
+                ForceSoftware: GraphicsTestProfile.Software, DisableMultiDrawIndirect: disableMultiDraw));
 
     private static FreeFlyCameraState CreateCamera(Vector3 pos, float pitchRad, float yawRad) => new()
     {
@@ -2460,7 +2411,7 @@ public sealed class RendererOptimizationCoherenceTests
             Scene3DSceneBuilder.FinalizeSceneLights([sun, point, spot], env), true, env, camera.Position);
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = true, EnableSkybox = false };
         Scene3DShaderDraw[] draws = [new(0, 1, 1, Matrix4x4.Identity, 8f, StaticShadowCaster: true)];
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateSceneDevice());
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
         var tileField = renderer.GetType().GetField("_hdrpPunctualAssignedTile", flags)!;
         var gridField = renderer.GetType().GetField("_hdrpPunctualGridDim", flags)!;
@@ -3979,7 +3930,7 @@ public sealed class RendererOptimizationCoherenceTests
     [Fact]
     public void ComputeInstancedBufferSliceBytes_RejectsNegativeOverflowAndOutOfBounds()
     {
-        using var dev = new D3D11PreviewDevice();
+        using var dev = CreateSceneDevice();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(dev);
         var srType = typeof(ShaderPreviewRenderer.SceneRenderer);
         var cbType = srType.GetNestedType("CompiledConstantBuffer", System.Reflection.BindingFlags.NonPublic)!;
@@ -4169,58 +4120,6 @@ public sealed class RendererOptimizationCoherenceTests
         return outBytes;
     }
 
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate nint BlobGetBufferPointerDelegate(nint blob);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate nuint BlobGetBufferSizeDelegate(nint blob);
-
-    [DllImport("d3dcompiler_47.dll", CallingConvention = CallingConvention.Winapi)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern int D3DCompile(
-        byte[] pSrcData,
-        nuint srcDataSize,
-        [MarshalAs(UnmanagedType.LPStr)] string? pSourceName,
-        nint pDefines,
-        nint pInclude,
-        [MarshalAs(UnmanagedType.LPStr)] string pEntrypoint,
-        [MarshalAs(UnmanagedType.LPStr)] string pTarget,
-        uint flags1,
-        uint flags2,
-        out nint ppCode,
-        out nint ppErrorMsgs);
-
-    private static byte[] CompileHlsl(string source, string entryPoint, string target)
-    {
-        byte[] srcBytes = Encoding.UTF8.GetBytes(source);
-        nint codeBlob = 0;
-        nint errBlob = 0;
-        try
-        {
-            int hr = D3DCompile(srcBytes, (nuint)srcBytes.Length, "renderer_opt_coherence.hlsl", 0, 0, entryPoint, target, 1u << 15, 0, out codeBlob, out errBlob);
-            if (hr < 0 || codeBlob == 0)
-            {
-                string err = errBlob != 0 ? Encoding.UTF8.GetString(ReadBlobBytes(errBlob)) : $"HRESULT 0x{hr:X8}";
-                throw new InvalidOperationException($"HLSL compile failed ({target}/{entryPoint}): {err}");
-            }
-            return ReadBlobBytes(codeBlob);
-        }
-        finally
-        {
-            if (errBlob != 0) Marshal.Release(errBlob);
-            if (codeBlob != 0) Marshal.Release(codeBlob);
-        }
-    }
-
-    private static byte[] ReadBlobBytes(nint blob)
-    {
-        nint vtbl = Marshal.ReadIntPtr(blob);
-        var getPtr = Marshal.GetDelegateForFunctionPointer<BlobGetBufferPointerDelegate>(Marshal.ReadIntPtr(vtbl, 3 * nint.Size));
-        var getSize = Marshal.GetDelegateForFunctionPointer<BlobGetBufferSizeDelegate>(Marshal.ReadIntPtr(vtbl, 4 * nint.Size));
-        nint data = getPtr(blob);
-        int len = checked((int)getSize(blob));
-        var result = new byte[len];
-        Marshal.Copy(data, result, 0, len);
-        return result;
-    }
+    private static byte[] CompileHlsl(string source, string entryPoint, string target) =>
+        ShaderTranslationDxbcFixtures.GetDxbc(source, entryPoint, target, 1u << 15, "renderer_opt_coherence.hlsl");
 }
