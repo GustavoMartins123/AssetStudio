@@ -630,79 +630,121 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
             {
                 ConcurrencyLease? laneLease = preAcquiredLease;
                 WorkloadLease? globalLease = preAcquiredGlobalLease;
+                int completionKind = 0;
+                T? completedResult = default;
+                Exception? completedException = null;
                 try
                 {
                     if (!TryTransitionQueuedToRunning(record))
                     {
-                        tcs.TrySetCanceled(token);
-                        return;
-                    }
-
-                    token.ThrowIfCancellationRequested();
-                    if (isInteractive)
-                    {
-                        if (laneLease == null)
-                        {
-                            var tracker = _budgetTracker;
-                            if (tracker != null)
-                            {
-                                laneLease = lane == ConcurrencyLane.Io
-                                    ? await tracker.AcquireIoSlotAsync(priority, token).ConfigureAwait(false)
-                                    : await tracker.AcquireCpuSlotAsync(priority, token).ConfigureAwait(false);
-                            }
-                        }
-
-                        ReleaseInteractiveHint();
+                        completionKind = 1;
                     }
                     else
                     {
-                        if (globalLease == null && laneLease == null)
+                        token.ThrowIfCancellationRequested();
+                        if (isInteractive)
                         {
-                            globalLease = await GlobalWorkloadCoordinator.Default.AcquireLeaseAsync(globalDescriptor, token).ConfigureAwait(false);
+                            if (laneLease == null)
+                            {
+                                var tracker = _budgetTracker;
+                                if (tracker != null)
+                                {
+                                    laneLease = lane == ConcurrencyLane.Io
+                                        ? await tracker.AcquireIoSlotAsync(priority, token).ConfigureAwait(false)
+                                        : await tracker.AcquireCpuSlotAsync(priority, token).ConfigureAwait(false);
+                                }
+                            }
+
+                            ReleaseInteractiveHint();
+                        }
+                        else
+                        {
+                            if (globalLease == null && laneLease == null)
+                            {
+                                globalLease = await GlobalWorkloadCoordinator.Default.AcquireLeaseAsync(globalDescriptor, token).ConfigureAwait(false);
+                            }
+
+                            token.ThrowIfCancellationRequested();
+                            if (laneLease == null)
+                            {
+                                var tracker = _budgetTracker;
+                                if (tracker != null)
+                                {
+                                    laneLease = lane == ConcurrencyLane.Io
+                                        ? await tracker.AcquireIoSlotAsync(priority, token).ConfigureAwait(false)
+                                        : await tracker.AcquireCpuSlotAsync(priority, token).ConfigureAwait(false);
+                                }
+                            }
                         }
 
                         token.ThrowIfCancellationRequested();
-                        if (laneLease == null)
+                        var result = await work(handle, token).ConfigureAwait(false);
+                        if (token.IsCancellationRequested)
                         {
-                            var tracker = _budgetTracker;
-                            if (tracker != null)
-                            {
-                                laneLease = lane == ConcurrencyLane.Io
-                                    ? await tracker.AcquireIoSlotAsync(priority, token).ConfigureAwait(false)
-                                    : await tracker.AcquireCpuSlotAsync(priority, token).ConfigureAwait(false);
-                            }
+                            completionKind = 1;
+                            MarkTaskCancelled(id);
                         }
-                    }
-
-                    token.ThrowIfCancellationRequested();
-                    var result = await work(handle, token).ConfigureAwait(false);
-                    if (token.IsCancellationRequested)
-                    {
-                        tcs.TrySetCanceled(token);
-                        MarkTaskCancelled(id);
-                    }
-                    else
-                    {
-                        CompleteTask(id);
-                        tcs.TrySetResult(result);
+                        else
+                        {
+                            completedResult = result;
+                            completionKind = 2;
+                            CompleteTask(id);
+                        }
                     }
                 }
                 catch (OperationCanceledException)
                 {
-                    tcs.TrySetCanceled(token);
+                    completionKind = 1;
                     MarkTaskCancelled(id);
                 }
                 catch (Exception ex)
                 {
+                    completedException = ex;
+                    completionKind = 3;
                     handle.Fail(ex);
-                    tcs.TrySetException(ex);
                 }
                 finally
                 {
-                    laneLease?.Dispose();
-                    globalLease?.Dispose();
-                    ReleaseInteractiveHint();
-                    DispatchAvailableWork();
+                    try
+                    {
+                        try
+                        {
+                            laneLease?.Dispose();
+                        }
+                        finally
+                        {
+                            try
+                            {
+                                globalLease?.Dispose();
+                            }
+                            finally
+                            {
+                                try
+                                {
+                                    ReleaseInteractiveHint();
+                                }
+                                finally
+                                {
+                                    DispatchAvailableWork();
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        switch (completionKind)
+                        {
+                            case 2:
+                                tcs.TrySetResult(completedResult!);
+                                break;
+                            case 3:
+                                tcs.TrySetException(completedException!);
+                                break;
+                            default:
+                                tcs.TrySetCanceled(token);
+                                break;
+                        }
+                    }
                 }
             });
 
