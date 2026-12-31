@@ -63,4 +63,5 @@
 #*.RTF   diff=astextplain
 
 AssetStudio.Tests/Fixtures/Unity/** -text
+AssetStudio.Tests/Fixtures/VisualReference/** -text
 *.sh text eol=lf
