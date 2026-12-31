@@ -87,6 +87,7 @@ public sealed record Scene3DShaderFrame(
     bool IsPreExposedHdr = false)
 {
     internal VulkanZeroCopyFramePacket? VulkanPresentPacket { get; init; }
+    internal D3D12PreviewDevice.CompositionPacket? D3D12Composition { get; set; }
     internal OpenGlPreviewDevice.PresentPacket? OpenGlPresentPacket { get; init; }
     internal bool IsGpuOcclusionActive { get; init; }
     internal SceneFrameReadback.ViewportBuffer? ViewportBuffer

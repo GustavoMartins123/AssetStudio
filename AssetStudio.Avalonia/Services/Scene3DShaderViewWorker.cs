@@ -22,7 +22,9 @@ internal enum Scene3DShaderPresentationPath
     OpenGlReadback = 5,
     VulkanReadback = 6,
     Direct3D11Readback = 7,
-    D3D11CompositionSharedHandle = 8
+    D3D11CompositionSharedHandle = 8,
+    D3D12Readback = 9,
+    D3D12CompositionCopy = 10
 }
 
 internal sealed record Scene3DShaderWorkerPresentationStats(
@@ -39,6 +41,7 @@ internal sealed record Scene3DShaderWorkerPresentationStats(
 {
     public long CpuToGpuBytesCopied { get; init; }
     public long ReadbackFramesPresented { get; init; }
+    public long CompositionCopyFrames { get; init; }
 }
 
 internal sealed class SceneViewportTransfers
@@ -95,6 +98,7 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
     private readonly SceneViewportTransfers _viewportTransfers = new();
     private volatile Scene3DShaderPresentationPath _activePresentationPath;
     private long _viewportReadbackBytes;
+    private long _compositionCopyFrames;
     private RenderWorkItem? _pendingRender;
     private DistantEvictionRequest? _pendingEviction;
     private CancellationTokenSource? _activeRenderCts;
@@ -328,7 +332,7 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
         {
             lock (_sync)
             {
-                return _pendingRender != null || _activeRenderCts != null || Volatile.Read(ref _pendingCopies) >= OpenGlReadback.PackRingSlotCount;
+                return _pendingRender != null || _activeRenderCts != null || TransferRingFull;
             }
         }
     }
@@ -366,6 +370,8 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
         Volatile.Read(ref _openGlTargetProfileBox) is Services.Dxbc.GlslTargetProfile profile ? profile : null;
 
     internal OpenGlContextCapabilities? OpenGlCapabilities => Volatile.Read(ref _renderer)?.OpenGlCapabilities;
+    internal string? Direct3D12Diagnostics => Volatile.Read(ref _renderer)?.Direct3D12Diagnostics;
+    internal Guid? CompositionGeneration => Volatile.Read(ref _renderer)?.FrameReadback.CompositionGeneration;
 
     internal long? DeviceAdapterLuid
     {
@@ -408,6 +414,7 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
             Path: _activePresentationPath,
             HandleType: _activePresentationPath is Scene3DShaderPresentationPath.D3D11AngleZeroCopy
                 or Scene3DShaderPresentationPath.D3D11CompositionSharedHandle
+                or Scene3DShaderPresentationPath.D3D12CompositionCopy
                 ? PreviewZeroCopyHandleType.D3D11SharedHandle : PreviewZeroCopyHandleType.None,
             UsesExternalSemaphores: false,
             FallbackReason: null,
@@ -419,12 +426,19 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
             Handles: VulkanZeroCopyHandleTracker.CaptureSnapshot())
         {
             CpuToGpuBytesCopied = Interlocked.Read(ref _viewportTransfers.UploadedBytes),
-            ReadbackFramesPresented = Interlocked.Read(ref _viewportTransfers.PresentedReadbacks)
+            ReadbackFramesPresented = Interlocked.Read(ref _viewportTransfers.PresentedReadbacks),
+            CompositionCopyFrames = Interlocked.Read(ref _compositionCopyFrames)
         };
     }
 
     internal void ConfirmD3D11SurfaceUpdate()
     {
+        if (ActiveBackendKind == ShaderPreviewBackendKind.Direct3D12)
+        {
+            _activePresentationPath = Scene3DShaderPresentationPath.D3D12CompositionCopy;
+            Interlocked.Increment(ref _compositionCopyFrames);
+            return;
+        }
         _activePresentationPath = Scene3DShaderPresentationPath.D3D11CompositionSharedHandle;
         Interlocked.Increment(ref _viewportTransfers.PresentedSharedFrames);
     }
@@ -442,6 +456,7 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
         _activePresentationPath = ActiveBackendKind switch
         {
             ShaderPreviewBackendKind.Direct3D11 => Scene3DShaderPresentationPath.Direct3D11Readback,
+            ShaderPreviewBackendKind.Direct3D12 => Scene3DShaderPresentationPath.D3D12Readback,
             ShaderPreviewBackendKind.Vulkan => Scene3DShaderPresentationPath.VulkanReadback,
             ShaderPreviewBackendKind.OpenGL => Scene3DShaderPresentationPath.OpenGlReadback,
             _ => _activePresentationPath
@@ -869,7 +884,7 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
         CancellationToken cancellationToken = default) => ScheduleRenderCore(work, cancellationToken, null);
 
     private Task<T> ScheduleRenderCore<T>(Func<ShaderPreviewRenderer.SceneRenderer, CancellationToken, T> work,
-        CancellationToken cancellationToken, OpenGlReadbackId? viewport)
+        CancellationToken cancellationToken, ViewportTransferId? viewport)
     {
         ArgumentNullException.ThrowIfNull(work);
         if (cancellationToken.IsCancellationRequested)
@@ -1419,13 +1434,14 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
             }
             if (item.Viewport is { } id)
             {
-                _copies ??= new(OpenGlReadback.PackRingSlotCount);
                 var readback = renderer.FrameReadback;
+                _copies ??= new(readback.TransferCapacity);
                 readback.BeginViewportTransfer(id);
                 bool drawn = false;
                 try
                 {
                     item.Execute(renderer, renderCts.Token);
+                    readback.AttachComposition(TransferFrame(item));
                     drawn = true;
                 }
                 finally
@@ -1437,7 +1453,7 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
                         _copies.Enqueue(new(item, id, pixels, Stopwatch.GetTimestamp(), !deferred));
                         Volatile.Write(ref _pendingCopies, _copies.Count);
                         if (drawn && !deferred)
-                            throw new InvalidOperationException("OpenGL readback lost its owning scene frame.");
+                            throw new InvalidOperationException("Viewport readback lost its owning scene frame.");
                     }
                 }
             }
@@ -1827,7 +1843,7 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
 
     private abstract class RenderWorkItem(CancellationToken callerToken, long epoch)
     {
-        public OpenGlReadbackId? Viewport { get; init; }
+        public ViewportTransferId? Viewport { get; init; }
         public CancellationToken CallerToken { get; } = callerToken;
         public long Epoch { get; } = epoch;
 

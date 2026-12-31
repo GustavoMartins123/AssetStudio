@@ -760,6 +760,34 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void SceneRenderingCoordinator_ExplicitFrameSpacingPreservesIdleAndPendingDemand()
+    {
+        var snapshot = new Scene3DPreviewSnapshot { SceneTitle = "Frame timing" };
+        using var state = new Scene3DShaderViewSessionState
+        {
+            Snapshot = snapshot,
+            HasRenderedUnifiedFrame = true,
+            LastCapturedDirtyVersion = 10L
+        };
+        var host = new ConfigurableSceneRenderingHost { CurrentSnapshot = snapshot, DirtyVersion = 10L };
+        using var coordinator = new SceneRenderingCoordinator(state, host);
+        Assert.Throws<ArgumentOutOfRangeException>(() => coordinator.MinimumFrameIntervalMs = -1);
+        Assert.Equal(0, coordinator.MinimumFrameIntervalMs);
+        coordinator.MinimumFrameIntervalMs = 500;
+        Assert.Equal(-1, coordinator.GetNextFrameLoopDelayMs());
+        state.NeedsFrameRefresh = true;
+        Assert.Equal(0, coordinator.GetNextFrameLoopDelayMs());
+        state.LastStreamingRenderTimestamp = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency;
+        Assert.Equal(500, coordinator.GetNextFrameLoopDelayMs());
+        Assert.True(state.NeedsFrameRefresh);
+        host.IsWindowMinimized = true;
+        Assert.Equal(-1, coordinator.GetNextFrameLoopDelayMs());
+        host.IsWindowMinimized = false;
+        coordinator.MinimumFrameIntervalMs = 0;
+        Assert.Equal(0, coordinator.GetNextFrameLoopDelayMs());
+    }
+
+    [Fact]
     public void SceneRenderingCoordinator_FrameLoopDemandAndActivePresentTokenLatch()
     {
         var snapshot = new Scene3DPreviewSnapshot { SceneTitle = "CoordinatorDemand" };

@@ -665,7 +665,7 @@ public partial class MainWindow : ISceneRenderingHost
                 frame.Width, frame.Height,
                 frame.PresentSlotIndex,
                 isCurrent: () => coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestD3D11PresentSeq, frame.Width, frame.Height),
-                isSuperseded: () => presentSeq != coordinator.State.LatestD3D11PresentSeq).ConfigureAwait(true);
+                isSuperseded: () => presentSeq != coordinator.State.LatestD3D11PresentSeq, composition: frame.D3D12Composition).ConfigureAwait(true);
             if (presented && coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestD3D11PresentSeq, frame.Width, frame.Height))
             {
                 coordinator.ConfirmNativePresentation(generation);

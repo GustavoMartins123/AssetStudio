@@ -19,7 +19,7 @@ public sealed class OpenGlSceneTransferTests
         {
             Generation = 4, LastAppliedRenderSequence = 12, LastRenderedSignature = 178
         };
-        var failure = new Scene3DShaderViewWorker.OpenGlTransferException(178, new TimeoutException());
+        var failure = new Scene3DShaderViewWorker.ViewportTransferException(178, new TimeoutException());
         Assert.False(SceneRenderingCoordinator.AcceptRenderFailure(state, 3, 14, failure));
         Assert.False(SceneRenderingCoordinator.AcceptRenderFailure(state, 4, 11, failure));
         Assert.True(SceneRenderingCoordinator.AcceptRenderFailure(state, 4, 11, new OutOfMemoryException()));

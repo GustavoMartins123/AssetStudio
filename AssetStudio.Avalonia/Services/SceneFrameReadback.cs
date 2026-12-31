@@ -116,13 +116,31 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
         return _capture.Task;
     }
 
-    private OpenGlReadbackId? _request;
+    private ViewportTransferId? _request;
     private byte[]? _queuedPixels;
+    private GpuTextureHandle _bridgeSource;
+    private (BitsetReadOnlySet? Set, D3D12PreviewDevice.CompositionPacket? Owner)[]? _bridgeIndices;
+    private int _bridgeIndex = -1;
     private ViewportBuffer? _drawing;
 
     internal BitsetReadOnlySet? AcquireViewportIndices()
     {
-        if (_request is not { } id || _capture != null) return null;
+        if (_request is not { } id) return null;
+        if (_device is D3D12PreviewDevice { UsesCompositionBridge: true })
+        {
+            _bridgeIndices ??= new (BitsetReadOnlySet?, D3D12PreviewDevice.CompositionPacket?)[TransferCapacity];
+            for (int i = 0; i < _bridgeIndices.Length; i++)
+            {
+                ref var entry = ref _bridgeIndices[i];
+                if (entry.Owner is { Active: true }) continue;
+                _bridgeIndex = i;
+                entry.Set ??= new();
+                entry.Set.Reset();
+                return entry.Set;
+            }
+            throw new D3D11SharedPresentBusyException("The compositor still owns every D3D12 frame.");
+        }
+        if (_capture != null) return null;
         // Keep coverage on the pixel lease. A delayed UI callback can outlive
         // any fixed number of subsequent renders, even after a resize.
         _drawing = FindViewportBuffer(AcquireReadbackBuffer(id.Width, id.Height))!;
@@ -131,34 +149,77 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
     }
 
     internal OpenGlPreviewDevice? OpenGl => _device as OpenGlPreviewDevice;
+    internal Guid? CompositionGeneration => _device is D3D12PreviewDevice { UsesCompositionBridge: true } dx
+        ? dx.Generation : null;
 
-    internal void BeginViewportTransfer(OpenGlReadbackId id)
+    internal int TransferCapacity => _device is D3D12PreviewDevice dx ? dx.TransferCapacity : OpenGlReadback.PackRingSlotCount;
+
+    internal IDisposable EnterTransferScope() => _device.EnterContextScope();
+
+    internal void CancelViewport()
     {
-        if (_request.HasValue || OpenGl == null)
-            throw new InvalidOperationException("Invalid OpenGL viewport readback scope.");
+        if (_device is D3D12PreviewDevice dx) dx.CancelViewport();
+        else if (OpenGl != null) OpenGl.CancelPendingPresentationReadback();
+        else throw new NotSupportedException(_device.BackendName);
+    }
+
+    internal bool CollectViewport(ViewportTransferId id, Span<byte> pixels, bool discard) => _device switch
+    {
+        D3D12PreviewDevice dx => dx.CollectViewport(id, pixels, discard),
+        OpenGlPreviewDevice gl => gl.TryCollectPresentation(new(id.Generation, id.Sequence, id.Width, id.Height), pixels, discard, 0),
+        _ => throw new NotSupportedException(_device.BackendName)
+    };
+
+    internal void BeginViewportTransfer(ViewportTransferId id)
+    {
+        if (_request.HasValue || _device is not (D3D12PreviewDevice or OpenGlPreviewDevice))
+            throw new InvalidOperationException("Invalid viewport readback scope.");
         _request = id;
     }
 
     internal byte[]? EndViewportTransfer()
     {
         var pixels = _queuedPixels;
+        _bridgeSource = default;
+        _bridgeIndex = -1;
         _request = null;
         _queuedPixels = null;
         _drawing = null;
         return pixels;
     }
 
+    internal void AttachComposition(Scene3DShaderFrame? frame)
+    {
+        if (!_bridgeSource.IsValid) return;
+        if (_device is not D3D12PreviewDevice dx || frame == null || _request is not { } request ||
+            frame.Width != request.Width || frame.Height != request.Height || frame.SharedPresentHandle != 0 ||
+            frame.RgbaPixels.Length != 0 || frame.D3D12Composition != null)
+            throw new InvalidOperationException("Invalid D3D12 composition request.");
+        using var scope = EnterTransferScope();
+        frame.D3D12Composition = dx.ComposeViewport(_bridgeSource, request);
+        if (_bridgeIndex >= 0) _bridgeIndices![_bridgeIndex].Owner = frame.D3D12Composition;
+    }
+
     internal byte[] CompletePresentation(GpuTextureHandle target, int width, int height,
         bool readback, bool reuse)
     {
+        if (readback && reuse && _request is { } bridge && _device is D3D12PreviewDevice { UsesCompositionBridge: true })
+        {
+            if (_bridgeSource.IsValid || bridge.Width != width || bridge.Height != height)
+                throw new InvalidOperationException("Ambiguous D3D12 composition target.");
+            _bridgeSource = target;
+            readback = false;
+        }
         // Exact captures and exports keep their synchronous contract. Only the
         // scene worker may defer publication until the matching fence has signaled.
         if (readback && reuse && _capture == null && _request is { } requestId)
         {
             if (_queuedPixels != null || width != requestId.Width || height != requestId.Height)
-                throw new InvalidOperationException("Unexpected OpenGL presentation target or dimensions.");
+                throw new InvalidOperationException("Unexpected presentation target or dimensions.");
             var destination = _drawing?.Pixels ?? AcquireReadbackBuffer(width, height);
-            if (!OpenGl!.TryQueuePresentationReadback(target, requestId))
+            if (_device is D3D12PreviewDevice dx)
+                dx.QueueViewport(target, requestId);
+            else if (!OpenGl!.TryQueuePresentationReadback(target, new(requestId.Generation, requestId.Sequence, width, height)))
                 throw new OpenGlPreviewDevice.OpenGlPresentBusyException();
             return _queuedPixels = destination;
         }

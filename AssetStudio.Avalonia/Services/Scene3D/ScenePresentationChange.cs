@@ -45,6 +45,11 @@ internal sealed class ScenePresentationChange(ShaderPreviewBackendKind backend, 
         bool viewportAvailable, bool sharedViewportActive)
     {
         if (frame is not { Width: > 0, Height: > 0, IsUnifiedSceneFrame: true }) return false;
+        if (frame.D3D12Composition is { } bridge)
+            return backend == ShaderPreviewBackendKind.Direct3D12 && bridge.Active && bridge.SharedHandle != 0 &&
+                bridge.Id.Width == frame.Width && bridge.Id.Height == frame.Height && bridge.Slot >= 0 && bridge.Ready > 0 &&
+                frame.SharedPresentHandle == 0 && frame.OpenGlPresentPacket == null && frame.VulkanPresentPacket == null &&
+                frame.RgbaPixels.Length == 0;
         if (frame.VulkanPresentPacket is { } packet)
         {
             if (backend != ShaderPreviewBackendKind.Vulkan || packet.Width != frame.Width

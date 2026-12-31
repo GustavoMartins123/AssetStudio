@@ -40,6 +40,23 @@ internal sealed class SceneRenderingCoordinator : IDisposable
     private ScenePresentationChange? _presentationChange;
     private Scene3DPreviewSnapshot? _retainedImageSnapshot;
 
+    internal int MinimumFrameIntervalMs
+    {
+        get;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            field = value;
+        }
+    }
+
+    private int PendingFrameDelay()
+    {
+        if (MinimumFrameIntervalMs == 0) return 0;
+        double remaining = MinimumFrameIntervalMs - ElapsedMillisecondsSince(_state.LastStreamingRenderTimestamp);
+        return remaining > 0 ? (int)Math.Ceiling(remaining) : 0;
+    }
+
     internal void NotifyCameraCut() => _state.Worker?.NotifyCameraCut();
 
     public void UpdateWalkCollisionEnvelope(WalkCollisionEnvelope envelope)
@@ -522,6 +539,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
     public static void ReleaseUnpresentedFrame(Scene3DShaderViewWorker worker, Scene3DShaderFrame? frame)
     {
+        frame?.D3D12Composition?.Return();
         frame?.ViewportBuffer?.Release(frame);
         frame?.OpenGlPresentPacket?.Release();
         if (frame?.VulkanPresentPacket is { } packet)
@@ -1187,7 +1205,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             || _state.HasUnconvergedTemporalState
             || _state.DeferredPresentRetry)
         {
-            return 0;
+            return PendingFrameDelay();
         }
 
         if (_state.Snapshot == null)
@@ -1787,7 +1805,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         bool backendChanged = existingWorker != null && _state.WorkerBackendKind != preferredBackend;
         bool zeroCopyUpgradedAfterGlInit = existingWorker != null
             && !isOpenGlPrimary
-            && preferredBackend != ShaderPreviewBackendKind.Vulkan
+            && preferredBackend is not (ShaderPreviewBackendKind.Vulkan or ShaderPreviewBackendKind.Direct3D12)
             && !_state.WorkerUsesVulkanZeroCopy
             && !isNativeD3D11Primary
             && _host.SupportsZeroCopyD3D11Interop
@@ -1938,6 +1956,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return;
         }
 
+        // Only pace submissions. Preparation and the presentation watchdog must
+        // continue running independently of the requested frame interval.
+        if (PendingFrameDelay() > 0)
+        {
+            _state.NeedsFrameRefresh = true;
+            return;
+        }
         bool isStreamingActive = _state.Preparing || _state.HasMoreToPrepare || _state.UrgentFullMeshUpgrades.Count > 0;
         if (!Scene3DShaderWavePlanner.ShouldScheduleRender(
                 isStreamingActive,
@@ -2105,7 +2130,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         if (generation != state.Generation) return false;
         if (sequence < state.LastAppliedRenderSequence)
             return Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(failure);
-        if (failure is Scene3DShaderViewWorker.OpenGlTransferException transfer)
+        if (failure is Scene3DShaderViewWorker.ViewportTransferException transfer)
         {
             // The render signature was recorded before the deferred copy completed.
             // Leave newer work intact and allow the failed image to be requested again.
@@ -2154,7 +2179,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
         bool sharedViewport = worker.OpenGlViewport is { IsActive: true } viewport
             && ReferenceEquals(viewport, _host.SharedOpenGlViewport);
-        if (worker.ActiveBackendKind != _state.WorkerBackendKind
+        if (worker.CompositionGeneration != frame?.D3D12Composition?.Device ||
+            frame?.D3D12Composition is { } bridge && (bridge.Id.Generation != generation ||
+                bridge.Id.Sequence != renderSequence || bridge.Adapter != worker.DeviceAdapterLuid)
+            || worker.ActiveBackendKind != _state.WorkerBackendKind
             || !ScenePresentationChange.HasPayload(frame, worker.ActiveBackendKind, _host.IsViewportAvailable, sharedViewport))
         {
             ReleaseUnpresentedFrame(worker, frame);
@@ -2206,14 +2234,16 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         Matrix4x4 renderedViewProj)
     {
         _presentationChange?.Submitted();
-        if (frame.SharedPresentHandle != 0)
+        if (frame.SharedPresentHandle != 0 || frame.D3D12Composition != null)
         {
             PrepareNativeHostVisibility(generation);
             long presentSeq = ++_state.LatestD3D11PresentSeq;
             long presentToken = Interlocked.Increment(ref _state.NextPresentToken);
             Volatile.Write(ref _activePresentStartedTimestamp, Stopwatch.GetTimestamp());
             Volatile.Write(ref _state.ActivePresentToken, presentToken);
-            Task presentTask = _host.PresentD3D11FrameAsync(frame, worker.DeviceAdapterLuid, generation, presentSeq);
+            Task presentTask = frame.D3D12Composition is { } bridge
+                ? PresentCompositionCopyAsync(frame, bridge, generation, presentSeq)
+                : _host.PresentD3D11FrameAsync(frame, worker.DeviceAdapterLuid, generation, presentSeq);
             ObserveInFlightPresentTask(presentTask, presentToken, generation, "PresentD3D11Frame");
         }
         else if (frame.VulkanPresentPacket is { IsZeroCopy: true } vulkanPacket)
@@ -2240,6 +2270,21 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             }
             _host.SyncOverlayHostVisibility(allowOverlay: false);
         }
+    }
+
+    private async Task PresentCompositionCopyAsync(Scene3DShaderFrame frame, D3D12PreviewDevice.CompositionPacket bridge,
+        int generation, long sequence)
+    {
+        try
+        {
+            var output = frame with
+            {
+                SharedPresentHandle = bridge.SharedHandle,
+                PresentSlotIndex = bridge.Slot
+            };
+            await _host.PresentD3D11FrameAsync(output, bridge.Adapter, generation, sequence).ConfigureAwait(true);
+        }
+        finally { bridge.Return(); }
     }
 
     private void ObserveViewportDraw(ScenePresentationChange change, Scene3DShaderViewWorker worker,
@@ -2273,7 +2318,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
     internal void ConfirmNativePresentation(int generation)
     {
-        if (_state.Worker is { ActiveBackendKind: ShaderPreviewBackendKind.Direct3D11 } d3d)
+        if (_state.Worker is { ActiveBackendKind: ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Direct3D12 } d3d)
             d3d.ConfirmD3D11SurfaceUpdate();
         if (_retainedImageSnapshot != null)
         {
@@ -2423,7 +2468,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
         else
         {
-            if (baseEx is Scene3DShaderViewWorker.OpenGlTransferException)
+            if (baseEx is Scene3DShaderViewWorker.ViewportTransferException)
                 _host.SetShaderViewStatusText(baseEx.Message);
             LogWarningOnce(
                 "render-transient",
@@ -2789,7 +2834,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return true;
         }
 
-        if (preferredBackend != ShaderPreviewBackendKind.Direct3D11)
+        if (preferredBackend is not (ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Direct3D12))
             throw new PlatformNotSupportedException(GraphicsRouting.Current.Error ?? "No supported scene renderer is available.");
         _state.WorkerBackendKind = preferredBackend;
         _state.WorkerCreatedWithSharedPresent = enableSharedPresent;

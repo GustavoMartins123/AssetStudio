@@ -353,8 +353,9 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         int height,
         int slot = 0,
         Func<bool>? isCurrent = null,
-        Func<bool>? isSuperseded = null) =>
-        PresentAsync(handle, width, height, slot, isCurrent, isSuperseded);
+        Func<bool>? isSuperseded = null,
+        D3D12PreviewDevice.CompositionPacket? composition = null) =>
+        PresentAsync(handle, width, height, slot, isCurrent, isSuperseded, composition);
 
     internal VulkanCompositionSurface Vulkan => _vulkan ?? throw new InvalidOperationException("Vulkan surface is not initialized.");
 
@@ -374,7 +375,8 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         int height,
         int slot,
         Func<bool>? isCurrent = null,
-        Func<bool>? isSuperseded = null)
+        Func<bool>? isSuperseded = null,
+        D3D12PreviewDevice.CompositionPacket? composition = null)
     {
         if (_d3d11Backend is not { IsReady: true } || _disposed)
             throw new InvalidOperationException("The Direct3D 11 preview surface is unavailable.");
@@ -422,6 +424,7 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                     Format = PlatformGraphicsExternalImageFormat.R8G8B8A8UNorm
                 };
                 var imported = backend.ImportImage(new PlatformHandle(handle, SharedTexture), properties);
+                composition?.HoldUntil(imported.ImportCompleted);
                 try
                 {
                     await imported.ImportCompleted.WaitAsync(CompositorOperationTimeout).ConfigureAwait(true);
@@ -458,6 +461,7 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
             try
             {
                 updateTask = backend.UpdateWithKeyedMutexAsync(image.Image!, 0, 0);
+                composition?.HoldUntil(updateTask);
                 _update = updateTask;
                 await updateTask.WaitAsync(CompositorOperationTimeout).ConfigureAwait(true);
             }
