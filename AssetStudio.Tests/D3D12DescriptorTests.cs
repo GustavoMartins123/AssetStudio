@@ -25,8 +25,7 @@ public sealed class D3D12DescriptorTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     public void SparseTargetsAndMipViewsRemainIndependentDuringRecording(bool software)
     {
         if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
@@ -56,10 +55,7 @@ public sealed class D3D12DescriptorTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false, 2)]
-    [InlineData(false, 3)]
-    [InlineData(true, 2)]
-    [InlineData(true, 3)]
+    [MemberData(nameof(D3D12TestExecutors.FrameContexts), MemberType = typeof(D3D12TestExecutors))]
     public void DynamicUploadReusePreservesEarlierDrawsAndReleasesIdlePages(bool software, int contexts)
     {
         if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)

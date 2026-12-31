@@ -75,8 +75,7 @@ public sealed class D3D12ProbeRecoveryTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     public void HdrpArrayGrowthCannotReduceTheRequestedProbeCountAfterAllocationFailure(bool software) =>
         Exercise(software, (renderer, _, fault) =>
         {
@@ -91,8 +90,7 @@ public sealed class D3D12ProbeRecoveryTests(ITestOutputHelper output)
         });
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     public void FailedAtlasIsNotPublishedAndTheRetrySamplesTheOriginalCube(bool software) =>
         Exercise(software, (renderer, device, fault) =>
         {
@@ -117,8 +115,7 @@ public sealed class D3D12ProbeRecoveryTests(ITestOutputHelper output)
         });
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     public void InterruptedProxyVolumeBatchIsRebuiltBeforeItsGenerationIsReused(bool software) =>
         Exercise(software, (renderer, _, fault) =>
         {

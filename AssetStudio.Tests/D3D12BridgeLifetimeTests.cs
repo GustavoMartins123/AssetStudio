@@ -11,13 +11,28 @@ namespace AssetStudio.Tests;
 [Collection("ProjectCloseMemoryRelease")]
 public sealed class D3D12BridgeLifetimeTests(ITestOutputHelper output)
 {
-    [Fact]
-    public void FailedCopySignalAndCompletionObservationPreserveTheSlotForAnotherDrain()
+    [Theory]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
+    public void FailedCopySignalAndCompletionObservationPreserveTheSlotForAnotherDrain(bool software)
     {
         if (!OperatingSystem.IsWindows())
         {
-            Assert.Throws<PlatformNotSupportedException>(() => new Device());
+            Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
             output.WriteLine("Verified platform rejection. The shared fence requires Windows hardware.");
+        }
+        else if (software)
+        {
+            using var device = new Device(forceSoftware: true);
+            device.CollectLiveObjectsOnClose = Environment.GetEnvironmentVariable("ASSETSTUDIO_D3D12_LIVE_REPORT") == "1";
+            device.BeforeBridgeOperation = operation => Assert.Fail($"WARP attempted a bridge operation: {operation}.");
+            var texture = device.CreateTexture(new(13, 7, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.RenderTarget));
+            device.ClearColor(texture, new(1, 0, .25f, 1));
+            D3D12TestExecutors.VerifyWarpReadback(device, texture, new(7, 1, 13, 7), 0xff4000ffu);
+            device.Dispose();
+            device.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => device.Flush());
+            if (device.CollectLiveObjectsOnClose) Assert.Equal(0, device.LiveDeviceChildren);
+            output.WriteLine("WARP rejected composition before signaling a shared fence. Verified readback and disposal.");
         }
         else
         {
@@ -52,13 +67,26 @@ public sealed class D3D12BridgeLifetimeTests(ITestOutputHelper output)
         }
     }
 
-    [Fact]
-    public void ACompositionLoanOutlivesInterruptedDisposalUntilTheConsumerReturnsIt()
+    [Theory]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
+    public void ACompositionLoanOutlivesInterruptedDisposalUntilTheConsumerReturnsIt(bool software)
     {
         if (!OperatingSystem.IsWindows())
         {
-            Assert.Throws<PlatformNotSupportedException>(() => new Device());
+            Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
             output.WriteLine("Verified platform rejection. The composition loan requires Windows hardware.");
+        }
+        else if (software)
+        {
+            using var device = new Device(forceSoftware: true);
+            var texture = device.CreateTexture(new(9, 5, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.RenderTarget));
+            device.ClearColor(texture, new(0, 1, .5f, 1));
+            var id = new ViewportTransferId(7, 1, 9, 5);
+            D3D12TestExecutors.VerifyWarpReadback(device, texture, id, 0xff80ff00u);
+            Assert.Throws<InvalidOperationException>(() => device.CollectViewport(id, default, discard: true));
+            device.DestroyTexture(texture);
+            device.ValidateMessages();
+            output.WriteLine("WARP rejected the composition loan. Verified readback and return of the viewport slot.");
         }
         else
         {

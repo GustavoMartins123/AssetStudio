@@ -26,8 +26,7 @@ public sealed class D3D12PipelineTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     public void PipelineLibraryReopensGraphicsAndComputeAfterGcAndRejectsConcurrentWriters(bool software)
     {
         if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)

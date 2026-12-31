@@ -40,13 +40,26 @@ public sealed class D3D12DeviceTests(ITestOutputHelper output)
         Assert.Throws<ArgumentOutOfRangeException>(() => Device.ValidateIndirect(44, 0, 20, int.MaxValue));
     }
 
-    [Fact]
-    public void CompositionCopiesResolvedRgbaOnTheRenderingAdapter()
+    [Theory]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
+    public void CompositionCopiesResolvedRgbaOnTheRenderingAdapter(bool software)
     {
         if (!OperatingSystem.IsWindows())
         {
-            Assert.Throws<PlatformNotSupportedException>(() => new Device());
+            Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
             output.WriteLine("D3D12 composition is Windows-only. Platform rejection verified.");
+        }
+        else if (software)
+        {
+            using var device = new Device(forceSoftware: true);
+            var first = device.CreateTexture(new(13, 7, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.RenderTarget));
+            device.ClearColor(first, new(1, 0, .25f, 1));
+            D3D12TestExecutors.VerifyWarpReadback(device, first, new(7, 1, 13, 7), 0xff4000ffu);
+            device.ClearColor(first, new(0, 1, .5f, 1));
+            D3D12TestExecutors.VerifyWarpReadback(device, first, new(7, 2, 13, 7), 0xff80ff00u);
+            Assert.Equal(2, device.QueuedCopies);
+            device.DestroyTexture(first);
+            output.WriteLine("WARP rejected hardware composition. Verified both RGBA viewport readbacks.");
         }
         else
         {
@@ -227,8 +240,7 @@ public sealed class D3D12DeviceTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     public void AsymmetricTriangleDepthIndirectAndComputeUseTheRequestedExecutor(bool software)
     {
         if (!OperatingSystem.IsWindows())

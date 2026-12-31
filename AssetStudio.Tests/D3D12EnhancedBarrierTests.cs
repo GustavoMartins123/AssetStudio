@@ -52,8 +52,7 @@ public sealed class D3D12EnhancedBarrierTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     public void DirectModelsPreserveMipCopiesAndDependentIndirectDispatches(bool software)
     {
         if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)

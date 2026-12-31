@@ -13,8 +13,7 @@ namespace AssetStudio.Tests;
 public sealed class D3D12IndirectTests(ITestOutputHelper output)
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     public void UavClearsDoNotUploadASecondBufferOrOverwriteAdjacentViews(bool software)
     {
         if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
@@ -54,8 +53,7 @@ public sealed class D3D12IndirectTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     public void CompactedDrawsAndDirectInstancesPreserveTheSamePixelIds(bool software)
     {
         if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)

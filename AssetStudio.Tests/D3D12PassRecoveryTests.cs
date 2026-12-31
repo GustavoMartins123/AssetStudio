@@ -20,12 +20,27 @@ public sealed class D3D12PassRecoveryTests
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_urpAo")]
     private static extern ref SceneOcclusionTargets OcclusionTargets(Scene renderer);
 
-    [Fact]
-    public void OnlyMeasuredLocalHeadroomCanAdmitAnInterruptedTargetPair()
+    [Theory]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
+    public void OnlyMeasuredLocalHeadroomCanAdmitAnInterruptedTargetPair(bool software)
     {
         if (!OperatingSystem.IsWindows())
         {
-            Assert.Throws<PlatformNotSupportedException>(() => new Device());
+            Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
+        }
+        else if (software)
+        {
+            using var warp = new Device(forceSoftware: true);
+            Assert.Equal(ShaderPreviewBackendKind.Direct3D12, warp.BackendKind);
+            Assert.True(warp.IsSoftware);
+            Assert.NotEqual(0L, warp.AdapterLuid);
+            Assert.Equal(warp.AdapterLuid, warp.QueryMemoryBudget().AdapterLuid);
+            var rejection = Assert.Throws<InvalidOperationException>(() =>
+            {
+                using var hardware = new Device(warp.AdapterLuid, forceSoftware: false);
+            });
+            Assert.Equal($"No D3D12 adapter for LUID {warp.AdapterLuid}, software=False.", rejection.Message);
+            warp.ValidateMessages();
         }
         else
         {
@@ -67,8 +82,7 @@ public sealed class D3D12PassRecoveryTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     public void BudgetDropDuringUrpPassCannotPublishAnIncompleteScene(bool software)
     {
         if (!OperatingSystem.IsWindows())
@@ -229,8 +243,7 @@ public sealed class D3D12PassRecoveryTests
     private static extern ref GpuTextureHandle ScreenMap(Scene renderer);
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     public void InterruptedSceneTargetsCanBeRecreatedOnTheSameDevice(bool software)
     {
         if (!OperatingSystem.IsWindows())

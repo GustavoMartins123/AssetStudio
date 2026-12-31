@@ -180,8 +180,7 @@ public sealed class D3D12ShaderRoutingTests(ITestOutputHelper testLog)
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     [Trait("Category", "Graphics")]
     public void NativeAndTranslatedComputeWriteTheSameBoundedRange(bool software)
     {
@@ -238,8 +237,7 @@ public sealed class D3D12ShaderRoutingTests(ITestOutputHelper testLog)
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     [Trait("Category", "Graphics")]
     public void NativeDxilDispatchPreservesPaddingAndOverlappingRegisterSpaces(bool software)
     {
