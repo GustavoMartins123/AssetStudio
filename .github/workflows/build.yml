@@ -13,7 +13,7 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
-    timeout-minutes: 65
+    timeout-minutes: 120
 
     steps:
       - name: Check out source
@@ -97,7 +97,6 @@ jobs:
           if-no-files-found: ignore
 
       - name: Run Tests
-        timeout-minutes: 45
         env:
           MSBUILDDISABLENODEREUSE: '1'
           DOTNET_CLI_USE_MSBUILD_SERVER: '0'

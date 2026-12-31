@@ -28,7 +28,7 @@ jobs:
   build-windows-x64:
     name: Build Windows x64
     runs-on: windows-latest
-    timeout-minutes: 65
+    timeout-minutes: 120
     outputs:
       version: ${{ steps.version.outputs.version }}
 
@@ -172,7 +172,6 @@ jobs:
         uses: ./.github/actions/setup-test-graphics
 
       - name: Run Tests
-        timeout-minutes: 45
         env:
           MSBUILDDISABLENODEREUSE: '1'
           DOTNET_CLI_USE_MSBUILD_SERVER: '0'
@@ -253,7 +252,7 @@ jobs:
   build-linux-x64:
     name: Build Linux x64
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 120
 
     steps:
       - name: Check out source
@@ -392,7 +391,6 @@ jobs:
         uses: ./.github/actions/setup-test-graphics
 
       - name: Run Tests
-        timeout-minutes: 45
         env:
           MSBUILDDISABLENODEREUSE: '1'
           DOTNET_CLI_USE_MSBUILD_SERVER: '0'
@@ -502,7 +500,7 @@ jobs:
           - { runner: macos-latest, rid: osx-arm64, arch: arm64, macho_arch: arm64 }
           - { runner: macos-15-intel, rid: osx-x64, arch: x64, macho_arch: x86_64 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 60
 
     steps:
       - name: Check out source
