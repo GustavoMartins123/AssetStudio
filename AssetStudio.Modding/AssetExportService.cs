@@ -2398,7 +2398,7 @@ namespace AssetStudio.Modding
             }
         }
 
-        private static bool CanUnloadLazyItemImmediately(ClassIDType type, ExportMode mode)
+        internal static bool CanUnloadLazyItemImmediately(ClassIDType type, ExportMode mode)
         {
             if (mode is ExportMode.Raw or ExportMode.Dump)
             {

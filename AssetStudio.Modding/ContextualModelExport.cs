@@ -137,7 +137,7 @@ internal static class ContextualModelExport
             case Mesh mesh:
             {
                 var indexed = findIndexedGroup?.Invoke(item);
-                mesh.EnsureProcessed();
+                using var meshLease = mesh.AcquireProcessedDataLease();
                 if (mesh.m_VertexCount <= 0 || mesh.m_Vertices is not { Length: > 0 })
                 {
                     Logger.Info($"Skipping empty 0-vertex mesh '{mesh.m_Name}' (PathID: {mesh.m_PathID}).");

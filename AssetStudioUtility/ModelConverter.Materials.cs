@@ -1807,25 +1807,22 @@ namespace AssetStudio
                 && textureRef.m_FileID - 1 < ownerFile.m_Externals.Count)
             {
                 var external = ownerFile.m_Externals[textureRef.m_FileID - 1];
-                var files = ownerFile.assetsManager?.assetsFileList;
-                if (files != null)
+                var files = SnapshotAssetsFiles(ownerFile.assetsManager);
+                for (int i = 0; i < files.Length; i++)
                 {
-                    for (int i = 0; i < files.Count; i++)
+                    var sf = files[i];
+                    if (sf == null
+                        || !IsMatchingExternalFile(sf, external)
+                        || !UnityPlayerScope.MatchesReference(ownerFile.originalPath, external.pathName, sf.originalPath))
                     {
-                        var sf = files[i];
-                        if (sf == null
-                            || !IsMatchingExternalFile(sf, external)
-                            || !UnityPlayerScope.MatchesReference(ownerFile.originalPath, external.pathName, sf.originalPath))
-                        {
-                            continue;
-                        }
+                        continue;
+                    }
 
-                        if (TryResolveTextureFromFile(sf, textureRef.m_PathID, out var extTex))
-                        {
-                            foundTex = extTex;
-                            Logger.Info($"Found texture '{extTex.m_Name}' in external file '{sf.fileName}'.");
-                            return true;
-                        }
+                    if (TryResolveTextureFromFile(sf, textureRef.m_PathID, out var extTex))
+                    {
+                        foundTex = extTex;
+                        Logger.Info($"Found texture '{extTex.m_Name}' in external file '{sf.fileName}'.");
+                        return true;
                     }
                 }
             }

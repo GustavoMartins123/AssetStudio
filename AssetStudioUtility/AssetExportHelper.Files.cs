@@ -989,7 +989,7 @@ namespace AssetStudio
         public static bool ExportMeshToObj(Mesh mesh, string objPath)
         {
             SafePathValidator.ValidateWritableOutputFilePath(objPath);
-            mesh.EnsureProcessed();
+            using var meshLease = mesh.AcquireProcessedDataLease();
             if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0)
             {
                 return false;

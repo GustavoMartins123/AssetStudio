@@ -673,6 +673,8 @@ namespace AssetStudio
         private uint[]? m_OriginalSubMeshIndexCounts;
         private SubMesh[]? m_OriginalSubMeshes;
         private object? m_ProcessLock = new object();
+        private int m_ProcessedDataPinCount;
+        private bool m_ReleaseProcessedDataDeferred;
 
         public bool IsDataProcessed => System.Threading.Volatile.Read(ref m_DataProcessed);
 
@@ -1861,6 +1863,34 @@ namespace AssetStudio
             return bw;
         }
 
+        public struct ProcessedDataLease : IDisposable
+        {
+            private Mesh? _mesh;
+
+            internal ProcessedDataLease(Mesh mesh)
+            {
+                _mesh = mesh;
+            }
+
+            public void Dispose()
+            {
+                var mesh = System.Threading.Interlocked.Exchange(ref _mesh, null);
+                mesh?.ReleaseProcessedDataLease();
+            }
+        }
+
+        private object GetProcessLock()
+        {
+            var existing = System.Threading.Volatile.Read(ref m_ProcessLock);
+            if (existing != null)
+            {
+                return existing;
+            }
+
+            var created = new object();
+            return System.Threading.Interlocked.CompareExchange(ref m_ProcessLock, created, null) ?? created;
+        }
+
         public void EnsureProcessed()
         {
             if (System.Threading.Volatile.Read(ref m_DataProcessed))
@@ -1868,7 +1898,7 @@ namespace AssetStudio
                 return;
             }
 
-            var processLock = m_ProcessLock ??= new object();
+            var processLock = GetProcessLock();
             lock (processLock)
             {
                 if (m_DataProcessed)
@@ -1882,9 +1912,50 @@ namespace AssetStudio
         }
 
         /// <summary>
+        /// Ensures decoded vertex and index buffers are available and pins them against concurrent
+        /// <see cref="ReleaseProcessedData"/> calls until the returned lease is disposed.
+        /// </summary>
+        public ProcessedDataLease AcquireProcessedDataLease()
+        {
+            var processLock = GetProcessLock();
+            lock (processLock)
+            {
+                if (!m_DataProcessed)
+                {
+                    ProcessData();
+                    System.Threading.Volatile.Write(ref m_DataProcessed, true);
+                }
+
+                m_ProcessedDataPinCount++;
+                return new ProcessedDataLease(this);
+            }
+        }
+
+        private void ReleaseProcessedDataLease()
+        {
+            var processLock = GetProcessLock();
+            lock (processLock)
+            {
+                if (m_ProcessedDataPinCount > 0)
+                {
+                    m_ProcessedDataPinCount--;
+                }
+
+                if (m_ProcessedDataPinCount == 0 && m_ReleaseProcessedDataDeferred)
+                {
+                    m_ReleaseProcessedDataDeferred = false;
+                    if (m_DataProcessed && CanReleaseProcessedData)
+                    {
+                        ReleaseProcessedDataLocked();
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// Releases decoded CPU vertex/index/skin arrays while preserving the raw serialized vertex/index
         /// metadata so a subsequent <see cref="EnsureProcessed"/> call can re-decode identically.
-        /// Returns <c>true</c> if processed buffers were released.
+        /// Returns <c>true</c> if processed buffers were released immediately.
         /// </summary>
         public bool ReleaseProcessedData()
         {
@@ -1893,7 +1964,7 @@ namespace AssetStudio
                 return false;
             }
 
-            var processLock = m_ProcessLock ??= new object();
+            var processLock = GetProcessLock();
             lock (processLock)
             {
                 if (!m_DataProcessed || !CanReleaseProcessedData)
@@ -1901,63 +1972,75 @@ namespace AssetStudio
                     return false;
                 }
 
-                bool canReleaseSkin = (version != null && version.Length >= 2
-                        && (version[0] > 2018 || (version[0] == 2018 && version[1] >= 2)))
-                    || (m_CompressedMesh?.m_Weights?.m_NumItems ?? 0) > 0;
-
-                m_Vertices = null;
-                m_Normals = null;
-                m_Tangents = null;
-                m_Colors = null;
-                m_UV0 = Array.Empty<float>();
-                m_UV1 = null;
-                m_UV2 = null;
-                m_UV3 = null;
-                m_UV4 = null;
-                m_UV5 = null;
-                m_UV6 = null;
-                m_UV7 = null;
-                if (canReleaseSkin)
+                if (m_ProcessedDataPinCount > 0)
                 {
-                    m_Skin = null;
+                    m_ReleaseProcessedDataDeferred = true;
+                    return false;
                 }
 
-                m_Indices.Clear();
-                m_Indices.TrimExcess();
-
-                bool canReReadInline = assetsFile?.reader?.BaseStream != null
-                    && assetsFile.reader.BaseStream.CanRead
-                    && assetsFile.reader.BaseStream.CanSeek;
-                if (m_VertexData != null
-                    && (!string.IsNullOrEmpty(m_StreamData?.path)
-                        || (m_VertexData.m_DeferredDataByteSize > 0 && canReReadInline)))
-                {
-                    m_VertexData.m_DataSize = Array.Empty<byte>();
-                }
-                if (m_DeferredIndexBufferByteSize > 0 && canReReadInline)
-                {
-                    m_IndexBuffer = Array.Empty<uint>();
-                }
-
-                if (m_OriginalSubMeshes != null)
-                {
-                    m_SubMeshes = m_OriginalSubMeshes;
-                }
-
-                if (m_OriginalSubMeshIndexCounts != null && m_SubMeshes != null)
-                {
-                    int restoreCount = Math.Min(m_OriginalSubMeshIndexCounts.Length, m_SubMeshes.Length);
-                    for (int i = 0; i < restoreCount; i++)
-                    {
-                        m_SubMeshes[i].indexCount = m_OriginalSubMeshIndexCounts[i];
-                    }
-                }
-
-                DecodedVirtualGeometry = null;
-                m_VertexCount = GetDeferredVertexCount();
-                System.Threading.Volatile.Write(ref m_DataProcessed, false);
-                return true;
+                m_ReleaseProcessedDataDeferred = false;
+                return ReleaseProcessedDataLocked();
             }
+        }
+
+        private bool ReleaseProcessedDataLocked()
+        {
+            bool canReleaseSkin = (version != null && version.Length >= 2
+                    && (version[0] > 2018 || (version[0] == 2018 && version[1] >= 2)))
+                || (m_CompressedMesh?.m_Weights?.m_NumItems ?? 0) > 0;
+
+            m_Vertices = null;
+            m_Normals = null;
+            m_Tangents = null;
+            m_Colors = null;
+            m_UV0 = Array.Empty<float>();
+            m_UV1 = null;
+            m_UV2 = null;
+            m_UV3 = null;
+            m_UV4 = null;
+            m_UV5 = null;
+            m_UV6 = null;
+            m_UV7 = null;
+            if (canReleaseSkin)
+            {
+                m_Skin = null;
+            }
+
+            m_Indices.Clear();
+            m_Indices.TrimExcess();
+
+            bool canReReadInline = assetsFile?.reader?.BaseStream != null
+                && assetsFile.reader.BaseStream.CanRead
+                && assetsFile.reader.BaseStream.CanSeek;
+            if (m_VertexData != null
+                && (!string.IsNullOrEmpty(m_StreamData?.path)
+                    || (m_VertexData.m_DeferredDataByteSize > 0 && canReReadInline)))
+            {
+                m_VertexData.m_DataSize = Array.Empty<byte>();
+            }
+            if (m_DeferredIndexBufferByteSize > 0 && canReReadInline)
+            {
+                m_IndexBuffer = Array.Empty<uint>();
+            }
+
+            if (m_OriginalSubMeshes != null)
+            {
+                m_SubMeshes = m_OriginalSubMeshes;
+            }
+
+            if (m_OriginalSubMeshIndexCounts != null && m_SubMeshes != null)
+            {
+                int restoreCount = Math.Min(m_OriginalSubMeshIndexCounts.Length, m_SubMeshes.Length);
+                for (int i = 0; i < restoreCount; i++)
+                {
+                    m_SubMeshes[i].indexCount = m_OriginalSubMeshIndexCounts[i];
+                }
+            }
+
+            DecodedVirtualGeometry = null;
+            m_VertexCount = GetDeferredVertexCount();
+            System.Threading.Volatile.Write(ref m_DataProcessed, false);
+            return true;
         }
 
         public long EstimateProcessedByteSize()

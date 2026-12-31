@@ -1325,7 +1325,10 @@ namespace AssetStudio.CLI
                             {
                                 exportedMesh.ReleaseProcessedData();
                             }
-                            LazyAssetResolutionService.UnloadAsset(handle);
+                            if (AssetExportService.CanUnloadLazyItemImmediately(item.Type, ExportMode.Convert))
+                            {
+                                LazyAssetResolutionService.UnloadAsset(handle);
+                            }
                             item.ClearAsset();
                             Interlocked.Decrement(ref remainingCount);
                             if ((Interlocked.Increment(ref processedItems) & 7) == 0)

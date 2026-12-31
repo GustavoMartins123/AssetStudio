@@ -1008,7 +1008,7 @@ namespace AssetStudio
                     {
                         var m = fallbackMeshes[i];
                         if (m == null) continue;
-                        m.EnsureProcessed();
+                        using var meshLease = m.AcquireProcessedDataLease();
                         if (m.m_BoneNameHashes != null && m.m_BindPose != null
                             && m.m_BoneNameHashes.Length == m.m_BindPose.Length
                             && m.m_BoneNameHashes.Length > bestBoneCount)

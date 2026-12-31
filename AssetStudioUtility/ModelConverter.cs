@@ -2215,9 +2215,9 @@ namespace AssetStudio
             {
                 if (m_Animator.m_Controller != null && !m_Animator.m_Controller.IsNull)
                 {
-                    foreach (var sf in m_Animator.assetsFile.assetsManager.assetsFileList)
+                    foreach (var sf in SnapshotAssetsFiles(m_Animator.assetsFile?.assetsManager))
                     {
-                        if (sf.ObjectsDic.TryGetValue(m_Animator.m_Controller.m_PathID, out var obj) && obj is RuntimeAnimatorController foundController)
+                        if (sf.TryGetObject(m_Animator.m_Controller.m_PathID, out var obj) && obj is RuntimeAnimatorController foundController)
                         {
                             m_Controller = foundController;
                             Logger.Info($"Found Controller '{foundController.m_Name}' by PathID fallback in file '{sf.fileName}'.");
@@ -2238,9 +2238,9 @@ namespace AssetStudio
                                 AnimationClip? m_OverrideClip = null;
                                 if (clipOverride.m_OverrideClip != null && !clipOverride.m_OverrideClip.TryGet(out m_OverrideClip) && !clipOverride.m_OverrideClip.IsNull)
                                 {
-                                    foreach (var sf in m_Animator.assetsFile.assetsManager.assetsFileList)
+                                    foreach (var sf in SnapshotAssetsFiles(m_Animator.assetsFile?.assetsManager))
                                     {
-                                        if (sf.ObjectsDic.TryGetValue(clipOverride.m_OverrideClip.m_PathID, out var obj) && obj is AnimationClip foundClip)
+                                        if (sf.TryGetObject(clipOverride.m_OverrideClip.m_PathID, out var obj) && obj is AnimationClip foundClip)
                                         {
                                             m_OverrideClip = foundClip;
                                             break;
@@ -2257,9 +2257,9 @@ namespace AssetStudio
                                     AnimationClip? m_OriginalClip = null;
                                     if (clipOverride.m_OriginalClip != null && !clipOverride.m_OriginalClip.TryGet(out m_OriginalClip) && !clipOverride.m_OriginalClip.IsNull)
                                     {
-                                        foreach (var sf in m_Animator.assetsFile.assetsManager.assetsFileList)
+                                        foreach (var sf in SnapshotAssetsFiles(m_Animator.assetsFile?.assetsManager))
                                         {
-                                            if (sf.ObjectsDic.TryGetValue(clipOverride.m_OriginalClip.m_PathID, out var obj) && obj is AnimationClip foundClip)
+                                            if (sf.TryGetObject(clipOverride.m_OriginalClip.m_PathID, out var obj) && obj is AnimationClip foundClip)
                                             {
                                                 m_OriginalClip = foundClip;
                                                 break;
@@ -2276,9 +2276,9 @@ namespace AssetStudio
                             AnimatorController? m_AnimatorController = null;
                             if (m_AnimatorOverrideController.m_Controller != null && !m_AnimatorOverrideController.m_Controller.TryGet<AnimatorController>(out m_AnimatorController) && !m_AnimatorOverrideController.m_Controller.IsNull)
                             {
-                                foreach (var sf in m_Animator.assetsFile.assetsManager.assetsFileList)
+                                foreach (var sf in SnapshotAssetsFiles(m_Animator.assetsFile?.assetsManager))
                                 {
-                                    if (sf.ObjectsDic.TryGetValue(m_AnimatorOverrideController.m_Controller.m_PathID, out var obj) && obj is AnimatorController foundController)
+                                    if (sf.TryGetObject(m_AnimatorOverrideController.m_Controller.m_PathID, out var obj) && obj is AnimatorController foundController)
                                     {
                                         m_AnimatorController = foundController;
                                         break;
@@ -2293,9 +2293,9 @@ namespace AssetStudio
                                     AnimationClip? m_AnimationClip = null;
                                     if (pptr != null && !pptr.TryGet(out m_AnimationClip) && !pptr.IsNull)
                                     {
-                                        foreach (var sf in m_Animator.assetsFile.assetsManager.assetsFileList)
+                                        foreach (var sf in SnapshotAssetsFiles(m_Animator.assetsFile?.assetsManager))
                                         {
-                                            if (sf.ObjectsDic.TryGetValue(pptr.m_PathID, out var obj) && obj is AnimationClip foundClip)
+                                            if (sf.TryGetObject(pptr.m_PathID, out var obj) && obj is AnimationClip foundClip)
                                             {
                                                 m_AnimationClip = foundClip;
                                                 break;
@@ -2318,9 +2318,9 @@ namespace AssetStudio
                                 AnimationClip? m_AnimationClip = null;
                                 if (pptr != null && !pptr.TryGet(out m_AnimationClip) && !pptr.IsNull)
                                 {
-                                    foreach (var sf in m_Animator.assetsFile.assetsManager.assetsFileList)
+                                    foreach (var sf in SnapshotAssetsFiles(m_Animator.assetsFile?.assetsManager))
                                     {
-                                        if (sf.ObjectsDic.TryGetValue(pptr.m_PathID, out var obj) && obj is AnimationClip foundClip)
+                                        if (sf.TryGetObject(pptr.m_PathID, out var obj) && obj is AnimationClip foundClip)
                                         {
                                             m_AnimationClip = foundClip;
                                             break;
@@ -2541,7 +2541,7 @@ namespace AssetStudio
                 return;
 
             bool wasProcessed = mesh.IsDataProcessed;
-            mesh.EnsureProcessed();
+            using var meshLease = mesh.AcquireProcessedDataLease();
             try
             {
                 if (!meshR.m_GameObject.TryGet(out var m_GameObject2))
@@ -2608,10 +2608,7 @@ namespace AssetStudio
             out ImportedMorph? convertedMorph)
         {
             convertedMorph = null;
-            if (!meshAlreadyProcessed)
-            {
-                mesh.EnsureProcessed();
-            }
+            using var meshLease = meshAlreadyProcessed ? default(Mesh.ProcessedDataLease) : mesh.AcquireProcessedDataLease();
             if (skipEmptyMeshes && (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0))
             {
                 Logger.Info($"Skipping empty 0-vertex mesh '{mesh.m_Name}' (PathID: {mesh.m_PathID}).");
@@ -3883,10 +3880,10 @@ namespace AssetStudio
 
             if (renderer.assetsFile?.assetsManager != null)
             {
-                var files = renderer.assetsFile.assetsManager.assetsFileList;
-                for (int i = 0; i < files.Count; i++)
+                var files = SnapshotAssetsFiles(renderer.assetsFile.assetsManager);
+                for (int i = 0; i < files.Length; i++)
                 {
-                    if (files[i].ObjectsDic.TryGetValue(renderer.m_GameObject.m_PathID, out var obj) && obj is GameObject foundGo)
+                    if (files[i].TryGetObject(renderer.m_GameObject.m_PathID, out var obj) && obj is GameObject foundGo)
                     {
                         return foundGo;
                     }
@@ -3913,7 +3910,7 @@ namespace AssetStudio
                 var files = SnapshotAssetsFiles(manager);
                 for (int f = 0; f < files.Length; f++)
                 {
-                    if (files[f].ObjectsDic.TryGetValue(child.m_Father.m_PathID, out var obj) && obj is Transform foundFather)
+                    if (files[f].TryGetObject(child.m_Father.m_PathID, out var obj) && obj is Transform foundFather)
                     {
                         return foundFather;
                     }
@@ -4153,7 +4150,7 @@ namespace AssetStudio
                 return;
             }
 
-            mesh.EnsureProcessed();
+            using var meshLease = mesh.AcquireProcessedDataLease();
             if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0)
             {
                 return;
@@ -4309,10 +4306,10 @@ namespace AssetStudio
 
                 if (r.assetsFile?.assetsManager != null)
                 {
-                    var files = r.assetsFile.assetsManager.assetsFileList;
-                    for (int i = 0; i < files.Count; i++)
+                    var files = SnapshotAssetsFiles(r.assetsFile.assetsManager);
+                    for (int i = 0; i < files.Length; i++)
                     {
-                        if (files[i].ObjectsDic.TryGetValue(matPPtr.m_PathID, out var obj) && obj is Material foundMat)
+                        if (files[i].TryGetObject(matPPtr.m_PathID, out var obj) && obj is Material foundMat)
                         {
                             return foundMat;
                         }

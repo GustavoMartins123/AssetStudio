@@ -132,26 +132,28 @@ public partial class ModelConverter
                 var mesh = meshGroupOrder[g];
                 var tasks = meshGroups[mesh];
                 bool wasProcessed = mesh.IsDataProcessed;
-                mesh.EnsureProcessed();
-                try
+                using (mesh.AcquireProcessedDataLease())
                 {
-                    for (int t = 0; t < tasks.Count; t++)
+                    try
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        var task = tasks[t];
-                        var convertedMesh = converter.ConvertPreparedSceneRendererTask(task, out var convertedMorph);
-                        sceneMeshSlots[task.SlotIndex] = convertedMesh;
-                        if (convertedMorph != null)
+                        for (int t = 0; t < tasks.Count; t++)
                         {
-                            morphSlots[task.SlotIndex] = convertedMorph;
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var task = tasks[t];
+                            var convertedMesh = converter.ConvertPreparedSceneRendererTask(task, out var convertedMorph);
+                            sceneMeshSlots[task.SlotIndex] = convertedMesh;
+                            if (convertedMorph != null)
+                            {
+                                morphSlots[task.SlotIndex] = convertedMorph;
+                            }
                         }
                     }
-                }
-                finally
-                {
-                    if (!wasProcessed)
+                    finally
                     {
-                        mesh.ReleaseProcessedData();
+                        if (!wasProcessed)
+                        {
+                            mesh.ReleaseProcessedData();
+                        }
                     }
                 }
 
