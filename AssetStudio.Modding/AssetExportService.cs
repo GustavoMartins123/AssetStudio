@@ -99,6 +99,7 @@ namespace AssetStudio.Modding
         public Func<AssetItem, string, ExportConversionContext, bool>? CustomItemExporter { get; init; }
         public Func<AssetItem, string, ExportConversionContext, bool>? ConvertAssetExporter { get; init; }
         internal Func<AssetItem, ModelExportGroupReference?>? FindIndexedModelGroup { get; init; }
+        internal PipelineStageConcurrency? StageConcurrency { get; init; }
         public Func<AssetStudio.Object, string>? FormatPrefab { get; init; }
         public IExportProgressReporter? ProgressReporter { get; init; }
         public IProgress<AssetExportProgressReport>? Progress { get; init; }
@@ -1997,7 +1998,7 @@ namespace AssetStudio.Modding
                 WorkloadPriority.Background,
                 GetExportThreadCount(options.MaxDegreeOfParallelism));
             string? inputAnchor = toExport.Select(GetAssetSourcePath).FirstOrDefault(static p => !string.IsNullOrWhiteSpace(p));
-            PipelineStageConcurrency baseStagePlan = AdaptivePipelineConcurrency.Calculate(
+            PipelineStageConcurrency baseStagePlan = options.StageConcurrency ?? AdaptivePipelineConcurrency.Calculate(
                 inputAnchor,
                 savePath,
                 estimatedBytesPerItem: 4L * 1024 * 1024,

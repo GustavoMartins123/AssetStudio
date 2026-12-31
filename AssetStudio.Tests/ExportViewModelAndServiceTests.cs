@@ -2,6 +2,7 @@ using AssetStudio;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.BatchExport;
 using K4os.Compression.LZ4;
 using System;
 using System.Buffers.Binary;
@@ -315,11 +316,13 @@ namespace AssetStudio.Tests
             Assert.Contains("child", context.BonePathHash.Values);
         }
 
-        [Fact]
-        public void AssetExportService_IndexedModelsWithTheSameNameRunInPathIdOrder()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AssetExportService_IndexedModelsWithTheSameNameRunInPathIdOrder(bool requireConcurrentWriters)
         {
             var output = CreateTempDirectory("service_indexed_model_names");
-            var independentEntered = new ManualResetEventSlim();
+            using var independentWriters = new Barrier(2);
             try
             {
                 var selection = new[]
@@ -333,6 +336,13 @@ namespace AssetStudio.Tests
                     new AssetBatchExportOptions
                     {
                         MaxDegreeOfParallelism = 4,
+                        // A rotational volume deliberately uses a single writer. Exercise its normal
+                        // ordering separately from the two-writer schedule required to prove overlap.
+                        StageConcurrency = requireConcurrentWriters
+                            ? AdaptivePipelineConcurrency.CalculateForMedia(StorageMediaKind.NvmeSsd, StorageMediaKind.NvmeSsd,
+                                availableMemoryBytes: GC.GetGCMemoryInfo().TotalAvailableMemoryBytes,
+                                estimatedBytesPerItem: 4L * 1024 * 1024, processorCount: 4)
+                            : null,
                         FindIndexedModelGroup = item =>
                         {
                             Interlocked.Increment(ref resolutions);
@@ -342,14 +352,10 @@ namespace AssetStudio.Tests
                         ConvertAssetExporter = (item, folder, context) =>
                         {
                             var group = context.GetIndexedModelGroup(item)!;
-                            if (item.PathID == 1)
+                            if (requireConcurrentWriters && item.PathID is 1 or 3)
                             {
-                                Assert.True(independentEntered.Wait(TimeSpan.FromSeconds(5)),
+                                Assert.True(independentWriters.SignalAndWait(TimeSpan.FromSeconds(5)),
                                     "An unrelated model should convert while the first homonym is in progress.");
-                            }
-                            if (item.PathID == 3)
-                            {
-                                independentEntered.Set();
                             }
 
                             Assert.True(context.TryGetAssetFilePath(folder, group.Name!, ".glb", item, out string path));
@@ -368,7 +374,6 @@ namespace AssetStudio.Tests
             }
             finally
             {
-                independentEntered.Dispose();
                 TryDeleteDirectory(output);
             }
         }
