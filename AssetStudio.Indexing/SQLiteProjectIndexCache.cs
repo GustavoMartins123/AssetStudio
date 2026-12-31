@@ -1893,19 +1893,6 @@ namespace AssetStudio.Indexing
             return projectId;
         }
 
-        private static long TryReadFileCreationUtcTicks(string path)
-        {
-            try
-            {
-                var info = new FileInfo(path);
-                return info.Exists ? info.CreationTimeUtc.Ticks : 0L;
-            }
-            catch
-            {
-                return 0L;
-            }
-        }
-
         private bool IsDatabaseVerifiedCurrent(string dbPath)
         {
             if (!IsDatabaseInitializedTracked(dbPath))
@@ -1919,25 +1906,8 @@ namespace AssetStudio.Indexing
                 return File.Exists(dbPath);
             }
 
-            try
-            {
-                var info = new FileInfo(normalized);
-                if (!info.Exists || info.Length == 0)
-                {
-                    return false;
-                }
-
-                if (state.FileCreationUtcTicks == 0 || info.CreationTimeUtc.Ticks != state.FileCreationUtcTicks)
-                {
-                    return false;
-                }
-
-                return state.SchemaVersion == SemanticSchemaVersion;
-            }
-            catch
-            {
-                return false;
-            }
+            return state.SchemaVersion == SemanticSchemaVersion &&
+                state.Identity != default && state.Identity == DatabaseFileIdentity.Read(normalized, requireData: true);
         }
 
         private bool IsPreviewCacheBlobColumnsVerified(string dbPath)
@@ -1951,7 +1921,7 @@ namespace AssetStudio.Indexing
             var normalized = NormalizeDbPath(dbPath);
             _verifiedDbStates.AddOrUpdate(
                 normalized,
-                _ => new VerifiedDbState(SemanticSchemaVersion, TryReadFileCreationUtcTicks(normalized), HasPreviewBlobColumns: true),
+                _ => new VerifiedDbState(SemanticSchemaVersion, DatabaseFileIdentity.Read(normalized), HasPreviewBlobColumns: true),
                 static (_, existing) => existing with { HasPreviewBlobColumns = true });
         }
 
@@ -1960,7 +1930,7 @@ namespace AssetStudio.Indexing
             var normalized = NormalizeDbPath(dbPath);
             _verifiedDbStates[normalized] = new VerifiedDbState(
                 SemanticSchemaVersion,
-                TryReadFileCreationUtcTicks(normalized),
+                DatabaseFileIdentity.Read(normalized),
                 hasPreviewBlobColumns);
         }
 
@@ -2392,10 +2362,8 @@ namespace AssetStudio.Indexing
             {
                 if (!slot.CheckedOut && slot.Connection != null)
                 {
-                    var currentCreationTicks = TryReadFileCreationUtcTicks(normalizedDbPath);
-                    var identityMatches = slot.FileCreationUtcTicks != 0
-                        && currentCreationTicks != 0
-                        && slot.FileCreationUtcTicks == currentCreationTicks;
+                    var identityMatches = slot.Identity != default &&
+                        slot.Identity == DatabaseFileIdentity.Read(normalizedDbPath);
                     if (slot.Connection.State == ConnectionState.Open && identityMatches)
                     {
                         slot.CheckedOut = true;
@@ -2404,7 +2372,7 @@ namespace AssetStudio.Indexing
 
                     staleToDispose = slot.Connection;
                     slot.Connection = null;
-                    slot.FileCreationUtcTicks = 0;
+                    slot.Identity = default;
                 }
             }
 
@@ -2414,13 +2382,13 @@ namespace AssetStudio.Indexing
             }
 
             var freshConn = CreateConnectionByDbPathCore(normalizedDbPath, initializePageSize: false, pooling: false);
-            var creationTicks = TryReadFileCreationUtcTicks(normalizedDbPath);
+            var identity = DatabaseFileIdentity.Read(normalizedDbPath);
             lock (slot.Sync)
             {
                 if (!slot.CheckedOut && slot.Connection == null && Volatile.Read(ref _disposed) == 0)
                 {
                     slot.Connection = freshConn;
-                    slot.FileCreationUtcTicks = creationTicks;
+                    slot.Identity = identity;
                     slot.CheckedOut = true;
                     return new PooledWriteConnectionLease(this, slot, freshConn, slot.Generation, isOwnedSlot: true);
                 }
@@ -2450,7 +2418,7 @@ namespace AssetStudio.Indexing
                     if (ReferenceEquals(slot.Connection, conn))
                     {
                         slot.Connection = null;
-                        slot.FileCreationUtcTicks = 0;
+                        slot.Identity = default;
                     }
 
                     disposeConn = true;
@@ -3125,7 +3093,7 @@ namespace AssetStudio.Indexing
 
         private readonly record struct VerifiedDbState(
             int SchemaVersion,
-            long FileCreationUtcTicks,
+            DatabaseFileIdentity Identity,
             bool HasPreviewBlobColumns);
 
         internal sealed class OwnedWriteConnectionSlot : IDisposable
@@ -3133,7 +3101,7 @@ namespace AssetStudio.Indexing
             public readonly object Sync = new();
             public SqliteConnection? Connection;
             public long Generation;
-            public long FileCreationUtcTicks;
+            public DatabaseFileIdentity Identity;
             public bool CheckedOut;
 
             public void Dispose()
@@ -3146,7 +3114,7 @@ namespace AssetStudio.Indexing
                     {
                         toDispose = Connection;
                         Connection = null;
-                        FileCreationUtcTicks = 0;
+                        Identity = default;
                     }
                 }
 

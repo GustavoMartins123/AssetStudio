@@ -14,6 +14,39 @@ namespace AssetStudio.Tests
     public class SQLiteReadPoolTests
     {
         [Fact]
+        public void LinuxDatabaseIdentitySurvivesWritesButRejectsReplacementWithTheSameLengthAndMtime()
+        {
+            var root = CreateTempDirectory("sqlite_identity");
+            try
+            {
+                string path = Path.Combine(root, "wal.db");
+                string next = Path.Combine(root, "replacement.db");
+                Assert.Equal(default, DatabaseFileIdentity.Read(path));
+                File.WriteAllBytes(path, [1]);
+                var original = DatabaseFileIdentity.Read(path, requireData: true);
+                Assert.NotEqual(default, original);
+                File.AppendAllText(path, "2");
+                File.SetLastWriteTimeUtc(path, File.GetLastWriteTimeUtc(path).AddMinutes(1));
+                Assert.Equal(original, DatabaseFileIdentity.Read(path, requireData: true));
+                if (OperatingSystem.IsLinux())
+                {
+                    File.Copy(path, next);
+                    File.SetLastWriteTimeUtc(next, File.GetLastWriteTimeUtc(path));
+                    File.Move(next, path, overwrite: true);
+                    var replacement = DatabaseFileIdentity.Read(path, requireData: true);
+                    Assert.NotEqual(default, replacement);
+                    Assert.NotEqual(original, replacement);
+                }
+                File.WriteAllBytes(path, []);
+                Assert.Equal(default, DatabaseFileIdentity.Read(path, requireData: true));
+            }
+            finally
+            {
+                TryDeleteDirectory(root);
+            }
+        }
+
+        [Fact]
         public void SequentialQueries_ReuseSinglePooledReadConnectionAndPreservePragmas()
         {
             var tempRoot = CreateTempDirectory("read_pool_hits");
