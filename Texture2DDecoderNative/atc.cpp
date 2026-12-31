@@ -354,7 +354,8 @@ static void decode_atc_rgb4_neon(const uint8_t* data, long w, long h, uint32_t* 
 	const long blocks_y = (h + 3) / 4;
 	const long full_x = w / 4;
 	const long full_y = h / 4;
-	const int32x4_t vshifts = { 0, -2, -4, -6 };
+	static constexpr int32_t shifts[4] = { 0, -2, -4, -6 };
+	const int32x4_t vshifts = vld1q_s32(shifts);
 	const uint32x4_t mask_c = vdupq_n_u32(0x0Cu);
 	const uint32x4_t rep_byte = vdupq_n_u32(0x01010101u);
 	const uint32x4_t byte_offs = vdupq_n_u32(0x03020100u);
@@ -389,8 +390,10 @@ static void decode_atc_rgba8_neon(const uint8_t* data, long w, long h, uint32_t*
 	const long blocks_y = (h + 3) / 4;
 	const long full_x = w / 4;
 	const long full_y = h / 4;
-	const int32x4_t vshifts_c = { 0, -2, -4, -6 };
-	const int32x4_t vshifts_a = { 0, -3, -6, -9 };
+	static constexpr int32_t shifts_c[4] = { 0, -2, -4, -6 };
+	static constexpr int32_t shifts_a[4] = { 0, -3, -6, -9 };
+	const int32x4_t vshifts_c = vld1q_s32(shifts_c);
+	const int32x4_t vshifts_a = vld1q_s32(shifts_a);
 	const uint32x4_t mask_c = vdupq_n_u32(0x0Cu);
 	const uint32x4_t mask7 = vdupq_n_u32(7u);
 	const uint32x4_t rep_byte = vdupq_n_u32(0x01010101u);

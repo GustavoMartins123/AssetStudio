@@ -887,7 +887,8 @@ static void decode_bc5_avx512(const uint8_t* data, uint32_t m_width, uint32_t m_
 T2D_NOINLINE
 static void decode_bc1_neon(const uint8_t* data, const long w, const long h, uint32_t* image) noexcept {
 	const long nx = (w + 3) / 4, ny = (h + 3) / 4, fx = w / 4, fy = h / 4;
-	const int32x4_t vshifts_c = { 0, -2, -4, -6 };
+	static constexpr int32_t shifts_c[4] = { 0, -2, -4, -6 };
+	const int32x4_t vshifts_c = vld1q_s32(shifts_c);
 	const uint32x4_t mask_c = vdupq_n_u32(0x0Cu);
 	const uint32x4_t rep_byte = vdupq_n_u32(0x01010101u);
 	const uint32x4_t byte_offs = vdupq_n_u32(0x03020100u);
@@ -916,8 +917,10 @@ static void decode_bc1_neon(const uint8_t* data, const long w, const long h, uin
 T2D_NOINLINE
 static void decode_bc2_neon(const uint8_t* data, const long w, const long h, uint32_t* image) noexcept {
 	const long nx = (w + 3) / 4, ny = (h + 3) / 4, fx = w / 4, fy = h / 4;
-	const int32x4_t vshifts_c = { 0, -2, -4, -6 };
-	const int32x4_t vshifts_a = { 0, -4, -8, -12 };
+	static constexpr int32_t shifts_c[4] = { 0, -2, -4, -6 };
+	static constexpr int32_t shifts_a[4] = { 0, -4, -8, -12 };
+	const int32x4_t vshifts_c = vld1q_s32(shifts_c);
+	const int32x4_t vshifts_a = vld1q_s32(shifts_a);
 	const uint32x4_t mask_c = vdupq_n_u32(0x0Cu);
 	const uint32x4_t mask15 = vdupq_n_u32(0x0Fu);
 	const uint32x4_t rep_byte = vdupq_n_u32(0x01010101u);
@@ -951,8 +954,10 @@ static void decode_bc2_neon(const uint8_t* data, const long w, const long h, uin
 T2D_NOINLINE
 static void decode_bc3_neon(const uint8_t* data, const long w, const long h, uint32_t* image) noexcept {
 	const long nx = (w + 3) / 4, ny = (h + 3) / 4, fx = w / 4, fy = h / 4;
-	const int32x4_t vshifts_c = { 0, -2, -4, -6 };
-	const int32x4_t vshifts_a = { 0, -3, -6, -9 };
+	static constexpr int32_t shifts_c[4] = { 0, -2, -4, -6 };
+	static constexpr int32_t shifts_a[4] = { 0, -3, -6, -9 };
+	const int32x4_t vshifts_c = vld1q_s32(shifts_c);
+	const int32x4_t vshifts_a = vld1q_s32(shifts_a);
 	const uint32x4_t mask_c = vdupq_n_u32(0x0Cu);
 	const uint32x4_t mask7 = vdupq_n_u32(7u);
 	const uint32x4_t rep_byte = vdupq_n_u32(0x01010101u);
@@ -991,7 +996,8 @@ T2D_NOINLINE
 static void decode_bc4_neon(const uint8_t* data, uint32_t m_width, uint32_t m_height, uint32_t* image) noexcept {
 	const long w = static_cast<long>(m_width), h = static_cast<long>(m_height);
 	const long nx = (w + 3) / 4, ny = (h + 3) / 4, fx = w / 4, fy = h / 4;
-	const int32x4_t vshifts_a = { 0, -3, -6, -9 };
+	static constexpr int32_t shifts_a[4] = { 0, -3, -6, -9 };
+	const int32x4_t vshifts_a = vld1q_s32(shifts_a);
 	const uint32x4_t mask7 = vdupq_n_u32(7u);
 	const uint32x4_t alpha_ff = vdupq_n_u32(0xFF000000u);
 	alignas(16) uint32_t buffer[16];
@@ -1021,7 +1027,8 @@ T2D_NOINLINE
 static void decode_bc5_neon(const uint8_t* data, uint32_t m_width, uint32_t m_height, uint32_t* image) noexcept {
 	const long w = static_cast<long>(m_width), h = static_cast<long>(m_height);
 	const long nx = (w + 3) / 4, ny = (h + 3) / 4, fx = w / 4, fy = h / 4;
-	const int32x4_t vshifts_a = { 0, -3, -6, -9 };
+	static constexpr int32_t shifts_a[4] = { 0, -3, -6, -9 };
+	const int32x4_t vshifts_a = vld1q_s32(shifts_a);
 	const uint32x4_t mask7 = vdupq_n_u32(7u);
 	const uint32x4_t alpha_ff = vdupq_n_u32(0xFF000000u);
 	alignas(16) uint32_t buffer[16];
