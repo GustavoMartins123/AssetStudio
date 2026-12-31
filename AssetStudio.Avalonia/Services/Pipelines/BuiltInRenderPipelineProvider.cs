@@ -894,8 +894,8 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
 
     private static (byte[] Vertex, byte[] Pixel) BuildDeferredResolveDxbc()
     {
-        byte[] vsIsgn = BuildSignatureChunk([("POSITION", 0, 0, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
-        byte[] vsOsgn = BuildSignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
+        byte[] vsIsgn = BuildSignatureChunk([("POSITION", 0, 0, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)], output: false);
+        byte[] vsOsgn = BuildSignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)], output: true);
         uint[] vsWords =
         [
             ((uint)ShaderPreviewProgramKind.Vertex << 16) | 0x0040u, 0u,
@@ -923,7 +923,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
                 BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 4), words[i]);
             return bytes;
         }
-        static byte[] BuildSignatureChunk((string Name, uint Index, uint SysVal, uint CompType, uint Register, byte Mask)[] elements)
+        static byte[] BuildSignatureChunk((string Name, uint Index, uint SysVal, uint CompType, uint Register, byte Mask)[] elements, bool output)
         {
             int headerBytes = 8 + elements.Length * 24;
             var strings = new List<byte>();
@@ -947,7 +947,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
                 BinaryPrimitives.WriteUInt32LittleEndian(chunk.AsSpan(off + 12), elements[i].CompType);
                 BinaryPrimitives.WriteUInt32LittleEndian(chunk.AsSpan(off + 16), elements[i].Register);
                 chunk[off + 20] = elements[i].Mask;
-                chunk[off + 21] = elements[i].Mask;
+                chunk[off + 21] = output ? (byte)(~elements[i].Mask & 0xF) : elements[i].Mask;
             }
             strings.CopyTo(chunk, headerBytes);
             return chunk;

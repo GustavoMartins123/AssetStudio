@@ -145,10 +145,10 @@ internal sealed partial class ShaderPreviewRenderer
             _device.DrawVertices(3);
         }
 
-        private static (byte[] Vertex, byte[] Pixel) BuildSkyBackdropDxbc()
+        internal static (byte[] Vertex, byte[] Pixel) BuildSkyBackdropDxbc()
         {
-            byte[] vsIsgn = BuildSkySignatureChunk([("POSITION", 0, 0, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
-            byte[] vsOsgn = BuildSkySignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
+            byte[] vsIsgn = BuildSkySignatureChunk([("POSITION", 0, 0, 3, 0, 15, 15), ("TEXCOORD", 0, 0, 3, 1, 15, 15)]);
+            byte[] vsOsgn = BuildSkySignatureChunk([("SV_Position", 0, 1, 3, 0, 15, 0), ("TEXCOORD", 0, 0, 3, 1, 15, 0)]);
             uint[] vsWords =
             [
                 ((uint)ShaderPreviewProgramKind.Vertex << 16) | 0x0040u, 0u,
@@ -163,8 +163,8 @@ internal sealed partial class ShaderPreviewRenderer
             vsWords[1] = (uint)vsWords.Length;
             byte[] vs = PackSkyDxbc([("ISGN", vsIsgn), ("OSGN", vsOsgn), ("SHDR", ToBytes(vsWords))]);
 
-            byte[] psIsgn = BuildSkySignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
-            byte[] psOsgn = BuildSkySignatureChunk([("SV_Target", 0, 0, 3, 0, 15)]);
+            byte[] psIsgn = BuildSkySignatureChunk([("SV_Position", 0, 1, 3, 0, 15, 0), ("TEXCOORD", 0, 0, 3, 1, 15, 3)]);
+            byte[] psOsgn = BuildSkySignatureChunk([("SV_Target", 0, 0, 3, 0, 15, 0)]);
             uint zeroF = 0u;
             uint oneF = BitConverter.SingleToUInt32Bits(1.0f);
             uint negOneF = BitConverter.SingleToUInt32Bits(-1.0f);
@@ -220,7 +220,7 @@ internal sealed partial class ShaderPreviewRenderer
             }
         }
 
-        private static byte[] BuildSkySignatureChunk((string Semantic, uint Index, uint SysVal, uint CompType, uint Reg, byte Mask)[] entries)
+        private static byte[] BuildSkySignatureChunk((string Semantic, uint Index, uint SysVal, uint CompType, uint Reg, byte Mask, byte ReadWriteMask)[] entries)
         {
             using var ms = new MemoryStream();
             using var bw = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true);
@@ -243,7 +243,8 @@ internal sealed partial class ShaderPreviewRenderer
                 bw.Write(entries[i].CompType);
                 bw.Write(entries[i].Reg);
                 bw.Write(entries[i].Mask);
-                bw.Write(entries[i].Mask);
+                // ISGN records components read. OSGN records components never written.
+                bw.Write(entries[i].ReadWriteMask);
                 bw.Write((ushort)0);
             }
             bw.Write(strings.ToArray());

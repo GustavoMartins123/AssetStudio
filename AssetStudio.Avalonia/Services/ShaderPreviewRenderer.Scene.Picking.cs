@@ -321,8 +321,8 @@ internal sealed partial class ShaderPreviewRenderer
         private static byte[] BuildPickResolvePsDxbc()
         {
             // Pixel 0 receives the 1x1 RGBA8 object ID; pixel 1 packs the 32-bit IEEE-754 depth bits into RGBA8.
-            byte[] psIsgn = BuildSkySignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 3)]);
-            byte[] psOsgn = BuildSkySignatureChunk([("SV_Target", 0, 0, 3, 0, 15)]);
+            byte[] psIsgn = BuildSkySignatureChunk([("SV_Position", 0, 1, 3, 0, 15, 0), ("TEXCOORD", 0, 0, 3, 1, 3, 3)]);
+            byte[] psOsgn = BuildSkySignatureChunk([("SV_Target", 0, 0, 3, 0, 15, 0)]);
             uint halfF = BitConverter.SingleToUInt32Bits(0.5f);
             uint inv255F = BitConverter.SingleToUInt32Bits(1f / 255f);
 
