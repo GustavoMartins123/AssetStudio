@@ -47,22 +47,39 @@ public sealed class ShaderPipelineCacheOptimizationTests
         var tasks = new Task<int>[callerCount];
         for (int i = 0; i < callerCount; i++)
         {
-            tasks[i] = Task.Run(() => cache.GetOrAdd("shared-key", _ =>
-            {
-                if (Interlocked.Increment(ref executions) == 1)
+            tasks[i] = Task.Factory.StartNew(
+                () => cache.GetOrAdd("shared-key", _ =>
                 {
-                    entered.Set();
-                    Assert.True(release.Wait(TimeSpan.FromSeconds(10)));
-                }
-                return 42;
-            }));
+                    if (Interlocked.Increment(ref executions) == 1)
+                    {
+                        entered.Set();
+                        Assert.True(release.Wait(TimeSpan.FromSeconds(10)));
+                    }
+                    return 42;
+                }),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
         }
 
-        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
-        SpinWait.SpinUntil(() => cache.InFlightCoalesced >= callerCount - 1, TimeSpan.FromSeconds(10));
-        release.Set();
+        bool enteredSignaled = false;
+        bool allCoalesced = false;
+        try
+        {
+            enteredSignaled = entered.Wait(TimeSpan.FromSeconds(10));
+            if (enteredSignaled)
+            {
+                allCoalesced = SpinWait.SpinUntil(() => cache.InFlightCoalesced >= callerCount - 1, TimeSpan.FromSeconds(10));
+            }
+        }
+        finally
+        {
+            release.Set();
+        }
 
         int[] results = await Task.WhenAll(tasks);
+        Assert.True(enteredSignaled);
+        Assert.True(allCoalesced);
         Assert.All(results, static value => Assert.Equal(42, value));
         Assert.Equal(1, executions);
         Assert.True(cache.InFlightCoalesced > 0);
