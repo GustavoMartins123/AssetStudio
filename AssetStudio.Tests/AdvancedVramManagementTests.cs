@@ -15,6 +15,21 @@ namespace AssetStudio.Tests;
 
 public sealed class AdvancedVramManagementTests(ITestOutputHelper output)
 {
+    [Fact]
+    public void LavapipeHostUsageDoesNotConsumeTheReportedFreeRamTwice()
+    {
+        var host = new VulkanHeapBudgetSnapshot(0, 32, 29, 3, true, true, true);
+        var process = host.AccountForLavapipeHostMemory(true, 2);
+        Assert.Equal(2UL, process.Usage);
+        Assert.Equal(5UL, process.Budget);
+        Assert.Equal(3UL, process.AvailableBytes);
+        Assert.Equal(0UL, (host with { Usage = 32, Budget = 0 }).AccountForLavapipeHostMemory(true, 2).AvailableBytes);
+        Assert.Equal(1UL, host.AccountForLavapipeHostMemory(true, 31).AvailableBytes);
+        Assert.Equal(host, host.AccountForLavapipeHostMemory(false, 2));
+        var ordinary = host with { Budget = 28 };
+        Assert.Equal(ordinary, ordinary.AccountForLavapipeHostMemory(true, 2));
+    }
+
     private const long MiB = 1024L * 1024L;
     private const long GiB = 1024L * 1024L * 1024L;
 

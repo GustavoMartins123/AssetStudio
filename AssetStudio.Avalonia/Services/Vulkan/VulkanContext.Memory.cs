@@ -24,6 +24,16 @@ internal readonly record struct VulkanHeapBudgetSnapshot(
 {
     internal ulong EffectiveLimit => BudgetQuerySupported ? Math.Min(Size, Budget) : Size;
     internal ulong AvailableBytes => EffectiveLimit > Usage ? EffectiveLimit - Usage : 0UL;
+
+    internal VulkanHeapBudgetSnapshot AccountForLavapipeHostMemory(bool lavapipe, ulong tracked)
+    {
+        // Lavapipe on Windows reports free and used system RAM as complementary
+        // heap counters. Subtracting system usage again can deny the first buffer.
+        if (!lavapipe || !BudgetQuerySupported || !IsHostVisible || Usage > Size || Budget != Size - Usage)
+            return this;
+        ulong headroom = Math.Min(Budget, Size - Math.Min(tracked, Size));
+        return this with { Usage = tracked, Budget = tracked + headroom };
+    }
 }
 
 internal sealed unsafe partial class VulkanContext
@@ -36,6 +46,10 @@ internal sealed unsafe partial class VulkanContext
     private readonly ulong[] _cachedHeapTrackedBaseline = new ulong[16];
     private uint _cachedHeapBudgetCount;
     private long _cachedHeapBudgetTickMs = long.MinValue;
+
+    private bool UsesLavapipeHostMemory => OperatingSystem.IsWindows() &&
+        Capabilities.DeviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && Capabilities.IsSoftwareRenderer &&
+        Capabilities.DeviceName.StartsWith("llvmpipe", StringComparison.OrdinalIgnoreCase);
 
     internal void InvalidateHeapBudgetCache()
     {
@@ -185,7 +199,7 @@ internal sealed unsafe partial class VulkanContext
                 Budget: hasBudget ? budgetProps.HeapBudget[(int)h] : 0UL,
                 IsDeviceLocal: isDeviceLocal,
                 IsHostVisible: isHostVisible,
-                BudgetQuerySupported: hasBudget);
+                BudgetQuerySupported: hasBudget).AccountForLavapipeHostMemory(UsesLavapipeHostMemory, tracked);
         }
         _cachedHeapBudgetCount = heapCount;
         _cachedHeapBudgetTickMs = nowMs;
@@ -490,6 +504,14 @@ internal sealed unsafe partial class VulkanContext
 
             ulong heapBudget = hasBudget ? budgetProps.HeapBudget[(int)heapIdx] : 0UL;
             ulong heapUsage = hasBudget ? budgetProps.HeapUsage[(int)heapIdx] : 0UL;
+            if (hasBudget && UsesLavapipeHostMemory)
+            {
+                var snapshot = new VulkanHeapBudgetSnapshot(heapIdx, heap.Size, heapUsage, heapBudget,
+                    isDeviceLocalHeap, heapHasHostVisibleType, hasBudget)
+                    .AccountForLavapipeHostMemory(true, _memoryAllocator.GetTrackedHeapUsageBytes(heapIdx));
+                heapBudget = snapshot.Budget;
+                heapUsage = snapshot.Usage;
+            }
 
             // Classify each heap index strictly once so shared/ReBAR heaps are never double-counted.
             if (isDeviceLocalHeap)
