@@ -7,6 +7,8 @@ using AssetStudio.Avalonia.Services.OpenGl;
 
 namespace AssetStudio.Avalonia.Services;
 
+internal readonly record struct ViewportTransferId(int Generation, long Sequence, int Width, int Height);
+
 /// <summary>
 /// CPU mirrors with frame-local views, explicit owned copies and a four-slot
 /// presentation ring. Neither shared nor external presentation requires a copy.

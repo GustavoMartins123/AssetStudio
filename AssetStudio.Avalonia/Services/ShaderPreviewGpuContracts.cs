@@ -851,7 +851,11 @@ internal readonly record struct GpuBarrierTransition(
     uint DstQueueFamilyIndex,
     bool RequiresD3D11UavUnbind,
     bool RequiresD3D11SrvUnbind,
-    bool IsExecutionOnly);
+    bool IsExecutionOnly)
+{
+    internal int PhysicalResourceId { get; init; }
+    internal Scene3DRenderGraphAccess Intent { get; init; }
+}
 
 internal readonly record struct PreviewRenderPassDesc(
     GpuTextureHandle ColorTarget,
@@ -1266,7 +1270,10 @@ internal sealed record ShaderPreviewBackendRegistration(
     ShaderPreviewBackendKind Kind,
     string DisplayName,
     Func<ShaderPreviewBackendSupport> Probe,
-    Func<IShaderPreviewDevice> CreateDevice);
+    Func<IShaderPreviewDevice> CreateDevice)
+{
+    internal bool AutomaticSelection { get; init; } = true;
+}
 
 internal sealed partial class ShaderPreviewRendererFactory
 {

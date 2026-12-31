@@ -1,8 +1,14 @@
 using System;
+using System.Text.Json.Serialization;
 using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Vulkan;
 
 namespace AssetStudio.Avalonia.Services;
+
+internal readonly record struct GpuQueueTiming(
+    string Queue, Guid Generation, ulong Frame, ulong Submission, ulong Frequency,
+    ulong StartTick, ulong EndTick, ulong? CalibratedGpuTick, ulong? CalibratedCpuQpc,
+    long CpuFrequency, int CalibrationResult);
 
 // GPU intervals and CPU waits overlap. Adding them would count the same work twice.
 internal readonly record struct GpuFrameMetrics(
@@ -17,7 +23,8 @@ internal readonly record struct GpuFrameMetrics(
     long UploadBytes)
 {
     // Submission counters remain useful even if the GPU has not returned a new interval.
-    internal bool HasFreshTimestamps { get; init; } = true;
+    [JsonInclude] internal bool HasFreshTimestamps { get; init; } = true;
+    [JsonInclude] internal GpuQueueTiming? QueueTiming { get; init; }
 }
 
 internal abstract class GpuFrameProfiler(IShaderPreviewDevice device) : IDisposable
@@ -27,6 +34,7 @@ internal abstract class GpuFrameProfiler(IShaderPreviewDevice device) : IDisposa
     private long _uploadBytes;
     private bool _active;
     protected bool HasFreshTimestamps { get; set; }
+    protected GpuQueueTiming? QueueTiming { get; set; }
     public bool IsFinalCopy => _active && _next == 3;
     public double WaitMilliseconds { get; set; }
     public double CpuCopyMilliseconds { get; set; }
@@ -35,6 +43,7 @@ internal abstract class GpuFrameProfiler(IShaderPreviewDevice device) : IDisposa
     public static GpuFrameProfiler Create(IShaderPreviewDevice device) => device switch
     {
         D3D11PreviewDevice dx => dx.CreateFrameProfiler(),
+        D3D12PreviewDevice dx12 => dx12.CreateFrameProfiler(),
         OpenGlPreviewDevice gl => gl.CreateFrameProfiler(),
         VulkanPreviewDevice vk => new VulkanFrameProfiler(vk),
         _ => throw new NotSupportedException($"GPU timers are unavailable on {device.BackendName}.")
@@ -45,6 +54,7 @@ internal abstract class GpuFrameProfiler(IShaderPreviewDevice device) : IDisposa
         switch (device)
         {
             case D3D11PreviewDevice dx: dx.ActiveProfiler = profiler; break;
+            case D3D12PreviewDevice dx12: dx12.ActiveProfiler = profiler; break;
             case OpenGlPreviewDevice gl: gl.ActiveProfiler = profiler; break;
             case VulkanPreviewDevice vk: vk.ActiveProfiler = profiler; break;
             default: throw new NotSupportedException(device.BackendName);
@@ -58,7 +68,8 @@ internal abstract class GpuFrameProfiler(IShaderPreviewDevice device) : IDisposa
         _uploadBytes = 0;
         WaitMilliseconds = CpuCopyMilliseconds = 0;
         SynchronousReadMilliseconds = null;
-        HasFreshTimestamps = device is not (D3D11PreviewDevice or VulkanPreviewDevice or OpenGlPreviewDevice);
+        QueueTiming = null;
+        HasFreshTimestamps = device is not (D3D11PreviewDevice or D3D12PreviewDevice or VulkanPreviewDevice or OpenGlPreviewDevice);
         _active = true;
         Attach(this);
         return this;
@@ -101,7 +112,8 @@ internal abstract class GpuFrameProfiler(IShaderPreviewDevice device) : IDisposa
         _active = false;
         return new(times[1] - times[0], times[2] - times[1], times[3] - times[2], times[4] - times[3],
             WaitMilliseconds, SynchronousReadMilliseconds.HasValue ? null : CpuCopyMilliseconds,
-            SynchronousReadMilliseconds, _bytes, _uploadBytes) { HasFreshTimestamps = HasFreshTimestamps };
+            SynchronousReadMilliseconds, _bytes, _uploadBytes)
+            { HasFreshTimestamps = HasFreshTimestamps, QueueTiming = QueueTiming };
     }
 
     public void Abort()

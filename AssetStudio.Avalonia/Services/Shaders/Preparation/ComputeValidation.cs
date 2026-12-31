@@ -25,6 +25,7 @@ internal sealed class ComputeValidation
             OpenGlPreviewDevice gl => $"{gl.ContextCapabilities.Vendor}/{gl.ContextCapabilities.Renderer}/{gl.ContextCapabilities.VersionString}",
             D3D11PreviewDevice d3d => d3d.QueryDriverVersion() is { } driver
                 ? $"{d3d.AdapterLuid:X}/{d3d.AdapterName}/{driver:X}" : string.Empty,
+            D3D12PreviewDevice d3d12 => $"{d3d12.AdapterLuid:X}/{d3d12.AdapterName}/{d3d12.DriverVersion}/{d3d12.ShaderModel:X}",
             _ => device.BackendName
         };
         return new(device.BackendKind, adapter, device.Capabilities, ShaderInspectionService.GeneratorId);
@@ -62,7 +63,8 @@ internal sealed class ComputeValidation
             Invalidate(device.Backend);
             throw new InvalidDataException("Compute readback differs from the native Vulkan result for the same input.");
         }
-        if (device.Adapter.Length != 0 && device.Backend is ShaderPreviewBackendKind.OpenGL or ShaderPreviewBackendKind.Direct3D11)
+        if (device.Adapter.Length != 0 && device.Backend is ShaderPreviewBackendKind.OpenGL or ShaderPreviewBackendKind.Direct3D11
+            or ShaderPreviewBackendKind.Direct3D12)
             _verified[device.Backend] = device;
     }
 }

@@ -1051,10 +1051,19 @@ internal sealed class Scene3DRenderGraph : IDisposable
                         ApplyD3D11BarrierUnbinds(barriers);
                     }
 
+                    bool useAccessIntent = _device.BackendKind == ShaderPreviewBackendKind.Direct3D12;
                     _barrierDispatchScratch.Clear();
                     for (int b = 0; b < barriers.Length; b++)
                     {
-                        _barrierDispatchScratch.Add(barriers[b].ToGpuTransition());
+                        ref readonly var barrier = ref barriers[b];
+                        _barrierDispatchScratch.Add(useAccessIntent
+                            ? new GpuBarrierTransition
+                            {
+                                IsBuffer = barrier.IsBuffer, LogicalResourceIndex = barrier.ResourceIndex,
+                                PhysicalResourceId = ResolveBarrierResource(barrier), MipLevel = barrier.MipLevel,
+                                Intent = barrier.NextAccess
+                            }
+                            : barrier.ToGpuTransition());
                     }
                     _device.SubmitPipelineBarriers(CollectionsMarshal.AsSpan(_barrierDispatchScratch));
                 }
@@ -1183,6 +1192,20 @@ internal sealed class Scene3DRenderGraph : IDisposable
             return -1;
         }
         return _logicalBuffers[handle.Index].PhysicalPoolIndex;
+    }
+
+    private int ResolveBarrierResource(in Scene3DGraphBarrier barrier)
+    {
+        if (!barrier.IsBuffer) return ResolveTexture(new(barrier.ResourceIndex)).Id;
+        var handle = new Scene3DGraphBufferHandle(barrier.ResourceIndex);
+        return _logicalBuffers[handle.Index].Desc.Kind switch
+        {
+            Scene3DGraphBufferKind.ComputeStructured => ResolveComputeBuffer(handle).Id,
+            Scene3DGraphBufferKind.IndirectArgs => ResolveIndirectBuffer(handle).Id,
+            Scene3DGraphBufferKind.VertexOrStructured => ResolveGpuBuffer(handle).Id,
+            Scene3DGraphBufferKind.AppendConsume => ResolveAppendBuffer(handle).Id,
+            _ => throw new InvalidOperationException("Unknown render graph buffer type.")
+        };
     }
 
     private void ApplyD3D11BarrierUnbinds(ReadOnlySpan<Scene3DGraphBarrier> barriers)
