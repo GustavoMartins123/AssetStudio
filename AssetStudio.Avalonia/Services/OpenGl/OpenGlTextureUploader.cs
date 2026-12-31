@@ -93,7 +93,7 @@ internal sealed unsafe class OpenGlTextureUploader(
 
     internal bool CanUploadLayerArray(ShaderPreviewTexture map)
     {
-        if (!_caps.SupportsTextureArrays) return false;
+        if (!_caps.SupportsTerrainLayerViews) return false;
         ResolveTextureFormat(map.Format, map.Srgb, out bool needsCpuDecode);
         return !needsCpuDecode;
     }
@@ -106,8 +106,8 @@ internal sealed unsafe class OpenGlTextureUploader(
             ShaderPreviewTextureDimension.Texture2DArray, first.MipCount, layers.Count, Srgb: first.Srgb);
         var fmt = ResolveTextureFormat(desc.Format, desc.Srgb, out bool needsCpuDecode);
         var storage = (delegate* unmanaged<uint, int, uint, int, int, int, void>)_context.GetProcAddress("glTexStorage3D");
-        if (!_caps.SupportsTextureArrays || needsCpuDecode || storage == null)
-            throw new NotSupportedException("Terrain texture arrays require native immutable storage.");
+        if (!_caps.SupportsTerrainLayerViews || needsCpuDecode || storage == null)
+            throw new NotSupportedException("Terrain layer views require native immutable storage and texture views.");
 
         const uint target = GlDispatchTable.GL_TEXTURE_2D_ARRAY;
         long estimatedBytes = PreviewMemoryMetrics.EstimateTextureBytes(desc);
@@ -158,12 +158,12 @@ internal sealed unsafe class OpenGlTextureUploader(
     internal GpuTextureHandle CreateLayerView(GpuTextureHandle array, int layer)
     {
         var source = resources.GetTexture(array);
-        var view = (delegate* unmanaged<uint, uint, uint, uint, uint, uint, uint, uint, void>)_context.GetProcAddress("glTextureView");
-        if (view == null) throw new NotSupportedException("OpenGL texture views are unavailable.");
+        if (!_caps.SupportsTerrainLayerViews || _gl.TextureView == null)
+            throw new NotSupportedException("OpenGL terrain layer views are unavailable.");
         uint texture = _gl.GenTexture();
         try
         {
-            view(texture, GlDispatchTable.GL_TEXTURE_2D, source.GlTexture, source.Format.InternalFormat,
+            _gl.TextureView(texture, GlDispatchTable.GL_TEXTURE_2D, source.GlTexture, source.Format.InternalFormat,
                 0, (uint)source.Desc.MipLevels, (uint)layer, 1);
             _gl.CheckError("CreateLayerView");
             int id = resources.NextId();

@@ -33,7 +33,12 @@ internal readonly record struct OpenGlContextCapabilities(
     int MaxFragmentShaderStorageBlocks)
 {
     internal bool SupportsBindlessTexture { get; init; }
-    internal bool SupportsTextureArrays { get; init; }
+    internal bool SupportsTextureArrays => MajorVersion >= 3;
+    // Ordinary array textures are core in 3.0. The terrain renderer also creates
+    // 2D views into immutable arrays using the desktop 4.3 path.
+    internal bool HasTexStorage3D { get; init; }
+    internal bool HasTextureView { get; init; }
+    internal bool SupportsTerrainLayerViews => SupportsGl43 && HasTexStorage3D && HasTextureView;
     internal bool SupportsEtc2 { get; init; }
     internal bool SupportsAstcLdr { get; init; }
     internal bool SupportsNvxGpuMemoryInfo { get; init; }
@@ -432,7 +437,6 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             (isVersionAtLeast(4, 3) || extensions.Contains("GL_ARB_compute_shader"));
         bool supportsTessellation = gl.PatchParameteri != null &&
             (isVersionAtLeast(4, 0) || extensions.Contains("GL_ARB_tessellation_shader"));
-        bool supportsTextureArrays = isVersionAtLeast(3, 0);
         bool supportsCopyImage = gl.CopyImageSubData != null &&
             (isVersionAtLeast(4, 3) || extensions.Contains("GL_ARB_copy_image"));
         bool supportsClearTex = gl.ClearTexImage != null &&
@@ -531,7 +535,8 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 gl.GetTextureHandleARB != null && gl.GetTextureSamplerHandleARB != null &&
                 gl.MakeTextureHandleResidentARB != null && gl.MakeTextureHandleNonResidentARB != null &&
                 gl.UniformHandleui64ARB != null,
-            SupportsTextureArrays = supportsTextureArrays,
+            HasTexStorage3D = resolve("glTexStorage3D") != 0,
+            HasTextureView = gl.TextureView != null,
             SupportsEtc2 = supportsEtc2,
             SupportsAstcLdr = supportsAstcLdr,
             SupportsNvxGpuMemoryInfo = supportsNvxGpuMemoryInfo,

@@ -127,20 +127,45 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
         Assert.Equal(255, pixels[center + 3]);
     }
 
+    [Theory]
+    [InlineData(2, 1, false, false)]
+    [InlineData(3, 0, true, false)]
+    [InlineData(4, 1, true, false)]
+    [InlineData(4, 2, true, false)]
+    [InlineData(4, 3, true, true)]
+    [InlineData(4, 6, true, true)]
+    public void OpenGlCapabilities_DistinguishArraysFromTerrainLayerViews(
+        int major, int minor, bool arrays, bool views)
+    {
+        var caps = new OpenGlContextCapabilities
+        {
+            MajorVersion = major, MinorVersion = minor, HasTexStorage3D = true, HasTextureView = true
+        };
+        Assert.Equal(arrays, caps.SupportsTextureArrays);
+        Assert.Equal(views, caps.SupportsTerrainLayerViews);
+        Assert.False((caps with { HasTexStorage3D = false }).SupportsTerrainLayerViews);
+        Assert.False((caps with { HasTextureView = false }).SupportsTerrainLayerViews);
+    }
+
     [Fact]
     public void OpenGlCapabilities_MakeOptionalFeaturesExplicit()
     {
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
-            return;
-
         using var context = OpenGlOffscreenContext.Create();
+        using var scope = context.EnterScope();
         var caps = context.Capabilities;
         Assert.True(caps.SupportsGl41);
-        if (caps.SupportsTextureArrays)
+        Assert.True(caps.SupportsTextureArrays);
+        Assert.NotEqual(0, context.GetProcAddress("glTexImage3D"));
+        Assert.NotEqual(0, context.GetProcAddress("glTexSubImage3D"));
+        nint storage = context.GetProcAddress("glTexStorage3D");
+        nint view = context.GetProcAddress("glTextureView");
+        Assert.Equal(storage != 0, caps.HasTexStorage3D);
+        Assert.Equal(view != 0, caps.HasTextureView);
+        Assert.Equal(caps.SupportsGl43, caps.SupportsTerrainLayerViews);
+        if (caps.SupportsGl43)
         {
-            Assert.True(caps.SupportsGl43);
-            Assert.NotEqual(0, context.GetProcAddress("glTexStorage3D"));
-            Assert.NotEqual(0, context.GetProcAddress("glTextureView"));
+            Assert.NotEqual(0, storage);
+            Assert.NotEqual(0, view);
         }
 
         // Bindless is an optimization. A valid OpenGL context must remain
