@@ -93,7 +93,7 @@ resolve_release_version() {
     fi
 
     if [[ -z "$git_tag" ]]; then
-        printf '%s' "${default_ver:-0.26.1}"
+        printf '%s' "${default_ver:-0.27.0}"
         return 0
     fi
 

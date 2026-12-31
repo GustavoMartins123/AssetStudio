@@ -36,8 +36,8 @@
     "SdkVersion": {
       "type": "parameter",
       "datatype": "string",
-      "defaultValue": "0.26.1",
-      "replaces": "0.26.1",
+      "defaultValue": "0.27.0",
+      "replaces": "0.27.0",
       "description": "AssetStudio.Sdk NuGet package version to reference."
     },
     "IsolationMode": {
