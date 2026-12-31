@@ -12,7 +12,7 @@ using NumericsVector4 = System.Numerics.Vector4;
 namespace AssetStudio.Avalonia.Services.Shaders.Preparation;
 
 /// <summary>
-/// Direct D3D12/DXIL and multi-IR bytecode extraction and stage reflection handoff for Vulkan routing,
+/// Direct3D container extraction and reflection shared by native and translated routes,
 /// matching SubShader/Pass/LightMode/keywords and preserving resolved render state and color space.
 /// </summary>
 internal static class BytecodeExtractionStage
@@ -85,6 +85,8 @@ internal static class BytecodeExtractionStage
             requestedKeywords.ExceptWith(invalidKeywords);
         }
 
+        bool native = targetBackend == nameof(ShaderPreviewBackendKind.Direct3D12) ||
+            targetBackend == null && GraphicsRouting.Current.Backend == ShaderPreviewBackendKind.Direct3D12;
         var extracted = MultiIrShaderExtractor.Extract(shader, ShaderCompilerPlatform.D3D12);
         var rejectedIncompatibilities = new List<ShaderVariantIncompatibility>();
         var candidate = SelectBestCandidate(
@@ -96,18 +98,17 @@ internal static class BytecodeExtractionStage
             sceneOptions,
             isPassCompatible,
             rejectedIncompatibilities,
-            out var resolvedState,
-            out var vsStage,
-            out var psStage,
+            native,
+            out var pass,
             out bool usedIncompatibleFallback,
             out string? incompatibleFallbackReason);
 
-        if (candidate == null || vsStage == null || psStage == null)
+        if (candidate == null || pass == null)
         {
             string summary = rejectedIncompatibilities.Count > 0
                 ? $" ({string.Join("; ", rejectedIncompatibilities.ConvertAll(static x => x.Detail))})"
                 : string.Empty;
-            throw new NotSupportedException($"'{shader.DisplayName}' has no executable D3D12 vertex/pixel shader pass for Vulkan routing.{summary}");
+            throw new NotSupportedException($"'{shader.DisplayName}' has no executable D3D12 vertex/pixel shader pass.{summary}");
         }
 
         var detectedPipeline = sceneOptions?.ScenePipeline
@@ -128,8 +129,8 @@ internal static class BytecodeExtractionStage
 
         var textures = new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal);
         var cameraTextures = new HashSet<string>(StringComparer.Ordinal);
-        BindStageTextures(vsStage.Textures);
-        BindStageTextures(psStage.Textures);
+        foreach (var stage in pass.Stages)
+            BindStageTextures(stage.Textures);
 
         void BindStageTextures(IReadOnlyList<ShaderPreviewTextureBinding> bindings)
         {
@@ -188,16 +189,6 @@ internal static class BytecodeExtractionStage
             }
         }
 
-        string lightMode = string.IsNullOrEmpty(candidate.LightMode) ? "Always" : candidate.LightMode;
-        var pass = new LegacyShaderPreviewPass(
-            shader.DisplayName,
-            candidate.PassName,
-            lightMode,
-            candidate.Keywords,
-            resolvedState,
-            vsStage,
-            psStage);
-
         var droppedKeywords = new List<string>();
         var candidateKeywordSet = new HashSet<string>(candidate.Keywords, StringComparer.Ordinal);
         foreach (string kw in requestedKeywords)
@@ -230,14 +221,17 @@ internal static class BytecodeExtractionStage
 
         var localKeywords = MergeDistinct(candidate.Vertex?.LocalKeywords, candidate.Fragment?.LocalKeywords);
         var globalKeywords = MergeDistinct(candidate.Vertex?.GlobalKeywords, candidate.Fragment?.GlobalKeywords);
-        long requirements = (candidate.Vertex?.ShaderRequirements ?? 0L) | (candidate.Fragment?.ShaderRequirements ?? 0L);
-        string sourceIrFormat = candidate.Vertex?.Format == ShaderIrFormat.Dxil || candidate.Fragment?.Format == ShaderIrFormat.Dxil
-            ? "DXIL"
-            : candidate.Vertex?.Format.ToString() ?? "Unknown";
+        long requirements = 0;
+        foreach (var stage in candidate.Stages)
+            requirements |= stage.ShaderRequirements;
+        string sourceIrFormat = candidate.Vertex?.Format == candidate.Fragment?.Format
+            ? candidate.Vertex!.Format.ToString().ToUpperInvariant()
+            : $"{candidate.Vertex?.Format}+{candidate.Fragment?.Format}".ToUpperInvariant();
         var executionMode = usedIncompatibleFallback
             ? ShaderExecutionMode.UnsupportedFallback
-            : ShaderExecutionMode.CompatibleTranslation;
-        string resolvedTargetBackend = !string.IsNullOrWhiteSpace(targetBackend)
+            : native ? ShaderExecutionMode.OriginalNative : ShaderExecutionMode.CompatibleTranslation;
+        string resolvedTargetBackend = native ? nameof(ShaderPreviewBackendKind.Direct3D12)
+            : !string.IsNullOrWhiteSpace(targetBackend)
             ? targetBackend
             : (ShaderPreviewRendererFactory.Default.PreferredBackend is { } preferredBackend
                 ? preferredBackend.ToString()
@@ -247,7 +241,7 @@ internal static class BytecodeExtractionStage
             ShaderName: shader.DisplayName,
             SubShaderIndex: candidate.SubShaderIndex,
             PassName: candidate.PassName,
-            LightMode: lightMode,
+            LightMode: pass.LightMode,
             ExecutionMode: executionMode,
             SourceIrFormat: sourceIrFormat,
             TargetBackend: resolvedTargetBackend,
@@ -260,6 +254,8 @@ internal static class BytecodeExtractionStage
             Incompatibilities: incompatibilities,
             Notes: diagnostics.ToFallbackNotesArray());
         diagnostics.RecordVariantReport(report);
+        pass = pass with { ShaderRequirements = requirements, LocalKeywords = localKeywords,
+            GlobalKeywords = globalKeywords, Platform = candidate.Platform.ToString(), DiagnosticReport = report };
 
         var draw = new ShaderPreviewDraw(pass, lights[0]);
         var operations = new List<ShaderPreviewOperation> { draw };
@@ -312,24 +308,19 @@ internal static class BytecodeExtractionStage
         Scene3DShaderPrepareOptions? sceneOptions,
         Func<LegacyShaderPreviewPass, bool>? isPassCompatible,
         List<ShaderVariantIncompatibility> rejectedIncompatibilities,
-        out ShaderPreviewState resolvedState,
-        out ShaderPreviewStage? vsStage,
-        out ShaderPreviewStage? psStage,
+        bool native,
+        out LegacyShaderPreviewPass? selectedPass,
         out bool usedIncompatibleFallback,
         out string? incompatibleFallbackReason)
     {
         usedIncompatibleFallback = false;
         incompatibleFallbackReason = null;
         ExtractedMultiIrProgram? bestCandidate = null;
-        ShaderPreviewState bestState = new();
-        ShaderPreviewStage? bestVs = null;
-        ShaderPreviewStage? bestPs = null;
+        selectedPass = null;
         int bestScore = int.MinValue;
 
         ExtractedMultiIrProgram? incompatibleFallback = null;
-        ShaderPreviewState incompatibleState = new();
-        ShaderPreviewStage? incompatibleVs = null;
-        ShaderPreviewStage? incompatiblePs = null;
+        LegacyShaderPreviewPass? incompatiblePass = null;
         string? incompatibleReason = null;
 
         var preferredPipeline = sceneOptions?.ScenePipeline;
@@ -409,17 +400,29 @@ internal static class BytecodeExtractionStage
             score -= (requestedKeywords.Count - matched) * 40;
             score -= extra;
 
-            if (score <= bestScore && bestCandidate != null)
+            if (bestCandidate != null && (score < bestScore ||
+                score == bestScore && (!native || DxilStageCount(p) <= DxilStageCount(bestCandidate))))
             {
                 continue;
             }
 
-            ShaderPreviewStage candidateVs;
-            ShaderPreviewStage candidatePs;
+            LegacyShaderPreviewPass previewPass;
             try
             {
-                candidateVs = DxilStageReflector.BuildMergedD3d12Stage(p.Vertex, ShaderPreviewProgramKind.Vertex);
-                candidatePs = DxilStageReflector.BuildMergedD3d12Stage(p.Fragment, ShaderPreviewProgramKind.Pixel);
+                if (native && (p.Hull == null) != (p.Domain == null))
+                    throw new InvalidDataException("Tessellation requires a hull and a domain shader.");
+                var state = ResolveSerializedPassState(shader, p.SubShaderIndex, p.PassIndex, values);
+                previewPass = new LegacyShaderPreviewPass(shader.DisplayName, p.PassName, mode, p.Keywords, state,
+                    DxilStageReflector.BuildMergedD3d12Stage(p.Vertex, ShaderPreviewProgramKind.Vertex, native),
+                    DxilStageReflector.BuildMergedD3d12Stage(p.Fragment, ShaderPreviewProgramKind.Pixel, native))
+                {
+                    Geometry = native && p.Geometry != null
+                        ? DxilStageReflector.BuildMergedD3d12Stage(p.Geometry, ShaderPreviewProgramKind.Geometry, true) : null,
+                    Hull = native && p.Hull != null
+                        ? DxilStageReflector.BuildMergedD3d12Stage(p.Hull, ShaderPreviewProgramKind.Hull, true) : null,
+                    Domain = native && p.Domain != null
+                        ? DxilStageReflector.BuildMergedD3d12Stage(p.Domain, ShaderPreviewProgramKind.Domain, true) : null
+                };
             }
             catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
             {
@@ -431,16 +434,6 @@ internal static class BytecodeExtractionStage
                 continue;
             }
 
-            var state = ResolveSerializedPassState(shader, p.SubShaderIndex, p.PassIndex, values);
-            var previewPass = new LegacyShaderPreviewPass(
-                shader.DisplayName,
-                p.PassName,
-                mode,
-                p.Keywords,
-                state,
-                candidateVs,
-                candidatePs);
-
             if (isPassCompatible != null && !isPassCompatible(previewPass))
             {
                 string reason = CompatibilityAndFallbackStage.DescribePassIncompatibility(previewPass);
@@ -449,29 +442,22 @@ internal static class BytecodeExtractionStage
                     p.PassName,
                     Stage: "Graphics",
                     Detail: reason));
-                if (incompatibleFallback == null)
+                if (!native && incompatibleFallback == null)
                 {
                     incompatibleFallback = p;
-                    incompatibleState = state;
-                    incompatibleVs = candidateVs;
-                    incompatiblePs = candidatePs;
+                    incompatiblePass = previewPass;
                     incompatibleReason = reason;
                 }
                 continue;
             }
 
             bestCandidate = p;
-            bestState = state;
-            bestVs = candidateVs;
-            bestPs = candidatePs;
+            selectedPass = previewPass;
             bestScore = score;
         }
 
         if (bestCandidate != null)
         {
-            resolvedState = bestState;
-            vsStage = bestVs;
-            psStage = bestPs;
             return bestCandidate;
         }
 
@@ -482,18 +468,17 @@ internal static class BytecodeExtractionStage
                 incompatibleFallback.PassName,
                 Stage: "Graphics",
                 Detail: $"Selected incompatible fallback pass because no compatible D3D12 variant matched: {incompatibleReason}"));
-            resolvedState = incompatibleState;
-            vsStage = incompatibleVs;
-            psStage = incompatiblePs;
+            selectedPass = incompatiblePass;
             usedIncompatibleFallback = true;
             incompatibleFallbackReason = incompatibleReason;
             return incompatibleFallback;
         }
 
-        resolvedState = new ShaderPreviewState();
-        vsStage = null;
-        psStage = null;
         return null;
+
+        static int DxilStageCount(ExtractedMultiIrProgram program) =>
+            (program.Vertex?.Format == ShaderIrFormat.Dxil ? 1 : 0) +
+            (program.Fragment?.Format == ShaderIrFormat.Dxil ? 1 : 0);
     }
 
     private static int GetLightModeRank(string mode)

@@ -36,7 +36,8 @@ internal readonly record struct GraphicsPreferences(ShaderPreviewBackendKind? Re
 }
 
 internal sealed record ShaderExecutionRecord(ShaderPreviewBackendKind Backend, string Program, string Stage,
-    string Origin, string Profile, bool Translated, string? Reason, bool Rejected, string? CompiledSourceDigest = null);
+    string Origin, string Profile, bool Translated, string? Reason, bool Rejected, string? CompiledSourceDigest = null,
+    string? SourceBytecodeDigest = null, string? PipelineBytecodeDigest = null);
 
 internal sealed class ShaderExecutionLog
 {
@@ -93,8 +94,10 @@ internal sealed record GraphicsRoute(ShaderPreviewBackendKind? Backend, ShaderTr
         this with { Policy = LegacySource || SourceDisabled ? Policy : policy ?? Policy, Executions = new() };
 
     internal void Report(ShaderPreviewBackendKind backend, string program, string stage, string origin,
-        string profile, bool translated, string? reason = null, bool rejected = false, string? compiledSourceDigest = null) =>
-        Executions.Report(new(backend, program, stage, origin, profile, translated, reason, rejected, compiledSourceDigest));
+        string profile, bool translated, string? reason = null, bool rejected = false, string? compiledSourceDigest = null,
+        string? sourceBytecodeDigest = null, string? pipelineBytecodeDigest = null) =>
+        Executions.Report(new(backend, program, stage, origin, profile, translated, reason, rejected, compiledSourceDigest,
+            sourceBytecodeDigest, pipelineBytecodeDigest));
 
     internal GraphicsDecision Decide(bool nativeSpirv, ShaderPreviewBackendKind? pinned = null,
         ShaderPreviewBackendKind? available = null, bool supportsProfile = true, bool validatedTranslation = false)
@@ -106,9 +109,13 @@ internal sealed record GraphicsRoute(ShaderPreviewBackendKind? Backend, ShaderTr
         if (nativeSpirv && !backend.HasValue && !RequestsSource)
             backend = ShaderPreviewBackendKind.Vulkan;
         backend ??= available;
-        bool source = backend is ShaderPreviewBackendKind.OpenGL or ShaderPreviewBackendKind.Direct3D11;
-        bool translate = source && supportsProfile && (RequestsSource || LegacySource ||
-            (Policy == ShaderTranslationPolicy.Automatic && nativeSpirv && validatedTranslation));
+        bool source = backend is ShaderPreviewBackendKind.OpenGL or ShaderPreviewBackendKind.Direct3D11
+            or ShaderPreviewBackendKind.Direct3D12;
+        bool requested = RequestsSource || LegacySource ||
+            (Policy == ShaderTranslationPolicy.Automatic && nativeSpirv && validatedTranslation);
+        if (backend == ShaderPreviewBackendKind.Direct3D12 && requested && supportsProfile)
+            supportsProfile = OperatingSystem.IsWindows() && D3D12ShaderCompiler.IsAvailable;
+        bool translate = source && supportsProfile && requested;
         if (Policy == ShaderTranslationPolicy.Require && !translate)
             return Reject(!source ? $"{backend} does not execute a generated text profile for this preview."
                 : $"The requested shader profile is unavailable on {backend}.");
@@ -137,7 +144,8 @@ internal sealed class GraphicsSession
     internal long Generation => Volatile.Read(ref _state).Generation;
 
     internal bool CanShareSurface(ShaderPreviewBackendKind? renderer) =>
-        WindowsSurfaceBackend == null || renderer == WindowsSurfaceBackend;
+        renderer != ShaderPreviewBackendKind.Direct3D12 &&
+        (WindowsSurfaceBackend == null || renderer == WindowsSurfaceBackend);
 
     internal void Set(GraphicsPreferences preferences)
     {

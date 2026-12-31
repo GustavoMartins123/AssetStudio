@@ -829,10 +829,7 @@ internal sealed class Scene3DMaterialPreparer
                     throw new ShaderAssetNotFoundException();
                 }
 
-                if (loadedShader.platforms != null
-                    && Array.IndexOf(loadedShader.platforms, ShaderCompilerPlatform.D3D11) < 0
-                    && Array.IndexOf(loadedShader.platforms, ShaderCompilerPlatform.Vulkan) < 0
-                    && Array.IndexOf(loadedShader.platforms, ShaderCompilerPlatform.D3D12) >= 0)
+                if (ShaderPreviewSceneCache.SelectDirect3D12(loadedShader.platforms))
                 {
                     throw new ShaderReaderIneligibleException();
                 }
@@ -1138,7 +1135,8 @@ internal sealed class Scene3DMaterialPreparer
             return false;
         }
 
-        var fallbackBackend = ShaderPreviewSceneCache.ResolveEffectiveReaderBackend(shader);
+        var fallbackBackend = ShaderPreviewSceneCache.SelectDirect3D12(shader.platforms)
+            ? ShaderPreviewBackendKind.Direct3D12 : ShaderPreviewSceneCache.ResolveEffectiveReaderBackend(shader);
         string shaderFileKey = ShaderPreviewSceneCache.BuildSerializedFileKey(shader.assetsFile);
         result = GetOrPrepareSharedMaterial(
             preparedMaterialCache,
@@ -1317,7 +1315,8 @@ internal sealed class Scene3DMaterialPreparer
             preparedMaterialCache,
             resolvedShaderFileKey,
             shader.m_PathID,
-            ShaderPreviewSceneCache.ResolveEffectiveReaderBackend(shader, requestedBackend),
+            ShaderPreviewSceneCache.SelectDirect3D12(shader.platforms)
+                ? ShaderPreviewBackendKind.Direct3D12 : ShaderPreviewSceneCache.ResolveEffectiveReaderBackend(shader, requestedBackend),
             shader.version,
             material,
             texEnvOwners,

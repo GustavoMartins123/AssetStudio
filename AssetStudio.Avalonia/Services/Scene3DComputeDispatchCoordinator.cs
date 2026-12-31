@@ -821,7 +821,7 @@ internal sealed class Scene3DComputeDispatchCoordinator
         }
 
         bool bytecodeEmpty = kernel.Stage?.Bytecode == null || kernel.Stage.Bytecode.Length == 0;
-        bool bytecodeCompatible = !bytecodeEmpty && IsIrFormatSupportedByBackend(kernel.IrFormat, device.BackendKind, bindings.HasCustomBytecodeTranslator);
+        bool bytecodeCompatible = !bytecodeEmpty && IsIrFormatSupportedByBackend(kernel.IrFormat, device, bindings.HasCustomBytecodeTranslator);
         bool openGlNativeComputeUnavailable = bytecodeCompatible
             && !bindings.HasCustomBytecodeTranslator
             && device is OpenGl.OpenGlPreviewDevice glDevice
@@ -1906,10 +1906,18 @@ internal sealed class Scene3DComputeDispatchCoordinator
 
     private static bool IsIrFormatSupportedByBackend(
         ShaderIrFormat irFormat,
-        ShaderPreviewBackendKind backendKind,
+        IShaderPreviewDevice device,
         bool hasCustomTranslator)
     {
+        var backendKind = device.BackendKind;
         var route = GraphicsRouting.Current;
+        if (backendKind == ShaderPreviewBackendKind.Direct3D12)
+        {
+            if (irFormat == ShaderIrFormat.SpirV)
+                return device.TranslatesSpirvCompute;
+            return route.Policy != ShaderTranslationPolicy.Require &&
+                (irFormat == ShaderIrFormat.Dxbc || irFormat == ShaderIrFormat.Dxil && device.Capabilities.SupportsNativeDxil);
+        }
         if (route.Policy == ShaderTranslationPolicy.Require && backendKind == ShaderPreviewBackendKind.Vulkan)
             return false;
         if ((route.RequestsSource || route.UsesOpenGlSpirvSource) &&
@@ -1925,7 +1933,6 @@ internal sealed class Scene3DComputeDispatchCoordinator
         {
             ShaderPreviewBackendKind.Direct3D11 => irFormat == ShaderIrFormat.Dxbc,
             ShaderPreviewBackendKind.Vulkan => irFormat is ShaderIrFormat.SpirV or ShaderIrFormat.Dxbc,
-            ShaderPreviewBackendKind.Direct3D12 => irFormat is ShaderIrFormat.Dxil or ShaderIrFormat.Dxbc,
             ShaderPreviewBackendKind.OpenGL => irFormat is ShaderIrFormat.GlslCore or ShaderIrFormat.GlslEs or ShaderIrFormat.Dxbc,
             ShaderPreviewBackendKind.Metal => irFormat is ShaderIrFormat.MetalSource or ShaderIrFormat.MetalAir,
             _ => false

@@ -690,10 +690,7 @@ internal static partial class ShaderPreviewService
                 throw new InvalidOperationException("The selected material does not reference this shader.");
             }
         }
-        if (shader.platforms != null
-            && Array.IndexOf(shader.platforms, ShaderCompilerPlatform.D3D11) < 0
-            && Array.IndexOf(shader.platforms, ShaderCompilerPlatform.Vulkan) < 0
-            && Array.IndexOf(shader.platforms, ShaderCompilerPlatform.D3D12) >= 0)
+        if (ShaderPreviewSceneCache.SelectDirect3D12(shader.platforms))
         {
             return PrepareD3d12DxilCore(shader, material, loadExternalSources, resolveAsset, cancellationToken, lights, cache ?? ShaderPreviewSceneCache.Shared);
         }
@@ -716,10 +713,7 @@ internal static partial class ShaderPreviewService
         ValidateMaterialShaderReference(shader, material);
 
         var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
-        if (shader.platforms != null
-            && Array.IndexOf(shader.platforms, ShaderCompilerPlatform.D3D11) < 0
-            && Array.IndexOf(shader.platforms, ShaderCompilerPlatform.Vulkan) < 0
-            && Array.IndexOf(shader.platforms, ShaderCompilerPlatform.D3D12) >= 0)
+        if (ShaderPreviewSceneCache.SelectDirect3D12(shader.platforms))
         {
             return PrepareD3d12DxilCore(shader, material, loadExternalSources, resolveAsset, cancellationToken, lights, effectiveCache,
                 sceneOptions ?? Scene3DShaderPrepareOptions.Default, sceneCameraTextures: true, isPassCompatible ?? IsSceneCompatiblePass);

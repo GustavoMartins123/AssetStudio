@@ -484,6 +484,7 @@ internal sealed class ShaderPreviewSceneCache
         string fileKey,
         long pathId,
         ShaderPreviewBackendKind requestedBackend) =>
+        requestedBackend != ShaderPreviewBackendKind.Direct3D12 &&
         _state.VulkanOnlyShaders.ContainsKey((fileKey, pathId))
             ? ShaderPreviewBackendKind.Vulkan
             : requestedBackend;
@@ -513,12 +514,25 @@ internal sealed class ShaderPreviewSceneCache
         (preferredBackend ?? ShaderPreviewRendererFactory.Default.PreferredBackend) switch
         {
             ShaderPreviewBackendKind.Vulkan => ShaderPreviewBackendKind.Vulkan,
+            ShaderPreviewBackendKind.Direct3D12 when GraphicsRouting.Current.RequestsSource && D3D12ShaderCompiler.IsAvailable =>
+                ShaderPreviewBackendKind.Vulkan,
+            ShaderPreviewBackendKind.Direct3D12 => ShaderPreviewBackendKind.Direct3D12,
             ShaderPreviewBackendKind.Direct3D11 when GraphicsRouting.Current.RequestsSource =>
                 ShaderPreviewBackendKind.Vulkan,
             ShaderPreviewBackendKind.OpenGL when ShaderPreviewRendererFactory.Default.UsesOpenGlSpirvSource =>
                 ShaderPreviewBackendKind.Vulkan,
             _ => ShaderPreviewBackendKind.Direct3D11
         };
+
+    internal static bool SelectDirect3D12(ShaderCompilerPlatform[]? platforms)
+    {
+        if (platforms == null || Array.IndexOf(platforms, ShaderCompilerPlatform.D3D12) < 0) return false;
+        bool hasSpirv = Array.IndexOf(platforms, ShaderCompilerPlatform.Vulkan) >= 0;
+        if (!hasSpirv && Array.IndexOf(platforms, ShaderCompilerPlatform.D3D11) < 0) return true;
+        var route = GraphicsRouting.Current;
+        return route.Backend == ShaderPreviewBackendKind.Direct3D12 &&
+            !(hasSpirv && route.RequestsSource && D3D12ShaderCompiler.IsAvailable);
+    }
 
     internal static ShaderPreviewBackendKind ResolveEffectiveReaderBackend(
         Shader shader,

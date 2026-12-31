@@ -79,17 +79,22 @@ internal sealed record DeviceShaderProgram(PreviewGraphicsPipelineDesc Pipeline,
 internal readonly record struct DevicePipelineRoute(GraphicsRoute Route, ShaderPreviewBackendKind Backend,
     string Program, string Stage, string Origin, bool Direct, bool Legacy = false)
 {
+    internal string? SourceBytecodeDigest { get; init; }
+
     internal static DevicePipelineRoute Graphics(GraphicsRoute route, ShaderPreviewBackendKind backend,
         PreviewGraphicsPipelineDesc desc, bool legacy = false)
     {
         using var identity = ShaderDigestBuilder.Create();
         string stages = "", formats = "";
+        string? bytecode = null;
         bool direct = true;
         void Add(ShaderPreviewStage? stage, PreviewNativeShaderStage? native, string kind)
         {
             if (stage == null && native == null) return;
             var (content, format, compatible) = Identify(stage!, native, backend);
             identity.AppendDigest(content);
+            if (backend == ShaderPreviewBackendKind.Direct3D12)
+                bytecode = bytecode == null ? content.ToString() : $"{bytecode}+{content}";
             identity.AppendUtf8(native?.EntryPoint ?? stage!.EntryPoint);
             AppendSpecializations(identity, native?.SpecializationConstants);
             stages += (stages.Length > 0 ? "+" : "") + kind;
@@ -102,7 +107,8 @@ internal readonly record struct DevicePipelineRoute(GraphicsRoute Route, ShaderP
         Add(desc.Geometry, desc.NativeGeometry, "GS");
         Add(desc.Fragment, desc.NativeFragment, "PS");
         AppendSpecializations(identity, desc.SpecializationConstants);
-        return new(route, backend, identity.Finish().ToString(), stages, formats, direct, legacy);
+        return new(route, backend, identity.Finish().ToString(), stages, formats, direct, legacy)
+            { SourceBytecodeDigest = bytecode };
     }
 
     internal static DevicePipelineRoute Compute(GraphicsRoute route, ShaderPreviewBackendKind backend,
@@ -114,7 +120,8 @@ internal readonly record struct DevicePipelineRoute(GraphicsRoute Route, ShaderP
         identity.AppendUtf8(desc.NativeCompute?.EntryPoint ?? desc.Kernel.Stage.EntryPoint);
         AppendSpecializations(identity, desc.NativeCompute?.SpecializationConstants);
         AppendSpecializations(identity, desc.SpecializationConstants);
-        return new(route, backend, identity.Finish().ToString(), "CS " + desc.Kernel.Name, format, direct, legacy);
+        return new(route, backend, identity.Finish().ToString(), "CS " + desc.Kernel.Name, format, direct, legacy)
+            { SourceBytecodeDigest = backend == ShaderPreviewBackendKind.Direct3D12 ? digest.ToString() : null };
     }
 
     private static void AppendSpecializations(ShaderDigestBuilder key, IReadOnlyList<PreviewSpecializationConstantOverride>? values)
@@ -132,26 +139,35 @@ internal readonly record struct DevicePipelineRoute(GraphicsRoute Route, ShaderP
         PreviewNativeShaderStage? native, ShaderPreviewBackendKind backend)
     {
         var bytes = native?.Bytecode ?? stage.Bytecode;
-        string format = native?.IrFormat.ToString() ?? (PreviewSpirv.IsModule(bytes) ? nameof(ShaderIrFormat.SpirV)
+        string format = (backend == ShaderPreviewBackendKind.Direct3D12 ? null : native?.IrFormat.ToString())
+            ?? (PreviewSpirv.IsModule(bytes) ? nameof(ShaderIrFormat.SpirV)
             : MultiIrShaderExtractor.DetectDxContainerFormat(bytes).ToString());
         return (ShaderContentDigest.Compute(bytes), format, format == nameof(ShaderIrFormat.Dxbc) ||
+            backend == ShaderPreviewBackendKind.Direct3D12 && format == nameof(ShaderIrFormat.Dxil) ||
             backend == ShaderPreviewBackendKind.OpenGL && native?.IrFormat == PreviewShaderIrFormat.GlslCore);
     }
 
-    internal T Create<T>(Func<T> generated, Func<T> original, Func<string?>? sourceDigests = null)
+    internal T Create<T>(Func<T> generated, Func<T> original, Func<string?>? sourceDigests = null,
+        bool supportsProfile = true, Func<string?>? pipelineDigests = null)
     {
         var captured = Route.LegacySource == Legacy ? Route : Route with { LegacySource = Legacy };
         bool verified = Stage.StartsWith("CS ", StringComparison.Ordinal) && Program == captured.VerifiedComputeProgram;
         var decision = captured.Decide(Origin.Contains(nameof(ShaderIrFormat.SpirV), StringComparison.Ordinal),
-            pinned: Backend, validatedTranslation: verified);
-        string independent = Backend == ShaderPreviewBackendKind.OpenGL ? "GLSL 450" : "HLSL SM5 → DXBC";
+            pinned: Backend, supportsProfile: supportsProfile, validatedTranslation: verified);
+        string independent = Backend switch
+        {
+            ShaderPreviewBackendKind.OpenGL => "GLSL 450",
+            ShaderPreviewBackendKind.Direct3D12 => "HLSL SM6.0 → DXC → DXIL",
+            _ => "HLSL SM5 → DXBC"
+        };
         string previous = Backend == ShaderPreviewBackendKind.OpenGL
             ? Origin.Contains(nameof(ShaderIrFormat.Dxbc), StringComparison.Ordinal) ? "DXBC → OpenGL" : "GLSL"
-            : "DXBC";
+            : Backend == ShaderPreviewBackendKind.Direct3D12 ? Origin : "DXBC";
         string? reason = verified && decision.Translate ? "Readback verified against the same native Vulkan dispatch." : decision.Reason;
         if (decision.Rejected)
         {
-            Route.Report(Backend, Program, Stage, Origin, independent, false, reason, rejected: true);
+            Route.Report(Backend, Program, Stage, Origin, independent, false, reason, rejected: true,
+                sourceBytecodeDigest: SourceBytecodeDigest);
             throw new NotSupportedException(reason);
         }
         if (decision.Translate)
@@ -159,7 +175,8 @@ internal readonly record struct DevicePipelineRoute(GraphicsRoute Route, ShaderP
             try
             {
                 var result = generated();
-                Route.Report(Backend, Program, Stage, Origin, independent, true, reason, compiledSourceDigest: sourceDigests?.Invoke());
+                Route.Report(Backend, Program, Stage, Origin, independent, true, reason, compiledSourceDigest: sourceDigests?.Invoke(),
+                    sourceBytecodeDigest: SourceBytecodeDigest, pipelineBytecodeDigest: pipelineDigests?.Invoke());
                 return result;
             }
             catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
@@ -167,7 +184,8 @@ internal readonly record struct DevicePipelineRoute(GraphicsRoute Route, ShaderP
                 reason = ex.Message;
                 if (Route.Policy != ShaderTranslationPolicy.Prefer || !Direct)
                 {
-                    Route.Report(Backend, Program, Stage, Origin, independent, false, reason, rejected: true);
+                    Route.Report(Backend, Program, Stage, Origin, independent, false, reason, rejected: true,
+                        sourceBytecodeDigest: SourceBytecodeDigest);
                     throw;
                 }
             }
@@ -175,13 +193,14 @@ internal readonly record struct DevicePipelineRoute(GraphicsRoute Route, ShaderP
         try
         {
             var result = original();
-            Route.Report(Backend, Program, Stage, Origin, previous, false, reason);
+            Route.Report(Backend, Program, Stage, Origin, previous, false, reason,
+                sourceBytecodeDigest: SourceBytecodeDigest, pipelineBytecodeDigest: SourceBytecodeDigest);
             return result;
         }
         catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
         {
             Route.Report(Backend, Program, Stage, Origin, previous, false,
-                reason == null ? ex.Message : $"{reason} / {ex.Message}", rejected: true);
+                reason == null ? ex.Message : $"{reason} / {ex.Message}", rejected: true, sourceBytecodeDigest: SourceBytecodeDigest);
             throw;
         }
     }
