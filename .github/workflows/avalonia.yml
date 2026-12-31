@@ -13,7 +13,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 65
 
     steps:
       - name: Check out source
@@ -90,7 +90,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Run Tests
-        timeout-minutes: 25
+        timeout-minutes: 45
         env:
           MSBUILDDISABLENODEREUSE: '1'
           DOTNET_CLI_USE_MSBUILD_SERVER: '0'

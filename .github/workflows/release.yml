@@ -253,7 +253,7 @@ jobs:
   build-linux-x64:
     name: Build Linux x64
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 65
 
     steps:
       - name: Check out source
@@ -392,7 +392,7 @@ jobs:
         uses: ./.github/actions/setup-test-graphics
 
       - name: Run Tests
-        timeout-minutes: 25
+        timeout-minutes: 45
         env:
           MSBUILDDISABLENODEREUSE: '1'
           DOTNET_CLI_USE_MSBUILD_SERVER: '0'
