@@ -502,7 +502,7 @@ internal sealed partial class ShaderPreviewRenderer
                 {
                     _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 3, _hdrpLitScreenCb);
                     _device.SetTexture(ShaderPreviewProgramKind.Pixel, 37, frameCtx.PlanarReflectionReady ? _planarReflColor : EnsureHdrpBlack2D());
-                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 13, frameCtx.HdrpSsaoReady ? _hdrpAoTexture : EnsureHdrpBlack2DArray());
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 13, frameCtx.HdrpSsaoReady ? _hdrpAo.Output : EnsureHdrpBlack2DArray());
                     _device.SetTexture(ShaderPreviewProgramKind.Pixel, 14, frameCtx.HdrpLitContactShadows ? _depthCopy.Image : EnsureHdrpBlack2D());
                     _device.SetTexture(ShaderPreviewProgramKind.Pixel, 15, _hdrpExposureTexture);
                 }

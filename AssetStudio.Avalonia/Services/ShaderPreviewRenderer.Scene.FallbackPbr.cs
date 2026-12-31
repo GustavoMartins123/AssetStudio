@@ -893,8 +893,16 @@ internal sealed partial class ShaderPreviewRenderer
                 ArraySize: 1),
                 data,
                 [sub]);
-            var sampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: wrapMode));
-            return new ShaderPreviewRenderer.GpuTexture(img, sampler);
+            try
+            {
+                var sampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: wrapMode));
+                return new ShaderPreviewRenderer.GpuTexture(img, sampler);
+            }
+            catch
+            {
+                ReleaseTexture(img);
+                throw;
+            }
         }
 
         private void ResetFallbackPbrSceneState()

@@ -544,8 +544,8 @@ internal sealed partial class ShaderPreviewRenderer
                             ? tex.StaticTexture
                             : new(EnsureHdrpWhite2D(), _depthCopy.Sampler);
                 case DynamicTextureKind.UrpScreenSpaceOcclusion:
-                    return frameCtx.UrpSsaoReady && _urpAoTexture.IsValid
-                        ? new(_urpAoTexture, EnsureLinearClampSampler())
+                    return frameCtx.UrpSsaoReady && _urpAo.Output.IsValid
+                        ? new(_urpAo.Output, EnsureLinearClampSampler())
                         : tex.StaticTexture.Image.IsValid
                             ? tex.StaticTexture
                             : new(EnsureHdrpWhite2D(), EnsureLinearClampSampler());
@@ -641,8 +641,8 @@ internal sealed partial class ShaderPreviewRenderer
                         ? new(_hdrpCookieAtlas, EnsureLinearClampSampler())
                         : tex.StaticTexture;
                 case DynamicTextureKind.HdrpAmbientOcclusion:
-                    return frameCtx.HdrpSsaoReady && _hdrpAoTexture.IsValid
-                        ? new(_hdrpAoTexture, EnsureLinearClampSampler())
+                    return frameCtx.HdrpSsaoReady && _hdrpAo.Output.IsValid
+                        ? new(_hdrpAo.Output, EnsureLinearClampSampler())
                         : tex.StaticTexture;
                 case DynamicTextureKind.HdrpCharlieFgd:
                     return new(GetHdrpCharlieFgdLut(), EnsureLinearClampSampler());

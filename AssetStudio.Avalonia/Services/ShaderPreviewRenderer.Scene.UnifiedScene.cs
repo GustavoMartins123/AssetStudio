@@ -1162,8 +1162,6 @@ internal sealed partial class ShaderPreviewRenderer
                 }
 
                 // Reset per-frame post-FX diagnostic readiness flags before any pass executes.
-                _hdrpAoReadyLastFrame = false;
-                _urpAoReadyLastFrame = false;
                 _bloomActiveLastFrame = false;
                 _autoExposureActiveLastFrame = false;
                 _dofActiveLastFrame = false;

@@ -580,6 +580,12 @@ internal sealed partial class ShaderPreviewRenderer
                 return RenderCoreUnmeasured(draws, view, projection, eye, width, height, time, token,
                     sceneLighting, cameraNear, cameraFar, options, drawListRevision);
             }
+            catch (Exception error) when (_device is D3D12PreviewDevice d3d12 &&
+                SceneRenderFailure.FindDeviceError(error) is { } failure)
+            {
+                d3d12.RejectIncompleteScene(failure);
+                throw;
+            }
             finally
             {
                 if (_device is OpenGlPreviewDevice) ClearExternalPresentTarget();
@@ -645,6 +651,8 @@ internal sealed partial class ShaderPreviewRenderer
             LastFrameVolumetricFogUsedCompute = false;
             LastFrameSsrActive = false;
             LastFrameApvActive = false;
+            _hdrpAoReadyLastFrame = false;
+            _urpAoReadyLastFrame = false;
             HasUnconvergedTemporalState = false;
 
             FlushDeferredTextureAndBindlessCleanup();

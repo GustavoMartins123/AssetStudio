@@ -820,37 +820,52 @@ internal sealed partial class ShaderPreviewRenderer
                 return;
             }
 
-            _shadowComparisonSampler = _device.CreateSampler(new PreviewSamplerDesc(
-                FilterMode: 1,
-                WrapMode: 1,
-                Anisotropy: 1,
-                MipBias: 0f,
-                Comparison: true,
-                ComparisonFunc: ShaderPreviewDepth.GEqual,
-                BorderZero: true));
-            _shadowLinearWrapSampler = _device.CreateSampler(new PreviewSamplerDesc(
-                FilterMode: 1,
-                WrapMode: 0));
-            _fallbackShadowCasterCb = _device.CreateBuffer<ShadowCasterCb>(
-                [ShadowCasterCb.CreateDefault()],
-                PreviewBufferKind.Constant,
-                mutable: true);
-            _device.TagBufferCategory(_fallbackShadowCasterCb, GpuMemoryCategory.ConstantBuffers);
-            _shadowFallbackWhiteTex = CreateSolidInternalTexture2D(255, 255, 255, 255, wrapMode: 0);
-            _dirShadowTileClearPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
-                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
-                Fragment: null,
-                State: new ShaderPreviewState
-                {
-                    Cull = ShaderPreviewCull.Off,
-                    ZTest = ShaderPreviewDepth.Always,
-                    ZWrite = true,
-                    Blend = false,
-                    ColorMask = 0
-                },
-                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
-                VertexStride: 0,
-                DepthOnly: true));
+            try
+            {
+                _shadowComparisonSampler = _device.CreateSampler(new PreviewSamplerDesc(
+                    FilterMode: 1,
+                    WrapMode: 1,
+                    Anisotropy: 1,
+                    MipBias: 0f,
+                    Comparison: true,
+                    ComparisonFunc: ShaderPreviewDepth.GEqual,
+                    BorderZero: true));
+                _shadowLinearWrapSampler = _device.CreateSampler(new PreviewSamplerDesc(
+                    FilterMode: 1,
+                    WrapMode: 0));
+                _fallbackShadowCasterCb = _device.CreateBuffer<ShadowCasterCb>(
+                    [ShadowCasterCb.CreateDefault()],
+                    PreviewBufferKind.Constant,
+                    mutable: true);
+                _device.TagBufferCategory(_fallbackShadowCasterCb, GpuMemoryCategory.ConstantBuffers);
+                _shadowFallbackWhiteTex = CreateSolidInternalTexture2D(255, 255, 255, 255, wrapMode: 0);
+                _dirShadowTileClearPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                    Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
+                    Fragment: null,
+                    State: new ShaderPreviewState
+                    {
+                        Cull = ShaderPreviewCull.Off,
+                        ZTest = ShaderPreviewDepth.Always,
+                        ZWrite = true,
+                        Blend = false,
+                        ColorMask = 0
+                    },
+                    VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                    VertexStride: 0,
+                    DepthOnly: true));
+            }
+            catch
+            {
+                ReleaseSampler(_shadowComparisonSampler);
+                ReleaseSampler(_shadowLinearWrapSampler);
+                ReleaseBuffer(_fallbackShadowCasterCb);
+                ReleaseTexture(_shadowFallbackWhiteTex.Image);
+                ReleaseSampler(_shadowFallbackWhiteTex.Sampler);
+                _shadowComparisonSampler = _shadowLinearWrapSampler = default;
+                _fallbackShadowCasterCb = default;
+                _shadowFallbackWhiteTex = default;
+                throw;
+            }
             _shadowResourcesInitialized = true;
         }
 
@@ -864,6 +879,7 @@ internal sealed partial class ShaderPreviewRenderer
 
             ReleaseTexture(_shadowMap);
             _shadowMap = default;
+            _shadowMapWidth = _shadowMapHeight = 0;
             ReleaseTexture(_staticShadowMap);
             _staticShadowMap = default;
             _staticShadowMapWidth = 0;
@@ -874,13 +890,9 @@ internal sealed partial class ShaderPreviewRenderer
             _lastWalkAvatarShadowKey = 0;
             Array.Clear(_dirCascadeCache);
 
-            _shadowMap = _device.CreateTexture(new PreviewTextureDesc(
-                Width: width,
-                Height: height,
-                Format: PreviewTextureFormat.Depth32Float,
-                Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
-                IncludeStencil: false));
-            _device.TagTextureCategory(_shadowMap, GpuMemoryCategory.ShadowMaps);
+            _shadowMap = ScenePassTarget.Create(_device, "Directional shadow atlas",
+                new PreviewTextureDesc(width, height, PreviewTextureFormat.Depth32Float, PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource),
+                GpuMemoryCategory.ShadowMaps);
             _shadowMapWidth = width;
             _shadowMapHeight = height;
         }
@@ -908,16 +920,14 @@ internal sealed partial class ShaderPreviewRenderer
             }
 
             ReleaseTexture(_staticShadowMap);
-            _staticShadowMap = _device.CreateTexture(new PreviewTextureDesc(
-                Width: safeW,
-                Height: safeH,
-                Format: PreviewTextureFormat.Depth32Float,
-                Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
-                IncludeStencil: false));
-            _device.TagTextureCategory(_staticShadowMap, GpuMemoryCategory.ShadowMaps);
+            _staticShadowMap = default;
+            _staticShadowMapWidth = _staticShadowMapHeight = 0;
+            _staticShadowMapValid = false;
+            _staticShadowMap = ScenePassTarget.Create(_device, "Static directional shadow atlas",
+                new PreviewTextureDesc(safeW, safeH, PreviewTextureFormat.Depth32Float, PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource),
+                GpuMemoryCategory.ShadowMaps);
             _staticShadowMapWidth = safeW;
             _staticShadowMapHeight = safeH;
-            _staticShadowMapValid = false;
         }
 
         private void EnsureAdditionalShadowAtlas(int atlasSize, int tileSize, int gridDim)
@@ -933,18 +943,14 @@ internal sealed partial class ShaderPreviewRenderer
 
             ReleaseTexture(_additionalShadowAtlas);
             _additionalShadowAtlas = default;
+            _additionalShadowAtlasSize = _additionalShadowTileSize = _additionalShadowGridDim = 0;
             ReleaseTexture(_staticAdditionalShadowAtlas);
             _staticAdditionalShadowAtlas = default;
             _additionalShadowStaticMapValid = false;
 
-            _additionalShadowAtlas = _device.CreateTexture(new PreviewTextureDesc(
-                Width: atlasSize,
-                Height: atlasSize,
-                Format: PreviewTextureFormat.Depth32Float,
-                Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
-                IncludeStencil: false));
-            _device.TagTextureCategory(_additionalShadowAtlas, GpuMemoryCategory.ShadowMaps);
-            _device.ClearDepth(_additionalShadowAtlas, 0f, clearStencil: false);
+            _additionalShadowAtlas = ScenePassTarget.Create(_device, "Additional shadow atlas",
+                new PreviewTextureDesc(atlasSize, atlasSize, PreviewTextureFormat.Depth32Float, PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource),
+                GpuMemoryCategory.ShadowMaps, clearDepth: true);
 
             _additionalShadowAtlasSize = atlasSize;
             _additionalShadowTileSize = tileSize;
@@ -962,13 +968,9 @@ internal sealed partial class ShaderPreviewRenderer
             }
             if (!_staticAdditionalShadowAtlas.IsValid)
             {
-                _staticAdditionalShadowAtlas = _device.CreateTexture(new PreviewTextureDesc(
-                    Width: atlasSize,
-                    Height: atlasSize,
-                    Format: PreviewTextureFormat.Depth32Float,
-                    Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
-                    IncludeStencil: false));
-                _device.TagTextureCategory(_staticAdditionalShadowAtlas, GpuMemoryCategory.ShadowMaps);
+                _staticAdditionalShadowAtlas = ScenePassTarget.Create(_device, "Static additional shadow atlas",
+                    new PreviewTextureDesc(atlasSize, atlasSize, PreviewTextureFormat.Depth32Float, PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource),
+                    GpuMemoryCategory.ShadowMaps);
             }
             _additionalShadowStaticMapValid = true;
         }
@@ -1046,15 +1048,13 @@ internal sealed partial class ShaderPreviewRenderer
             }
 
             ReleaseTexture(_screenSpaceShadowTarget);
-            ReleaseSampler(_screenSpaceShadowSampler);
-
-            _screenSpaceShadowTarget = _device.CreateTexture(new PreviewTextureDesc(
-                Width: width,
-                Height: height,
-                Format: PreviewTextureFormat.R8Unorm,
-                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
-            _device.TagTextureCategory(_screenSpaceShadowTarget, GpuMemoryCategory.ShadowMaps);
-            _screenSpaceShadowSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
+            _screenSpaceShadowTarget = default;
+            _screenSpaceShadowWidth = _screenSpaceShadowHeight = 0;
+            if (!_screenSpaceShadowSampler.IsValid)
+                _screenSpaceShadowSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
+            _screenSpaceShadowTarget = ScenePassTarget.Create(_device, "Screen space shadow",
+                new PreviewTextureDesc(width, height, PreviewTextureFormat.R8Unorm, PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource),
+                GpuMemoryCategory.ShadowMaps);
             _screenSpaceShadowWidth = width;
             _screenSpaceShadowHeight = height;
         }

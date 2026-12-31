@@ -675,10 +675,10 @@ internal sealed partial class ShaderPreviewRenderer
             AddTextureId(ids, _hdrpNormalBufferArray);
             AddTextureId(ids, _hdrpMotionVectorsTexture);
             AddTextureId(ids, _hdrpMotionVectorsArray);
-            AddTextureId(ids, _hdrpAoScratch);
-            AddTextureId(ids, _urpAoScratch);
-            AddTextureId(ids, _hdrpAoTexture);
-            AddTextureId(ids, _urpAoTexture);
+            AddTextureId(ids, _hdrpAo.Scratch);
+            AddTextureId(ids, _urpAo.Scratch);
+            AddTextureId(ids, _hdrpAo.Output);
+            AddTextureId(ids, _urpAo.Output);
             AddTextureId(ids, _urpCameraNormalsTexture);
             AddTextureId(ids, _urpRenderingLayersTexture);
             AddTextureId(ids, _hdrpExposureTexture);

@@ -267,11 +267,9 @@ internal sealed partial class ShaderPreviewRenderer
                         remaining = Math.Max(0L, targetBytes - reclaimedBytes);
                     }
 
-                    if (remaining > 0L && (_hdrpAoScratch.IsValid || _hdrpAoTexture.IsValid || _urpAoTexture.IsValid || _urpAoScratch.IsValid))
+                    if (remaining > 0L && (_hdrpAo.Output.IsValid || _urpAo.Output.IsValid))
                     {
-                        long aoBytes = (long)_hdrpAoWidth * _hdrpAoHeight * 8L
-                            + (long)_urpAoWidth * _urpAoHeight
-                            + (_urpAoScratch.IsValid ? (long)_urpAoScratchWidth * _urpAoScratchHeight * 4L : 0L);
+                        long aoBytes = _hdrpAo.LogicalBytes + _urpAo.LogicalBytes;
                         ReleaseAmbientOcclusionTargets();
                         reclaimedBytes = SaturatingAddLong(reclaimedBytes, aoBytes);
                         evictedCount++;
@@ -431,10 +429,12 @@ internal sealed partial class ShaderPreviewRenderer
         }
 
         internal OpenGlContextCapabilities? OpenGlCapabilities => (_device as OpenGlPreviewDevice)?.ContextCapabilities;
+        internal string? Direct3D12Diagnostics => (_device as D3D12PreviewDevice)?.Diagnostics;
 
         public long DeviceAdapterLuid => _device switch
         {
             D3D11PreviewDevice d3d11 => d3d11.AdapterLuid,
+            D3D12PreviewDevice d3d12 => d3d12.AdapterLuid,
             OpenGlPreviewDevice gl => gl.ContextCapabilities.AdapterLuid,
             VulkanPreviewDevice { ZeroCopyCapabilities.DeviceLuidValid: true } vk => vk.ZeroCopyCapabilities.DeviceLuid,
             _ => 0L
@@ -836,7 +836,7 @@ internal sealed partial class ShaderPreviewRenderer
             _residentTextureStubs.Clear();
             try
             {
-                using (_device.EnterContextScope())
+                using (_device is D3D12PreviewDevice d3d12 ? d3d12.EnterSceneReleaseScope() : _device.EnterContextScope())
                 {
                     _gpuProfiler?.Dispose();
                     _presentTargets.Dispose();

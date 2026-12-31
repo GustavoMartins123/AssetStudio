@@ -470,7 +470,8 @@ internal sealed partial class ShaderPreviewRenderer
                         ArraySize: checked(targetCapacity * 6)));
                     break;
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+                catch (Exception ex) when (ex is not OperationCanceledException and not COMException &&
+                    SceneRenderFailure.FindDeviceError(ex) == null)
                 {
                     Logger.Warning($"HDRP probe cube array resize to {targetCapacity} probes failed on {_device.BackendKind}: {ex.Message}");
                     if (targetCapacity <= 1)

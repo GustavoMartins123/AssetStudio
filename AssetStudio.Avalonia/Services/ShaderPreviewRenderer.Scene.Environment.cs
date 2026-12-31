@@ -406,7 +406,8 @@ internal sealed partial class ShaderPreviewRenderer
                     compiled = volume;
                     handle = default;
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException and not ObjectDisposedException)
+                catch (Exception ex) when (ex is not OperationCanceledException and not ObjectDisposedException and not COMException &&
+                    SceneRenderFailure.FindDeviceError(ex) == null)
                 {
                     Logger.Warning($"Light probe proxy volume '{info.SourceFileName}#{info.GameObjectPathId}' rejected: {ex.Message}");
                 }

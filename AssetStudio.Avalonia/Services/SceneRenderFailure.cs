@@ -9,7 +9,8 @@ internal static class SceneRenderFailure
     {
         for (Exception? item = error; item != null; item = item.InnerException)
         {
-            if (item is GpuMemoryAllocationException or OutOfMemoryException || item.Data.Contains("Vulkan.Submission"))
+            if (item is GpuMemoryAllocationException or OutOfMemoryException ||
+                item.Data.Contains("Vulkan.Submission") || item.Data.Contains("D3D12.Submission"))
                 return item;
             if (item is AggregateException { InnerExceptions.Count: > 1 } group)
             {
@@ -28,6 +29,8 @@ internal static class SceneRenderFailure
     public static string Describe(Exception error)
     {
         string operation = error.Data["RenderPass"] as string ?? "Scene";
+        if (error.Data["Target.Format"] != null)
+            operation += $" ({error.Data["Target.Format"]} {error.Data["Target.Width"]}x{error.Data["Target.Height"]})";
         if (error.Data["DepthNormals.Material"] is int material)
             operation += $" (material {material}, mesh {error.Data["DepthNormals.Mesh"]}, instances {error.Data["DepthNormals.Instances"]})";
         if (error.Data["DepthNormals.Target"] != null)

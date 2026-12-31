@@ -1106,7 +1106,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         };
     }
 
-    private static ShaderPreviewScene BuildUrpDepthNormalsOpaqueMaterial(
+    internal static ShaderPreviewScene BuildUrpDepthNormalsOpaqueMaterial(
         NumericsVector4 baseColor,
         NumericsVector3 worldNormal,
         Scene3DUrpRendererSettings urpSettings,
@@ -1179,7 +1179,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         };
     }
 
-    private static ShaderPreviewScene BuildUrpSsaoDisplayMaterial(Scene3DUrpRendererSettings urpSettings)
+    internal static ShaderPreviewScene BuildUrpSsaoDisplayMaterial(Scene3DUrpRendererSettings urpSettings)
     {
         var vsStage = UrpDxbc.BuildWorldTransformVsStage();
         var state = new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.LEqual, ZWrite = true, Blend = false };
@@ -1283,7 +1283,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         return (view, projection, eye, camera.NearPlane, camera.FarPlane);
     }
 
-    private static Scene3DEffectiveLighting CreateBasicLighting(Scene3DEnvironmentInfo env, NumericsVector3 eye)
+    internal static Scene3DEffectiveLighting CreateBasicLighting(Scene3DEnvironmentInfo env, NumericsVector3 eye)
     {
         var sun = new Scene3DLightInfo("Sun", LightType.Directional, new NumericsVector3(0f, 0f, -1f), NumericsVector3.One, 1.5f, 0f, true);
         return Scene3DSceneBuilder.ComputeEffectiveLighting(
@@ -1333,7 +1333,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             SourceFileName: "synthetic");
     }
 
-    private static void AddUnitQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    internal static void AddUnitQuadMesh(ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [
@@ -1824,8 +1824,8 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         private static byte[] Assemble(DxbcShaderStage stage, int major, int minor, List<SigSpec> inputs, List<SigSpec> outputs, List<uint> body)
         {
             var chunks = new List<(string FourCc, byte[] Payload)>();
-            if (inputs.Count > 0) chunks.Add(("ISGN", BuildSigChunk(inputs)));
-            if (outputs.Count > 0) chunks.Add(("OSGN", BuildSigChunk(outputs)));
+            if (inputs.Count > 0) chunks.Add(("ISGN", BuildSigChunk(inputs, output: false)));
+            if (outputs.Count > 0) chunks.Add(("OSGN", BuildSigChunk(outputs, output: true)));
 
             var shex = new byte[(2 + body.Count) * 4];
             BinaryPrimitives.WriteUInt32LittleEndian(shex.AsSpan(0), ((uint)stage << 16) | ((uint)major << 4) | (uint)minor);
@@ -1857,7 +1857,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             return result;
         }
 
-        private static byte[] BuildSigChunk(List<SigSpec> specs)
+        private static byte[] BuildSigChunk(List<SigSpec> specs, bool output)
         {
             var stringTable = new List<byte>();
             var offsets = new int[specs.Count];
@@ -1882,7 +1882,8 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
                 BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(pos + 12), (uint)specs[i].CompType);
                 BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(pos + 16), specs[i].Register);
                 data[pos + 20] = specs[i].Mask;
-                data[pos + 21] = specs[i].Mask;
+                // OSGN marks components never written. ISGN marks components read.
+                data[pos + 21] = output ? (byte)(~specs[i].Mask & 0xF) : specs[i].Mask;
             }
             stringTable.CopyTo(data, entriesEnd);
             return data;

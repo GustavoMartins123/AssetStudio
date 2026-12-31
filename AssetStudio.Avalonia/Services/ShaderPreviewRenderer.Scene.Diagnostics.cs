@@ -91,9 +91,9 @@ internal sealed partial class ShaderPreviewRenderer
         internal GpuTextureHandle GetDiagnosticPostFxBufferTexture(Scene3DPostFxDiagnosticBuffer buffer) =>
             buffer switch
             {
-                Scene3DPostFxDiagnosticBuffer.Ssao => _hdrpAoReadyLastFrame && _hdrpAoTexture.IsValid
-                    ? _hdrpAoTexture
-                    : (_urpAoReadyLastFrame && _urpAoTexture.IsValid ? _urpAoTexture : default),
+                Scene3DPostFxDiagnosticBuffer.Ssao => _hdrpAoReadyLastFrame && _hdrpAo.Output.IsValid
+                    ? _hdrpAo.Output
+                    : (_urpAoReadyLastFrame && _urpAo.Output.IsValid ? _urpAo.Output : default),
                 Scene3DPostFxDiagnosticBuffer.Bloom => _bloomActiveLastFrame
                     ? (_bloomMipCount > 1 && _hdrpBloomUp.Length > 0 && _hdrpBloomUp[0].IsValid
                         ? _hdrpBloomUp[0]
@@ -123,18 +123,18 @@ internal sealed partial class ShaderPreviewRenderer
             ObjectDisposedException.ThrowIf(_disposed, this);
             using (_device.EnterContextScope())
             {
-                if (_hdrpAoReadyLastFrame && _hdrpAoTexture.IsValid && _hdrpAoScratch.IsValid && _hdrpAoWidth > 0 && _hdrpAoHeight > 0)
+                if (_hdrpAoReadyLastFrame && _hdrpAo.Output.IsValid && _hdrpAo.Scratch.IsValid && _hdrpAo.Width > 0 && _hdrpAo.Height > 0)
                 {
-                    width = _hdrpAoWidth;
-                    height = _hdrpAoHeight;
+                    width = _hdrpAo.Width;
+                    height = _hdrpAo.Height;
                     isInverted = true;
                     _device.ClearBindings();
-                    _device.CopySubresource(_hdrpAoTexture, 0, 0, _hdrpAoScratch, 0, 0);
+                    _device.CopySubresource(_hdrpAo.Output, 0, 0, _hdrpAo.Scratch, 0, 0);
                     int byteCount = checked(width * height * 4);
                     byte[] rented = ArrayPool<byte>.Shared.Rent(byteCount);
                     try
                     {
-                        _device.ReadPixelsInto(_hdrpAoScratch, width, height, PreviewTextureFormat.Rg16Float, rented.AsSpan(0, byteCount));
+                        _device.ReadPixelsInto(_hdrpAo.Scratch, width, height, PreviewTextureFormat.Rg16Float, rented.AsSpan(0, byteCount));
                         var halfs = new Half[width * height * 2];
                         MemoryMarshal.Cast<byte, Half>(rented.AsSpan(0, byteCount)).CopyTo(halfs);
                         return halfs;
@@ -144,17 +144,17 @@ internal sealed partial class ShaderPreviewRenderer
                         ArrayPool<byte>.Shared.Return(rented);
                     }
                 }
-                if (_urpAoReadyLastFrame && _urpAoTexture.IsValid && _urpAoWidth > 0 && _urpAoHeight > 0)
+                if (_urpAoReadyLastFrame && _urpAo.Output.IsValid && _urpAo.Width > 0 && _urpAo.Height > 0)
                 {
-                    width = _urpAoWidth;
-                    height = _urpAoHeight;
+                    width = _urpAo.Width;
+                    height = _urpAo.Height;
                     isInverted = false;
                     _device.ClearBindings();
                     int byteCount = checked(width * height * 4);
                     byte[] rented = ArrayPool<byte>.Shared.Rent(byteCount);
                     try
                     {
-                        _device.ReadPixelsInto(_urpAoTexture, width, height, PreviewTextureFormat.Rg16Float, rented.AsSpan(0, byteCount));
+                        _device.ReadPixelsInto(_urpAo.Output, width, height, PreviewTextureFormat.Rg16Float, rented.AsSpan(0, byteCount));
                         var halfs = new Half[width * height * 2];
                         MemoryMarshal.Cast<byte, Half>(rented.AsSpan(0, byteCount)).CopyTo(halfs);
                         return halfs;

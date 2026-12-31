@@ -25,7 +25,7 @@ internal struct UrpDepthTargets
         try
         {
             if (!normals.IsValid)
-                normals = Create(device, width, height, format);
+                normals = Create(device, width, height, format, withLayers && !layers.IsValid);
             if (withLayers && !layers.IsValid)
             {
                 format = PreviewTextureFormat.R8Unorm;
@@ -47,10 +47,15 @@ internal struct UrpDepthTargets
         Height = height;
     }
 
-    private static GpuTextureHandle Create(IShaderPreviewDevice device, int width, int height, PreviewTextureFormat format)
+    private static GpuTextureHandle Create(IShaderPreviewDevice device, int width, int height, PreviewTextureFormat format,
+        bool includeLayers = false)
     {
-        var handle = device.CreateTexture(new PreviewTextureDesc(width, height, format,
-            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+        var desc = new PreviewTextureDesc(width, height, format,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource);
+        if (device is D3D12PreviewDevice d3d12)
+            d3d12.RequireTargetBudget("URP DepthNormals", desc,
+                includeLayers ? desc with { Format = PreviewTextureFormat.R8Unorm } : null);
+        var handle = device.CreateTexture(desc);
         return handle.IsValid ? handle : throw new InvalidOperationException($"DepthNormals received an invalid {format} texture.");
     }
 

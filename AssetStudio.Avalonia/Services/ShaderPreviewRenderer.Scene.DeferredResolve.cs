@@ -234,7 +234,7 @@ internal sealed partial class ShaderPreviewRenderer
             EnsureFallbackPbrResources();
 
             bool shadowActive = frame.ShadowActive && _shadowMap.IsValid && frame.MainLightShadowStrength > 1e-4f;
-            bool ssaoActive = frame.UrpSsaoReady && _urpAoTexture.IsValid;
+            bool ssaoActive = frame.UrpSsaoReady && _urpAo.Output.IsValid;
             bool hasSpecCube = frame.DefaultSpecCube.Image.IsValid;
             bool shadowmaskActive = hasShadowmask && _urpGbuffer5.IsValid;
             bool renderingLayersActive = (hasRenderingLayers || frame.UrpRenderingLayersReady) && _urpRenderingLayersTexture.IsValid;
@@ -375,7 +375,7 @@ internal sealed partial class ShaderPreviewRenderer
             var shadowCmp = (shadowActive || hasAdditionalShadows) && _shadowComparisonSampler.IsValid
                 ? _shadowComparisonSampler
                 : _fallbackShadowCmpSampler;
-            var ssaoTex = ssaoActive ? _urpAoTexture : EnsureHdrpWhite2D();
+            var ssaoTex = ssaoActive ? _urpAo.Output : EnsureHdrpWhite2D();
             var shadowmaskTex = shadowmaskActive ? _urpGbuffer5 : _fallbackWhiteTex.Image;
             var renderingLayersTex = renderingLayersActive ? _urpRenderingLayersTexture : _fallbackWhiteTex.Image;
             var additionalLightsSb = GetOrUpdateDynamicAdditionalLightsBuffer(
@@ -844,8 +844,8 @@ internal sealed partial class ShaderPreviewRenderer
                 ? _hdrpCookieAtlas : EnsureHdrpWhite2D();
             var probeCubes = frame.HdrpActiveProbeCount > 0 && _hdrpActiveProbeCubeArray.IsValid
                 ? _hdrpActiveProbeCubeArray : EnsureHdrpBlackCubeArray();
-            var aoTex = frame.HdrpSsaoReady && _hdrpAoTexture.IsValid
-                ? _hdrpAoTexture : EnsureHdrpBlack2DArray();
+            var aoTex = frame.HdrpSsaoReady && _hdrpAo.Output.IsValid
+                ? _hdrpAo.Output : EnsureHdrpBlack2DArray();
             var expTex = _hdrpExposureTexture.IsValid
                 ? _hdrpExposureTexture : EnsureHdrpNeutralAutoExpTexture();
             var shadowMaskTex = hasShadowMaskTex ? frame.HdrpShadowMaskTarget : EnsureHdrpWhite2D();
@@ -922,8 +922,8 @@ internal sealed partial class ShaderPreviewRenderer
             //   r3.xyz = mad(cb0[1].xyz, r3.xxx, cb0[2].xyz) // MainLightColor * NdotL + Ambient
             //   o0.xyz = mad(r0.xyz, r3.xyz, r2.xyz)
             //   o0.w = mov(1.0)
-            byte[] psIsgn = BuildSkySignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 3)]);
-            byte[] psOsgn = BuildSkySignatureChunk([("SV_Target", 0, 0, 3, 0, 15)]);
+            byte[] psIsgn = BuildSkySignatureChunk([("SV_Position", 0, 1, 3, 0, 15, 0), ("TEXCOORD", 0, 0, 3, 1, 3, 3)]);
+            byte[] psOsgn = BuildSkySignatureChunk([("SV_Target", 0, 0, 3, 0, 15, 0)]);
             uint zeroF = 0u;
             uint oneF = BitConverter.SingleToUInt32Bits(1.0f);
             uint neg1p5F = BitConverter.SingleToUInt32Bits(-1.5f);

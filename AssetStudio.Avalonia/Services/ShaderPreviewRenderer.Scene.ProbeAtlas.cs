@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Threading;
 using NumericsVector4 = System.Numerics.Vector4;
 
@@ -177,7 +178,7 @@ internal sealed partial class ShaderPreviewRenderer
                     PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
                 _device.TagTextureCategory(image, GpuMemoryCategory.ReflectionResources);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not COMException && SceneRenderFailure.FindDeviceError(ex) == null)
             {
                 Logger.Warning($"ProbeAtlas allocation ({width}x{height}) on {_device.BackendKind} skipped: {ex.Message}");
                 return null;
