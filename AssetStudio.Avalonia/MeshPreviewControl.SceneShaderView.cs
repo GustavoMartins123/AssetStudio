@@ -603,6 +603,7 @@ void main()
         {
             if (!isScene3DMode)
             {
+                if (HasDirect3D12MeshImage) RequestNativeMeshRender();
                 return;
             }
 

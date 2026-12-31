@@ -27,7 +27,7 @@ namespace AssetStudio.Avalonia
                     MathF.Atan2(direction.X, direction.Z), MathF.Asin(Math.Clamp(direction.Y / scale, -0.99f, 0.99f)),
                     Math.Clamp(4 / scale, 1.45f, 12f), new System.Numerics.Vector2(viewMatrixData.Row3.X, viewMatrixData.Row3.Y) / scale));
             }
-            if (NativeMeshPresentationActive && !_suspendedForHiddenTab)
+            if (HasNativeMeshImage && !_suspendedForHiddenTab)
             {
                 RequestNativeMeshRender();
             }

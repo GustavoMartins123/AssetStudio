@@ -98,7 +98,8 @@ internal sealed class MeshPreviewCoordinator : IMeshPreviewServices, IDisposable
 
     public void OnMeshPreviewGeometryLoaded(bool fromCache)
     {
-        if (ShaderPreviewRendererFactory.Default.PreferredBackend is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan)
+        if (ShaderPreviewRendererFactory.Default.PreferredBackend is ShaderPreviewBackendKind.Direct3D11
+            or ShaderPreviewBackendKind.Direct3D12 or ShaderPreviewBackendKind.Vulkan)
         {
             Host.PostToUi(() =>
             {

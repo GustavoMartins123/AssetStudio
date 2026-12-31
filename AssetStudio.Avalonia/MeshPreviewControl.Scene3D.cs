@@ -752,6 +752,7 @@ namespace AssetStudio.Avalonia
                 pendingLiveOverrideGpuSync = true;
             }
 
+            if (HasDirect3D12MeshImage) RequestNativeMeshRender();
             NotifySceneShaderLiveEditChanged();
             RequestNextFrameRendering();
         }
@@ -1174,6 +1175,7 @@ namespace AssetStudio.Avalonia
         {
             if (!isScene3DMode)
             {
+                if (HasDirect3D12MeshImage && e.Property == BoundsProperty) RequestNativeMeshRender();
                 return;
             }
 
@@ -1832,6 +1834,7 @@ namespace AssetStudio.Avalonia
         internal void ApplyUnifiedOrbitViewPreset(MeshPreviewViewPreset preset)
         {
             _camera.ApplyUnifiedOrbitPresetAngles(preset);
+            if (HasDirect3D12MeshImage) RequestNativeMeshRender();
             RequestNextFrameRendering();
         }
 
@@ -1845,6 +1848,7 @@ namespace AssetStudio.Avalonia
             {
                 _camera.ApplyUnifiedOrbitPresetAngles(viewPreset);
             }
+            if (HasDirect3D12MeshImage) RequestNativeMeshRender();
             RequestNextFrameRendering();
         }
 
@@ -1852,6 +1856,7 @@ namespace AssetStudio.Avalonia
         {
             NavigationOrbit.Yaw += deltaYawRadians;
             NavigationOrbit.Pitch = Math.Clamp(NavigationOrbit.Pitch + deltaPitchRadians, -1.52f, 1.52f);
+            if (HasDirect3D12MeshImage) RequestNativeMeshRender();
             RequestNextFrameRendering();
         }
 

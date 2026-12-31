@@ -965,6 +965,13 @@ namespace AssetStudio.Avalonia
             try
             {
                 TryCleanupPendingScene3DGpuResources();
+                if (!isScene3DMode && !IsMaterialShaderPreview && showMesh && HasDirect3D12MeshImage
+                    && System.Threading.Volatile.Read(ref _direct3D12MeshImage) is { } image)
+                {
+                    GL.BindFramebuffer(FramebufferTarget.Framebuffer, fb);
+                    DrawDirect3D12Mesh(image);
+                    return;
+                }
                 if (((NativeScenePresentationActive || scene3DSuspendedByHiddenTab) && isScene3DMode || NativeMeshPresentationActive)
                     && !IsMaterialShaderPreview)
                 {
