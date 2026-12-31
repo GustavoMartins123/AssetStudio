@@ -683,13 +683,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPO: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
           TAG: ${{ github.ref_name }}
           INPUT_DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" --repo "$GITHUB_REPO" >/dev/null 2>&1; then
-            echo "Release '$TAG' already exists; uploading/replacing assets..."
+          if is_draft="$(gh release view "$TAG" --repo "$GITHUB_REPO" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            echo "Release '$TAG' already exists (draft=$is_draft); uploading/replacing assets..."
             gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPO"
+            if [[ "$is_draft" == "true" && "$INPUT_DRAFT" != "true" ]]; then
+              edit_flags=(--tag "$TAG" --draft=false --target "$GITHUB_SHA" --verify-tag --repo "$GITHUB_REPO")
+              if [[ "$TAG" == *-* ]]; then
+                edit_flags+=(--prerelease=true)
+              else
+                edit_flags+=(--prerelease=false --latest)
+              fi
+              gh release edit "$TAG" "${edit_flags[@]}"
+            fi
           else
             flags=(--title "$TAG" --generate-notes --verify-tag --repo "$GITHUB_REPO")
             if [[ "$INPUT_DRAFT" == "true" ]]; then
