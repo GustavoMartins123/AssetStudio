@@ -1653,10 +1653,9 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
         var draws = new List<Scene3DShaderDraw>
         {
             MakeDraw(1, 1, 2, Mat4.CreateScale(40f, 1f, 40f)),
-            // Near dark pillar (left)
-            MakeDraw(2, 1, 1, Mat4.CreateScale(1.2f, 4.0f, 1.2f) * Mat4.CreateTranslation(-1.7f, 2.0f, 1.5f)),
-            // Far dark pillar (right)
-            MakeDraw(3, 1, 1, Mat4.CreateScale(4.5f, 12.0f, 2.5f) * Mat4.CreateTranslation(6.5f, 6.0f, 15.0f))
+            // Sink the pillars slightly below Y=0 so their bottom faces are not coplanar with the ground plane.
+            MakeDraw(2, 1, 1, Mat4.CreateScale(1.2f, 4.0f, 1.2f) * Mat4.CreateTranslation(-1.7f, 1.98f, 1.5f)),
+            MakeDraw(3, 1, 1, Mat4.CreateScale(4.5f, 12.0f, 2.5f) * Mat4.CreateTranslation(6.5f, 5.98f, 15.0f))
         };
 
         var eye = new Vec3(0f, 2.0f, -2.5f);
