@@ -693,7 +693,296 @@ public static class BuildVisualReferenceScene
 
         GraphicsSettings.defaultRenderPipeline = pipelineAsset;
         QualitySettings.renderPipeline = pipelineAsset;
+        EnsureHdrpGlobalSettingsResources();
+    }
 
+    private static void EnsureHdrpGlobalSettingsResources()
+    {
+        AssetDatabase.SaveAssets();
+        AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+
+        ForceImportPackageShaderGraphs("com.unity.render-pipelines.high-definition");
+        ForceImportPackageShaderGraphs("com.unity.render-pipelines.core");
+
+        Type globalSettingsType = FindType("UnityEngine.Rendering.HighDefinition.HDRenderPipelineGlobalSettings");
+        Type hdrpPipelineType = FindType("UnityEngine.Rendering.HighDefinition.HDRenderPipeline");
+        if (globalSettingsType == null)
+        {
+            return;
+        }
+
+        UnityEngine.Object globalSettings = null;
+        var ensureMethod = globalSettingsType.GetMethod(
+            "Ensure",
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+            null,
+            new[] { typeof(bool) },
+            null);
+        if (ensureMethod != null)
+        {
+            globalSettings = ensureMethod.Invoke(null, new object[] { true }) as UnityEngine.Object;
+        }
+
+        if (globalSettings == null)
+        {
+            var instanceProp = globalSettingsType.GetProperty("instance", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            globalSettings = instanceProp?.GetValue(null, null) as UnityEngine.Object;
+        }
+
+        if (globalSettings == null)
+        {
+            return;
+        }
+
+        Type editorGraphicsSettingsType = FindType("UnityEditor.Rendering.EditorGraphicsSettings");
+        if (editorGraphicsSettingsType != null)
+        {
+            var populateMethod = editorGraphicsSettingsType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                .FirstOrDefault(m => m.Name == "PopulateRenderPipelineGraphicsSettings"
+                    && m.GetParameters().Length == 1
+                    && m.GetParameters()[0].ParameterType.IsInstanceOfType(globalSettings));
+            if (populateMethod != null)
+            {
+                populateMethod.Invoke(null, new object[] { globalSettings });
+            }
+
+            if (hdrpPipelineType != null)
+            {
+                var setAssetMethod = editorGraphicsSettingsType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                    .FirstOrDefault(m => m.Name == "SetRenderPipelineGlobalSettingsAsset"
+                        && !m.IsGenericMethodDefinition
+                        && m.GetParameters().Length == 2
+                        && m.GetParameters()[0].ParameterType == typeof(Type)
+                        && m.GetParameters()[1].ParameterType.IsInstanceOfType(globalSettings));
+                if (setAssetMethod != null)
+                {
+                    setAssetMethod.Invoke(null, new object[] { hdrpPipelineType, globalSettings });
+                }
+            }
+        }
+
+        int populatedCount = PopulateMissingResourcePathFields(globalSettings);
+        Debug.Log($"[VisualReference] HDRP global settings resource recovery populated {populatedCount} missing field(s).");
+
+        EditorUtility.SetDirty(globalSettings);
+        AssetDatabase.SaveAssets();
+    }
+
+    private static void ForceImportPackageShaderGraphs(string packageName)
+    {
+        var pkg = UnityEditor.PackageManager.PackageInfo.FindForPackageName(packageName);
+        if (pkg == null || string.IsNullOrEmpty(pkg.resolvedPath) || !Directory.Exists(pkg.resolvedPath))
+        {
+            return;
+        }
+
+        string rootResolved = pkg.resolvedPath.Replace('\\', '/').TrimEnd('/');
+        foreach (string diskFile in Directory.GetFiles(pkg.resolvedPath, "*", SearchOption.AllDirectories))
+        {
+            if (!diskFile.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string normalized = diskFile.Replace('\\', '/');
+            if (!normalized.StartsWith(rootResolved + "/", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string relative = normalized.Substring(rootResolved.Length + 1);
+            string assetPath = "Packages/" + packageName + "/" + relative;
+            if (AssetDatabase.LoadAssetAtPath<Shader>(assetPath) == null)
+            {
+                AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceUpdate | ImportAssetOptions.ForceSynchronousImport);
+            }
+        }
+    }
+
+    private static int PopulateMissingResourcePathFields(UnityEngine.Object globalSettings)
+    {
+        Type resourceAttrBaseType = FindType("UnityEngine.Rendering.ResourcePathsBaseAttribute");
+        Type resourcesInterfaceType = FindType("UnityEngine.Rendering.IRenderPipelineResources");
+        if (resourceAttrBaseType == null || resourcesInterfaceType == null)
+        {
+            return 0;
+        }
+
+        var settingsListProp = globalSettings.GetType().GetProperty(
+            "settingsList",
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        var settingsEnumerable = settingsListProp?.GetValue(globalSettings, null) as System.Collections.IEnumerable;
+        if (settingsEnumerable == null)
+        {
+            return 0;
+        }
+
+        var pathsProp = resourceAttrBaseType.GetProperty("paths", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        var locationProp = resourceAttrBaseType.GetProperty("location", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        var isFieldProp = resourceAttrBaseType.GetProperty("isField", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        if (pathsProp == null || locationProp == null)
+        {
+            return 0;
+        }
+
+        int populated = 0;
+        foreach (object entry in settingsEnumerable)
+        {
+            if (entry == null || !resourcesInterfaceType.IsInstanceOfType(entry))
+            {
+                continue;
+            }
+
+            Type entryType = entry.GetType();
+            var pkg = UnityEditor.PackageManager.PackageInfo.FindForAssembly(entryType.Assembly);
+            string rootPrefix = pkg != null ? "Packages/" + pkg.name + "/" : "Assets/";
+
+            foreach (FieldInfo field in entryType.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+            {
+                object attr = field.GetCustomAttributes(resourceAttrBaseType, true).FirstOrDefault();
+                if (attr == null)
+                {
+                    continue;
+                }
+
+                string[] paths = pathsProp.GetValue(attr, null) as string[];
+                if (paths == null || paths.Length == 0)
+                {
+                    continue;
+                }
+
+                int searchType = Convert.ToInt32(locationProp.GetValue(attr, null), CultureInfo.InvariantCulture);
+                bool isField = isFieldProp != null && Convert.ToBoolean(isFieldProp.GetValue(attr, null), CultureInfo.InvariantCulture);
+
+                if (isField || (!field.FieldType.IsArray && paths.Length == 1))
+                {
+                    object current = field.GetValue(entry);
+                    if (IsUnityNull(current))
+                    {
+                        UnityEngine.Object loaded = LoadResourcePathAsset(rootPrefix, paths[0], field.FieldType, searchType);
+                        if (loaded != null)
+                        {
+                            field.SetValue(entry, loaded);
+                            populated++;
+                        }
+                        else
+                        {
+                            Debug.LogWarning($"[VisualReference] Could not load HDRP resource field {entryType.Name}.{field.Name} from '{paths[0]}'.");
+                        }
+                    }
+                }
+                else if (field.FieldType.IsArray)
+                {
+                    Type elemType = field.FieldType.GetElementType();
+                    var arr = field.GetValue(entry) as Array;
+                    if (arr == null || arr.Length < paths.Length)
+                    {
+                        var resized = Array.CreateInstance(elemType, paths.Length);
+                        if (arr != null)
+                        {
+                            Array.Copy(arr, resized, arr.Length);
+                        }
+                        arr = resized;
+                        field.SetValue(entry, arr);
+                    }
+
+                    for (int i = 0; i < paths.Length; i++)
+                    {
+                        if (IsUnityNull(arr.GetValue(i)))
+                        {
+                            UnityEngine.Object loaded = LoadResourcePathAsset(rootPrefix, paths[i], elemType, searchType);
+                            if (loaded != null)
+                            {
+                                arr.SetValue(loaded, i);
+                                populated++;
+                            }
+                            else
+                            {
+                                Debug.LogWarning($"[VisualReference] Could not load HDRP resource array element {entryType.Name}.{field.Name}[{i}] from '{paths[i]}'.");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return populated;
+    }
+
+    private static bool IsUnityNull(object value)
+    {
+        if (value == null)
+        {
+            return true;
+        }
+
+        if (value is UnityEngine.Object unityObj)
+        {
+            return unityObj == null;
+        }
+
+        return false;
+    }
+
+    private static UnityEngine.Object LoadResourcePathAsset(string rootPrefix, string relativePath, Type assetType, int searchType)
+    {
+        if (string.IsNullOrEmpty(relativePath) || assetType == null)
+        {
+            return null;
+        }
+
+        switch (searchType)
+        {
+            case 1:
+                return assetType == typeof(Shader)
+                    ? Shader.Find(relativePath)
+                    : Resources.GetBuiltinResource(assetType, relativePath);
+            case 2:
+                return assetType == typeof(Shader)
+                    ? Shader.Find(relativePath)
+                    : AssetDatabase.GetBuiltinExtraResource(assetType, relativePath);
+            case 3:
+                return Shader.Find(relativePath);
+            default:
+            {
+                string fullPath = relativePath.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase)
+                    || relativePath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
+                    ? relativePath
+                    : rootPrefix + relativePath;
+
+                UnityEngine.Object loaded = TryLoadAssetOrSubAsset(fullPath, assetType);
+                if (loaded == null)
+                {
+                    AssetDatabase.ImportAsset(fullPath, ImportAssetOptions.ForceUpdate | ImportAssetOptions.ForceSynchronousImport);
+                    loaded = TryLoadAssetOrSubAsset(fullPath, assetType);
+                }
+
+                return loaded;
+            }
+        }
+    }
+
+    private static UnityEngine.Object TryLoadAssetOrSubAsset(string assetPath, Type assetType)
+    {
+        UnityEngine.Object loaded = AssetDatabase.LoadAssetAtPath(assetPath, assetType);
+        if (loaded != null)
+        {
+            return loaded;
+        }
+
+        UnityEngine.Object[] all = AssetDatabase.LoadAllAssetsAtPath(assetPath);
+        if (all != null)
+        {
+            foreach (UnityEngine.Object candidate in all)
+            {
+                if (candidate != null && assetType.IsInstanceOfType(candidate))
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        return null;
     }
 
     private static VolumeInfo CreateGlobalVolume(PipelineContext ctx, bool includeHdrpOverrides)
@@ -2313,6 +2602,20 @@ public static class BuildVisualReferenceScene
             RenderTexture.active = rt;
             pixels.ReadPixels(new Rect(0, 0, width, height), 0, 0);
             pixels.Apply(false, false);
+            var rawPixels = pixels.GetPixels32();
+            bool hasNonBlack = false;
+            for (int p = 0; p < rawPixels.Length; p++)
+            {
+                if (rawPixels[p].r > 0 || rawPixels[p].g > 0 || rawPixels[p].b > 0)
+                {
+                    hasNonBlack = true;
+                    break;
+                }
+            }
+            if (!hasNonBlack)
+            {
+                throw new InvalidOperationException("VISUAL_REFERENCE_ERROR Captured frame is completely black for camera " + cam.gameObject.name);
+            }
             byte[] png = pixels.EncodeToPNG();
             if (png == null || png.Length == 0)
             {
