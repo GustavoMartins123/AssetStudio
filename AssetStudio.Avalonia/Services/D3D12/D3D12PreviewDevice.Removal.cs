@@ -52,6 +52,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
     private void RecordRemoval(Exception error, int reason)
     {
+        RecordDeviceRemovedDiagnostic(reason, null);
         Guid iid = new("98931d33-5ae8-4791-aa3c-1a73a2934e71");
         nint dred = 0;
         int status = ((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)V(_device)[0])(_device, &iid, &dred);
@@ -92,6 +93,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
             }
             string details = summary.ToString();
             error.Data["D3D12.Dred"] = details;
+            RecordDeviceRemovedDiagnostic(reason, details);
             Logger.Error(details);
         }
         finally { Release(dred); }

@@ -41,7 +41,6 @@ internal sealed unsafe partial class D3D12PreviewDevice
         if (groupsX > 65535 || groupsY > 65535 || groupsZ > 65535)
             throw new ArgumentOutOfRangeException(nameof(groupsX));
         PrepareCompute();
-        FlushBarriers(commitPromotions: true);
         nint list = List;
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, uint, void>)V(list)[14])(list, groupsX, groupsY, groupsZ);
         ComputeDispatches++;
@@ -74,7 +73,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private void ClearUav(Resource r, WriteView* view)
     {
         var frame = Current;
-        nint list = frame.Commands;
+        nint list = frame.ActiveCommands;
         Transition(r, 8);
         if (_clearSource == 0) _clearSource = CreateHeap(0, 1, false);
         nuint cpu = CpuStart(_clearSource);
@@ -257,7 +256,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         else if (isSingleDraw) SingleIndirectDrawCalls++;
         else MultiDrawIndirectCalls++;
         IndirectCommandsExecuted += count;
-        MarkActiveGraphicsUavsDirty();
+        if (_hasActiveGraphicsUavs) MarkActiveGraphicsUavsDirty();
     }
 
     private void DrawIndirectWithRootConstants(
@@ -290,7 +289,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         if (counter != null) MultiDrawIndirectCountCalls++;
         else MultiDrawIndirectCalls++;
         IndirectCommandsExecuted += count;
-        MarkActiveGraphicsUavsDirty();
+        if (_hasActiveGraphicsUavs) MarkActiveGraphicsUavsDirty();
     }
 
     public void CopyStructureCount(GpuAppendBufferHandle source, GpuIndirectBufferHandle destination, int destinationByteOffset = 0) =>
@@ -327,6 +326,6 @@ internal sealed unsafe partial class D3D12PreviewDevice
         SetTopology(PreviewPrimitiveTopology.PointList);
         PrepareDraw(false);
         Execute(Signature(ref _pointsSignature, 0, 16), Get(_appendPointsArgs.Id), 0, 1);
-        MarkActiveGraphicsUavsDirty();
+        if (_hasActiveGraphicsUavs) MarkActiveGraphicsUavsDirty();
     }
 }

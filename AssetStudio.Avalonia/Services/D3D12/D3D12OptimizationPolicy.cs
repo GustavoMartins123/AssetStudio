@@ -94,6 +94,7 @@ internal sealed record D3D12OptimizationPolicyReport(
 internal sealed class D3D12OptimizationPolicy
 {
     internal const string EnvStateCache = "ASSETSTUDIO_D3D12_STATE_CACHE";
+    internal const string EnvPersistentSrvTables = "ASSETSTUDIO_D3D12_PERSISTENT_SRV";
     internal const string EnvPoolDynamic = "ASSETSTUDIO_D3D12_POOL_DYNAMIC";
     internal const string EnvTrimUploads = "ASSETSTUDIO_D3D12_TRIM_UPLOADS";
     internal const string EnvGpuClear = "ASSETSTUDIO_D3D12_GPU_CLEAR";
@@ -126,6 +127,7 @@ internal sealed class D3D12OptimizationPolicy
 
     internal readonly record struct RawOverrides(
         string? StateCache,
+        string? PersistentSrvTables,
         string? PoolDynamic,
         string? TrimUploads,
         string? GpuClear,
@@ -147,6 +149,7 @@ internal sealed class D3D12OptimizationPolicy
         string? TightAlignment);
 
     internal bool StateCache { get; }
+    internal bool PersistentSrvTables { get; }
     internal bool DynamicBufferPooling { get; }
     internal bool TrimUploadPages { get; }
     internal bool GpuUavClear { get; }
@@ -178,6 +181,7 @@ internal sealed class D3D12OptimizationPolicy
 
     private D3D12OptimizationPolicy(
         bool stateCache,
+        bool persistentSrvTables,
         bool dynamicBufferPooling,
         bool trimUploadPages,
         bool gpuUavClear,
@@ -208,6 +212,7 @@ internal sealed class D3D12OptimizationPolicy
         D3D12OptimizationPolicyReport report)
     {
         StateCache = stateCache;
+        PersistentSrvTables = persistentSrvTables;
         DynamicBufferPooling = dynamicBufferPooling;
         TrimUploadPages = trimUploadPages;
         GpuUavClear = gpuUavClear;
@@ -243,6 +248,7 @@ internal sealed class D3D12OptimizationPolicy
         var reader = getEnv ?? Environment.GetEnvironmentVariable;
         var raw = new RawOverrides(
             StateCache: reader(EnvStateCache),
+            PersistentSrvTables: reader(EnvPersistentSrvTables),
             PoolDynamic: reader(EnvPoolDynamic),
             TrimUploads: reader(EnvTrimUploads),
             GpuClear: reader(EnvGpuClear),
@@ -269,6 +275,7 @@ internal sealed class D3D12OptimizationPolicy
     internal static void ValidateRawOverrides(in RawOverrides raw)
     {
         _ = ParseOptionalBinarySwitch(EnvStateCache, raw.StateCache);
+        _ = ParseOptionalBinarySwitch(EnvPersistentSrvTables, raw.PersistentSrvTables);
         _ = ParseOptionalBinarySwitch(EnvPoolDynamic, raw.PoolDynamic);
         _ = ParseOptionalBinarySwitch(EnvTrimUploads, raw.TrimUploads);
         _ = ParseOptionalBinarySwitch(EnvGpuClear, raw.GpuClear);
@@ -328,13 +335,15 @@ internal sealed class D3D12OptimizationPolicy
     internal static D3D12OptimizationPolicy Resolve(in HardwareProfile profile, in RawOverrides raw)
     {
         ValidateRawOverrides(in raw);
-        var decisions = new List<D3D12OptimizationDecision>(20);
+        var decisions = new List<D3D12OptimizationDecision>(21);
 
         bool stateCache = ResolveAlwaysSupportedSwitch(
             "StateCache", EnvStateCache, raw.StateCache, defaultValue: true,
             enabledReason: "Redundant pass, pipeline, root, and descriptor state deduplication enabled automatically.",
             disabledPolicyReason: "Disabled by default policy.",
             decisions);
+
+        bool persistentSrvTables = ResolvePersistentSrvTables(stateCache, raw.PersistentSrvTables, decisions);
 
         bool poolDynamic = ResolveAlwaysSupportedSwitch(
             "DynamicBufferPooling", EnvPoolDynamic, raw.PoolDynamic, defaultValue: true,
@@ -425,7 +434,7 @@ internal sealed class D3D12OptimizationPolicy
 
         bool parallelRecord = ResolveAlwaysSupportedSwitch(
             "ParallelCommandRecording", EnvParallelRecord, raw.ParallelRecord, defaultValue: true,
-            enabledReason: "Adaptive parallel command recording enabled automatically (bypasses small/MDI-collapsed passes).",
+            enabledReason: $"Adaptive deferred multi-list parallel command recording enabled automatically (activates on compatible heterogeneous opaque runs >= {D3D12PreviewDevice.ParallelRecordingMinDraws} draws; bypasses small/MDI/stencil/transparent passes).",
             disabledPolicyReason: "Disabled by default policy.",
             decisions);
 
@@ -443,6 +452,7 @@ internal sealed class D3D12OptimizationPolicy
 
         return new D3D12OptimizationPolicy(
             stateCache: stateCache,
+            persistentSrvTables: persistentSrvTables,
             dynamicBufferPooling: poolDynamic,
             trimUploadPages: trimUploads,
             gpuUavClear: gpuClear,
@@ -493,6 +503,35 @@ internal sealed class D3D12OptimizationPolicy
         }
         if (!replaced) throw new KeyNotFoundException($"Unknown D3D12 optimization decision '{updated.Name}'.");
         return current with { Decisions = copy };
+    }
+
+    private static bool ResolvePersistentSrvTables(
+        bool stateCacheEnabled,
+        string? raw,
+        List<D3D12OptimizationDecision> decisions)
+    {
+        bool? parsed = ParseOptionalBinarySwitch(EnvPersistentSrvTables, raw);
+        if (parsed == false)
+        {
+            decisions.Add(new("PersistentSrvTables", EnvPersistentSrvTables, D3D12OptimizationStatus.ForcedOff, false,
+                $"Disabled via {EnvPersistentSrvTables}=0 (per-frame transient SRV tables)."));
+            return false;
+        }
+        if (!stateCacheEnabled)
+        {
+            decisions.Add(new("PersistentSrvTables", EnvPersistentSrvTables, D3D12OptimizationStatus.DisabledByPolicy, false,
+                $"Requires StateCache enabled ({EnvStateCache}=0 disables descriptor table caching)."));
+            return false;
+        }
+        if (parsed == true)
+        {
+            decisions.Add(new("PersistentSrvTables", EnvPersistentSrvTables, D3D12OptimizationStatus.ForcedOn, true,
+                $"Forced on via {EnvPersistentSrvTables}=1 (persistent cross-frame material SRV tables)."));
+            return true;
+        }
+        decisions.Add(new("PersistentSrvTables", EnvPersistentSrvTables, D3D12OptimizationStatus.Enabled, true,
+            "Persistent cross-frame material SRV descriptor tables enabled automatically with fence-guarded retirement."));
+        return true;
     }
 
     private static bool ResolveAlwaysSupportedSwitch(

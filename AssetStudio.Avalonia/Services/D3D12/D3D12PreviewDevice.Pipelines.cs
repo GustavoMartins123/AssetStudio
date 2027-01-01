@@ -195,6 +195,33 @@ internal sealed unsafe partial class D3D12PreviewDevice
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int RequiredStreamMask() => CurrentGraphics().Streams;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool GraphicsPipelineHasUavs(GpuGraphicsPipelineHandle pipeline)
+    {
+        if (!pipeline.IsValid) return false;
+        if (pipeline.Id == _lastGraphicsProgramId && _lastGraphicsProgram != null)
+            return _lastGraphicsProgram.Layout.HasUavs;
+        return _graphicsPrograms.TryGetValue(pipeline.Id, out var program) && program.Layout.HasUavs;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int GetGraphicsPipelineViewCount(GpuGraphicsPipelineHandle pipeline)
+    {
+        if (!pipeline.IsValid) return 0;
+        if (pipeline.Id == _lastGraphicsProgramId && _lastGraphicsProgram != null)
+            return _lastGraphicsProgram.Layout.Views;
+        return _graphicsPrograms.TryGetValue(pipeline.Id, out var program) ? program.Layout.Views : 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int GetGraphicsPipelineSamplerCount(GpuGraphicsPipelineHandle pipeline)
+    {
+        if (!pipeline.IsValid) return 0;
+        if (pipeline.Id == _lastGraphicsProgramId && _lastGraphicsProgram != null)
+            return _lastGraphicsProgram.Layout.Samplers;
+        return _graphicsPrograms.TryGetValue(pipeline.Id, out var program) ? program.Layout.Samplers : 0;
+    }
+
     private NativePso ResolveGraphicsPso(GraphicsProgram program, AttachmentKey attachments)
     {
         if (program.MruState != null && program.MruKey == attachments)
@@ -210,27 +237,43 @@ internal sealed unsafe partial class D3D12PreviewDevice
             return state;
         }
         var key = GraphicsKey(program.Description, program.Layout.SignatureDigest, attachments);
-        if (TryAdoptCompletedAsyncPsoLocked(program, attachments, key) && program.Variants.TryGetValue(attachments, out state))
+        ThrowIfCachedPsoFailure(key);
+        if (TryResolveInFlightAsyncPsoLocked(program, attachments, key, out var asyncState, out var claimedSyncItem))
         {
             program.MruKey = attachments;
-            program.MruState = state;
-            return state;
+            program.MruState = asyncState!;
+            return asyncState!;
         }
-        if (!TryReferenceState(key, out state))
-            state = CreateGraphicsState(key, program, attachments);
+        Exception? syncError = null;
         try
         {
-            program.Variants.Add(attachments, state);
-            program.MruKey = attachments;
-            program.MruState = state;
-            return state;
+            if (!TryReferenceState(key, out state))
+                state = CreateGraphicsState(key, program, attachments);
+            try
+            {
+                program.Variants.Add(attachments, state);
+                program.MruKey = attachments;
+                program.MruState = state;
+                return state;
+            }
+            catch { DropState(state); throw; }
         }
-        catch { DropState(state); throw; }
+        catch (Exception ex)
+        {
+            syncError = ex;
+            throw;
+        }
+        finally
+        {
+            if (claimedSyncItem != null)
+                CompleteClaimedSyncAsyncPso(claimedSyncItem, syncError);
+        }
     }
 
     private void PrepareGraphics()
     {
         var program = CurrentGraphics();
+        _hasActiveGraphicsUavs = _pass.AppendTarget.IsValid || program.Layout.HasUavs;
         var attachments = _passAttachmentValid ? _passAttachmentKey : (_passAttachmentKey = ResolveAttachments());
         _passAttachmentValid = true;
         var state = ResolveGraphicsPso(program, attachments);
@@ -241,10 +284,9 @@ internal sealed unsafe partial class D3D12PreviewDevice
     {
         int count = 0, depth = 0, samples = 0;
         ulong formats = 0;
-        Add(_pass.ColorTarget, 0);
-        Add(_pass.SecondaryColorTarget, 1);
-        if (_pass.AdditionalColorTargets is { } extra)
-            for (int i = 0; i < extra.Count; i++) Add(extra[i], i + 2);
+        Span<GpuTextureHandle> colorSlots = stackalloc GpuTextureHandle[8];
+        int slotCount = ResolvePassColorTargets(in _pass, colorSlots);
+        for (int i = 0; i < slotCount; i++) Add(colorSlots[i], i);
         if (_pass.DepthTarget.IsValid) Add(_pass.DepthTarget, -1);
         int topology = _topology switch
         {
@@ -282,23 +324,36 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
     private NativePso MakeState(ShaderContentDigest key, void* description, bool compute)
     {
+        ThrowIfCachedPsoFailure(key);
         EnsurePipelineLibrary();
         Guid iid = new("765a30f3-f624-4c6f-a828-ace948622445");
         nint native = 0;
         bool cached = _pipelineLibrary?.Contains(key) == true;
         long start = Stopwatch.GetTimestamp();
-        int result = cached
-            ? _pipelineLibrary!.Load(key, description, compute, &iid, &native)
+        int result = TestForcePsoCreationHResult ?? (cached
+            ? (TestForcePipelineLibraryLoadFailure
+                ? unchecked((int)0x80004005)
+                : _pipelineLibrary!.Load(key, description, compute, &iid, &native))
             : ((delegate* unmanaged[Stdcall]<nint, void*, Guid*, nint*, int>)V(_device)[compute ? 11 : 10])
-                (_device, description, &iid, &native);
+                (_device, description, &iid, &native));
         double elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         if (cached) PipelineLibraryMilliseconds += elapsed;
         else PipelineCreationMilliseconds += elapsed;
+        if (result < 0 && cached && !TestForcePsoCreationHResult.HasValue)
+        {
+            long fallbackStart = Stopwatch.GetTimestamp();
+            result = ((delegate* unmanaged[Stdcall]<nint, void*, Guid*, nint*, int>)V(_device)[compute ? 11 : 10])
+                (_device, description, &iid, &native);
+            PipelineCreationMilliseconds += Stopwatch.GetElapsedTime(fallbackStart).TotalMilliseconds;
+            cached = false;
+            System.Threading.Interlocked.Increment(ref _pipelineLibraryLoadFallbacks);
+        }
         if (result < 0)
         {
+            string operation = compute ? $"CreateComputePipelineState {key}" : $"CreateGraphicsPipelineState {key}";
+            RecordDeterministicPsoFailureIfApplicable(_device, key, result, operation);
             ValidateMessages();
-            if (cached) Check(result, $"Load{(compute ? "Compute" : "Graphics")}Pipeline {key}");
-            Check(result, compute ? $"CreateComputePipelineState {key}" : $"CreateGraphicsPipelineState {key}");
+            Check(result, operation);
         }
         try
         {
@@ -372,6 +427,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         foreach (var state in _pipelineStates.Values) Release(state.Pointer);
         foreach (var entry in _signatures.Values) Release(entry.Native);
         _pipelineStates.Clear();
+        lock (_psoFailureGate) _psoFailureCache.Clear();
         _signatures.Clear();
         _graphicsPrograms.Clear();
         _computePrograms.Clear();

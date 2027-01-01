@@ -17,7 +17,18 @@ namespace AssetStudio.Avalonia.Services;
 
 internal static class D3D12ShaderCompiler
 {
+    private readonly record struct FailureCacheKey(ShaderContentDigest Digest, long Revision);
+    private readonly record struct CachedCompileFailure(string Message);
+
     private static readonly Lazy<string?> WindowsSdkCompiler = new(FindWindowsSdkCompiler);
+    private static long s_failureCacheRevision;
+    private static long s_failureCacheHits;
+    private static long s_failureCacheStores;
+
+    internal static long FailureCacheRevision => Volatile.Read(ref s_failureCacheRevision);
+    internal static long FailureCacheHits => Volatile.Read(ref s_failureCacheHits);
+    internal static long FailureCacheStores => Volatile.Read(ref s_failureCacheStores);
+    internal static long AdvanceFailureCacheRevision() => Interlocked.Increment(ref s_failureCacheRevision);
 
     internal static bool IsAvailable => OperatingSystem.IsWindows() && Executable is { } path && File.Exists(path);
 
@@ -144,20 +155,47 @@ internal static class D3D12ShaderCompiler
         var cache = hub.GetOrCreateCache<ShaderContentDigest, byte[]>("dx12.dxc.bytecode");
         if (cache.TryGet(digest, out var compiled)) return compiled;
 
+        long revision = Volatile.Read(ref s_failureCacheRevision);
+        var failureCache = hub.GetOrCreateCache<FailureCacheKey, CachedCompileFailure>("dx12.dxc.failures");
+        var failureKey = new FailureCacheKey(digest, revision);
+        if (failureCache.TryGet(failureKey, out var cachedFailure))
+        {
+            Interlocked.Increment(ref s_failureCacheHits);
+            throw new InvalidDataException(cachedFailure.Message);
+        }
+
         var jobs = hub.GetOrCreateCache<string, CompilerQueue>("dx12.dxc.pending")
             .GetOrAdd(hub.CodeFingerprint, static _ => new CompilerQueue());
         var bytes = jobs.Run(digest, async cancellation =>
         {
             if (cache.TryGet(digest, out var resident)) return resident;
+            if (failureCache.TryGet(failureKey, out var priorFailure))
+            {
+                Interlocked.Increment(ref s_failureCacheHits);
+                throw new InvalidDataException(priorFailure.Message);
+            }
             string name = $"dx12-{digest}";
             byte[] result;
             if (hub.TryReadNamedDiskBlob(name, digest, out var stored) && Matches(stored, stage, expectedMinor))
                 result = stored;
             else
             {
-                result = await InvokeAsync(path, profile, entry, hlsl, cancellation).ConfigureAwait(false);
-                if (!Matches(result, stage, expectedMinor))
-                    throw new InvalidDataException($"DXC did not return valid {profile} bytecode.");
+                try
+                {
+                    result = await InvokeAsync(path, profile, entry, hlsl, cancellation).ConfigureAwait(false);
+                    if (!Matches(result, stage, expectedMinor))
+                        throw new InvalidDataException($"DXC did not return valid {profile} bytecode.");
+                }
+                catch (InvalidDataException deterministic) when (!cancellation.IsCancellationRequested)
+                {
+                    string message = deterministic.Message;
+                    failureCache.GetOrAdd(failureKey, _ =>
+                    {
+                        Interlocked.Increment(ref s_failureCacheStores);
+                        return new CachedCompileFailure(message);
+                    }, static entry => Math.Max(64L, entry.Message.Length * 2L));
+                    throw;
+                }
                 hub.QueueWriteNamedDiskBlob(name, digest, result);
             }
             return cache.GetOrAdd(digest, _ => result, static blob => blob.LongLength);

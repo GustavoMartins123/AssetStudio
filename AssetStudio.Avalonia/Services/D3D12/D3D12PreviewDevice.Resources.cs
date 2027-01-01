@@ -48,6 +48,7 @@ internal sealed unsafe partial class D3D12PreviewDevice : IPreviewComputeReadbac
         internal bool IsBindlessRegistered, BindlessTransitionQueued;
         internal uint BindlessSlot;
         internal List<uint>? ExtraBindlessSlots;
+        internal List<PersistentSrvEntry>? PersistentSrvEntries;
         internal PreviewBufferKind Kind;
         internal GpuMemoryCategory Category;
         internal PreviewTextureDesc Texture;
@@ -138,7 +139,7 @@ internal sealed unsafe partial class D3D12PreviewDevice : IPreviewComputeReadbac
             }
             _resourceFastTable[fastIndex] = resource;
         }
-        resource.Category = resource.IsBuffer ? resource.Kind switch
+        resource.Category = resource.IsBuffer ? (resource.Desc.Flags & 4) != 0 ? GpuMemoryCategory.ComputeResources : resource.Kind switch
         {
             PreviewBufferKind.Vertex => GpuMemoryCategory.VertexBuffers,
             PreviewBufferKind.Index or PreviewBufferKind.Index16 => GpuMemoryCategory.IndexBuffers,
@@ -146,6 +147,7 @@ internal sealed unsafe partial class D3D12PreviewDevice : IPreviewComputeReadbac
             _ => GpuMemoryCategory.StorageBuffers
         } : (resource.Texture.Usage & PreviewTextureUsage.DepthStencil) != 0 ? GpuMemoryCategory.DepthBuffers
             : (resource.Texture.Usage & PreviewTextureUsage.RenderTarget) != 0 ? GpuMemoryCategory.RenderTargets
+            : (resource.Texture.Usage & PreviewTextureUsage.UnorderedAccess) != 0 ? GpuMemoryCategory.ComputeResources
             : GpuMemoryCategory.Textures;
         _bytesByCategory[(int)resource.Category] += resource.Size;
         return id;
@@ -168,6 +170,7 @@ internal sealed unsafe partial class D3D12PreviewDevice : IPreviewComputeReadbac
         if (resource.OwnsAllocation && resource.Map != 0) _mappedBytes -= resource.MappedBytes;
         if (resource.Kind == PreviewBufferKind.Constant) _cbvMutationEpoch++;
         else _srvUavMutationEpoch++;
+        if (resource.PersistentSrvEntries is { Count: > 0 }) EvictPersistentSrvTablesForResource(resource);
         if (resource.IsBindlessRegistered) ReleaseResourceBindlessSlots(resource);
         InvalidateDrawStateAfterResourceChange(resource);
         if (_recording != null || _submitted != 0)
@@ -216,14 +219,14 @@ internal sealed unsafe partial class D3D12PreviewDevice : IPreviewComputeReadbac
         new() { Dimension = 1, Width = checked((ulong)bytes), Height = 1, DepthOrArray = 1, Mips = 1,
             Layout = 1, Samples = 1, Flags = uav ? 4 : 0 };
 
-    private nint Committed(ResourceDesc desc, int heap, int state)
+    private nint Committed(ResourceDesc desc, int heap, int state, ClearValue* optimizedClear = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         int* properties = stackalloc int[] { heap, 0, 0, 1, 1 };
         Guid iid = new("696442be-a72e-4059-bc79-5b5c98040fad");
         nint result = 0;
         var create = (delegate* unmanaged[Stdcall]<nint, int*, uint, ResourceDesc*, int, void*, Guid*, nint*, int>)V(_device)[27];
-        int hr = create(_device, properties, 0, &desc, state, null, &iid, &result);
+        int hr = create(_device, properties, 0, &desc, state, optimizedClear, &iid, &result);
         if (hr < 0)
         {
             var budget = QueryMemoryBudget();
@@ -234,7 +237,7 @@ internal sealed unsafe partial class D3D12PreviewDevice : IPreviewComputeReadbac
                     (_device, allocation, 0, 1, &desc);
                 if (allocation[0] > 0 && ReclaimForAllocation(allocation[0], ref budget))
                 {
-                    hr = create(_device, properties, 0, &desc, state, null, &iid, &result);
+                    hr = create(_device, properties, 0, &desc, state, optimizedClear, &iid, &result);
                     if (hr >= 0) return result;
                     if (hr != unchecked((int)0x8007000e)) Check(hr, "CreateCommittedResource after eviction");
                 }
@@ -657,6 +660,7 @@ internal sealed unsafe partial class D3D12PreviewDevice : IPreviewComputeReadbac
         resource.ArenaOffset = slice.Offset;
         if (!trackedInFrame) frame.ArenaResidents.Add(resource);
         resource.Version++;
+        if (resource.PersistentSrvEntries is { Count: > 0 }) EvictPersistentSrvTablesForResource(resource);
         _cbvMutationEpoch++;
     }
 
@@ -701,6 +705,7 @@ internal sealed unsafe partial class D3D12PreviewDevice : IPreviewComputeReadbac
         resource.ArenaEpoch = 0;
         resource.ArenaOffset = 0;
         resource.Version++;
+        if (resource.PersistentSrvEntries is { Count: > 0 }) EvictPersistentSrvTablesForResource(resource);
         _cbvMutationEpoch++;
     }
 
@@ -764,6 +769,7 @@ internal sealed unsafe partial class D3D12PreviewDevice : IPreviewComputeReadbac
         resource.ArenaEpoch = 0;
         resource.ArenaOffset = 0;
         resource.Version++;
+        if (resource.PersistentSrvEntries is { Count: > 0 }) EvictPersistentSrvTablesForResource(resource);
         if (resource.Kind == PreviewBufferKind.Constant) _cbvMutationEpoch++;
         else _srvUavMutationEpoch++;
     }
@@ -791,11 +797,23 @@ internal sealed unsafe partial class D3D12PreviewDevice : IPreviewComputeReadbac
         return resource.Map;
     }
 
-    public void UnmapDynamicBuffer(GpuBufferHandle buffer)
+    public void UnmapDynamicBuffer(GpuBufferHandle buffer) =>
+        UnmapDynamicBufferCore(buffer, writtenBytes: -1);
+
+    public void UnmapDynamicBuffer(GpuBufferHandle buffer, int writtenBytes) =>
+        UnmapDynamicBufferCore(buffer, writtenBytes);
+
+    private void UnmapDynamicBufferCore(GpuBufferHandle buffer, int writtenBytes)
     {
         var resource = Get(buffer.Id);
         if (!resource.Mapping) throw new InvalidOperationException("Buffer was not mapped.");
         resource.Mapping = false;
+        int maxBytes = checked((int)Math.Min(resource.Size, int.MaxValue));
+        int recorded = writtenBytes >= 0 ? Math.Min(writtenBytes, maxBytes) : maxBytes;
+        if (recorded > 0)
+        {
+            ActiveProfiler?.RecordUpload(recorded);
+        }
     }
 
     private void CopyBuffer(nint destination, long dstOffset, nint source, long srcOffset, long length, bool commitPromotions = true)
@@ -904,7 +922,7 @@ internal sealed unsafe partial class D3D12PreviewDevice : IPreviewComputeReadbac
         nint map = readFrame.ReadbackMap;
         Transition(r, CopySource, allowImplicitPromotion: true);
         CopyBuffer(readback, 0, r.Ptr, 0, length);
-        Wait(Submit());
+        Wait(Submit(), D3D12CpuWaitReason.ComputeReadback);
         return new ReadOnlySpan<byte>((void*)map, length).ToArray();
     }
 }

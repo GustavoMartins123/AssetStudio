@@ -26,6 +26,97 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private readonly record struct PaddedCbvKey(
         int ResourceId, ulong Version, int Offset, long CopyBytes, long PaddedSize);
 
+    private sealed class PersistentSrvEntry
+    {
+        internal required PersistentSrvTableCache Owner;
+        internal ulong Hash;
+        internal ulong Handle;
+        internal int LocalOffset;
+        internal int SlotCount;
+        internal BoundViewRecord[] Records = [];
+        internal Resource[] ReferencedResources = [];
+        internal PersistentSrvEntry? NextInBucket;
+        internal bool Evicted;
+    }
+
+    private sealed class PersistentSrvTableCache
+    {
+        internal readonly Dictionary<ulong, PersistentSrvEntry> Buckets = [];
+        internal int EntryCount;
+        internal ulong HeapGeneration;
+
+        internal bool HasMru;
+        internal ulong MruBindingVersion, MruComputeUavVersion;
+        internal ulong MruMutationEpoch, MruStateEpoch, MruPassTargetEpoch, MruSubmission;
+        internal ulong MruHandle;
+        internal PersistentSrvEntry? MruEntry;
+
+        internal bool TryFind(ulong hash, ReadOnlySpan<BoundViewRecord> key, out PersistentSrvEntry? found)
+        {
+            if (EntryCount > 0 && Buckets.TryGetValue(hash, out var node))
+            {
+                while (node != null)
+                {
+                    if (!node.Evicted && node.Records.Length == key.Length && node.Records.AsSpan().SequenceEqual(key))
+                    {
+                        found = node;
+                        return true;
+                    }
+                    node = node.NextInBucket;
+                }
+            }
+            found = null;
+            return false;
+        }
+
+        internal void Insert(PersistentSrvEntry entry)
+        {
+            if (Buckets.TryGetValue(entry.Hash, out var head))
+                entry.NextInBucket = head;
+            Buckets[entry.Hash] = entry;
+            EntryCount++;
+        }
+
+        internal void Remove(PersistentSrvEntry entry)
+        {
+            if (Buckets.TryGetValue(entry.Hash, out var node))
+            {
+                PersistentSrvEntry? prev = null;
+                while (node != null)
+                {
+                    if (ReferenceEquals(node, entry))
+                    {
+                        if (prev == null)
+                        {
+                            if (node.NextInBucket == null) Buckets.Remove(entry.Hash);
+                            else Buckets[entry.Hash] = node.NextInBucket;
+                        }
+                        else prev.NextInBucket = node.NextInBucket;
+                        node.NextInBucket = null;
+                        EntryCount--;
+                        break;
+                    }
+                    prev = node;
+                    node = node.NextInBucket;
+                }
+            }
+            if (ReferenceEquals(MruEntry, entry))
+            {
+                HasMru = false;
+                MruEntry = null;
+            }
+        }
+
+        internal void ClearOnly(ulong heapGeneration)
+        {
+            Buckets.Clear();
+            EntryCount = 0;
+            HeapGeneration = heapGeneration;
+            HasMru = false;
+            MruEntry = null;
+        }
+    }
+
     private sealed class TableCache
     {
         internal int[] Buckets = [];
@@ -154,6 +245,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private BoundViewRecord[] _viewRecordScratch = [];
     private Binding[] _resolvedBindingScratch = [];
     private Resource?[] _resolvedResourceScratch = [];
+    private readonly HashSet<PipelineLayout> _layoutsWithPersistentSrvCaches = [];
     private nint _nullConstantBuffer;
     private ulong _nullConstantBufferAddress;
 
@@ -168,6 +260,11 @@ internal sealed unsafe partial class D3D12PreviewDevice
     internal long TablesBound { get; private set; }
     internal long TableCacheHits { get; private set; }
     internal long TableCacheMisses { get; private set; }
+    internal long PersistentSrvTableHits { get; private set; }
+    internal long PersistentSrvTableMisses { get; private set; }
+    internal long PersistentSrvTableEvictions { get; private set; }
+    internal int PersistentSrvActiveTables { get; private set; }
+    internal int PersistentSrvSlotsUsed { get; private set; }
     internal long RootCbvCalls { get; private set; }
     internal long RootCbvReuses { get; private set; }
     internal long RootConstantCalls { get; private set; }
@@ -200,8 +297,119 @@ internal sealed unsafe partial class D3D12PreviewDevice
         _nullConstantBufferAddress = 0;
     }
 
+    private void EvictPersistentSrvEntry(PersistentSrvEntry entry, bool unlinkResources, bool retireSlots)
+    {
+        if (entry.Evicted) return;
+        entry.Evicted = true;
+        entry.Owner.Remove(entry);
+        if (unlinkResources)
+        {
+            var refs = entry.ReferencedResources;
+            for (int i = 0; i < refs.Length; i++)
+                refs[i].PersistentSrvEntries?.Remove(entry);
+        }
+        if (retireSlots)
+            RetirePersistentSrvSlots(entry.LocalOffset, entry.SlotCount);
+        PersistentSrvActiveTables = Math.Max(0, PersistentSrvActiveTables - 1);
+        PersistentSrvTableEvictions++;
+        DescriptorsInvalidated++;
+    }
+
+    private void EvictPersistentSrvTablesForResource(Resource resource)
+    {
+        var entries = resource.PersistentSrvEntries;
+        if (entries == null || entries.Count == 0) return;
+        for (int i = entries.Count - 1; i >= 0; i--)
+        {
+            var entry = entries[i];
+            if (entry.Evicted) continue;
+            var refs = entry.ReferencedResources;
+            for (int r = 0; r < refs.Length; r++)
+            {
+                if (!ReferenceEquals(refs[r], resource))
+                    refs[r].PersistentSrvEntries?.Remove(entry);
+            }
+            EvictPersistentSrvEntry(entry, unlinkResources: false, retireSlots: true);
+        }
+        entries.Clear();
+    }
+
+    private void EvictPersistentSrvTablesForLayout(PipelineLayout layout)
+    {
+        if (!_layoutsWithPersistentSrvCaches.Remove(layout)) return;
+        var caches = layout.PersistentSrvCaches;
+        if (caches == null) return;
+        for (int i = 0; i < caches.Length; i++)
+        {
+            var cache = caches[i];
+            if (cache == null || cache.EntryCount == 0) continue;
+            List<PersistentSrvEntry> toEvict = [];
+            foreach (var head in cache.Buckets.Values)
+            {
+                for (var node = head; node != null; node = node.NextInBucket)
+                    if (!node.Evicted) toEvict.Add(node);
+            }
+            for (int e = 0; e < toEvict.Count; e++)
+                EvictPersistentSrvEntry(toEvict[e], unlinkResources: true, retireSlots: true);
+            cache.ClearOnly(_globalViewHeap.Generation);
+        }
+        layout.PersistentSrvCaches = null;
+    }
+
+    private void ResetAllPersistentSrvTableCaches(ulong heapGeneration)
+    {
+        if (_layoutsWithPersistentSrvCaches.Count == 0)
+        {
+            PersistentSrvActiveTables = 0;
+            PersistentSrvSlotsUsed = 0;
+            return;
+        }
+        foreach (var layout in _layoutsWithPersistentSrvCaches)
+        {
+            var caches = layout.PersistentSrvCaches;
+            if (caches == null) continue;
+            for (int i = 0; i < caches.Length; i++)
+            {
+                var cache = caches[i];
+                if (cache == null) continue;
+                foreach (var head in cache.Buckets.Values)
+                {
+                    for (var node = head; node != null; node = node.NextInBucket)
+                    {
+                        node.Evicted = true;
+                        var refs = node.ReferencedResources;
+                        for (int r = 0; r < refs.Length; r++)
+                            refs[r].PersistentSrvEntries?.Remove(node);
+                    }
+                }
+                cache.ClearOnly(heapGeneration);
+            }
+        }
+        PersistentSrvActiveTables = 0;
+        PersistentSrvSlotsUsed = 0;
+    }
+
+    private PersistentSrvTableCache GetPersistentSrvCache(PipelineLayout layout, int tableIndex)
+    {
+        var caches = layout.PersistentSrvCaches;
+        if (caches == null)
+        {
+            caches = new PersistentSrvTableCache?[layout.Tables.Length];
+            layout.PersistentSrvCaches = caches;
+            _layoutsWithPersistentSrvCaches.Add(layout);
+        }
+        var cache = caches[tableIndex];
+        if (cache == null)
+        {
+            cache = new PersistentSrvTableCache { HeapGeneration = _globalViewHeap.Generation };
+            caches[tableIndex] = cache;
+        }
+        return cache;
+    }
+
     private void EvictLayoutFromCaches(PipelineLayout layout)
     {
+        EvictPersistentSrvTablesForLayout(layout);
         foreach (var frame in _frames)
         {
             if (frame?.Pages is not { } pages) continue;
@@ -452,8 +660,10 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 throw new InvalidDataException("A non-constant buffer was assigned to a CBV.");
             if (resource.ArenaFrame != null)
                 EnsureArenaResourceValidForCurrentFrame(resource);
-            uint alignedSize = ValidateConstantRange(resource.Size, binding.Offset,
-                binding.Size == 0 ? checked((int)resource.Size) : binding.Size);
+            uint alignedSize = binding.ValidatedAlignedSize != 0
+                ? binding.ValidatedAlignedSize
+                : ValidateConstantRange(resource.Size, binding.Offset,
+                    binding.Size == 0 ? checked((int)resource.Size) : binding.Size);
             if (rootCbv.ConstantByteSize > alignedSize)
             {
                 EnsureViewScratch(count);
@@ -520,10 +730,14 @@ internal sealed unsafe partial class D3D12PreviewDevice
         Frame frame,
         DescriptorPages pages,
         PipelineLayout layout,
+        int tableIndex,
         in Table table,
         TableCache? cache,
-        out bool touchedCache)
+        bool allowPersistentHeapGrowth,
+        out bool touchedCache,
+        out PersistentSrvTableCache? touchedPersistentCache)
     {
+        touchedPersistentCache = null;
         RangeKind rangeKind = table.Kind switch
         {
             TableKind.Srv => RangeKind.Srv,
@@ -534,6 +748,29 @@ internal sealed unsafe partial class D3D12PreviewDevice
         bool checkComputeUav = layout.IsCompute && layout.HasUavs && table.Kind == TableKind.Srv;
         ulong computeUavVer = checkComputeUav ? _bindingVersions[BucketIndex(ShaderPreviewProgramKind.Compute, RangeKind.Uav)] : 0UL;
         ulong mutationEpoch = table.Kind == TableKind.Cbv ? _cbvMutationEpoch : _srvUavMutationEpoch;
+
+        bool canUsePersistentSrv = PersistentSrvTablesEnabled && _cachePassState && table.Kind == TableKind.Srv;
+        PersistentSrvTableCache? persistentCache = canUsePersistentSrv ? GetPersistentSrvCache(layout, tableIndex) : null;
+
+        if (persistentCache != null)
+        {
+            if (persistentCache.HeapGeneration != _globalViewHeap.Generation)
+                persistentCache.ClearOnly(_globalViewHeap.Generation);
+            if (persistentCache.HasMru &&
+                persistentCache.MruSubmission == _submitted &&
+                persistentCache.MruBindingVersion == bindingVer &&
+                (!checkComputeUav || persistentCache.MruComputeUavVersion == computeUavVer) &&
+                persistentCache.MruMutationEpoch == mutationEpoch &&
+                persistentCache.MruStateEpoch == _stateEpoch &&
+                persistentCache.MruPassTargetEpoch == _passTargetIdEpoch)
+            {
+                DescriptorReuses += table.TotalSlots;
+                TableCacheHits++;
+                PersistentSrvTableHits++;
+                touchedCache = false;
+                return persistentCache.MruHandle;
+            }
+        }
 
         if (cache != null)
         {
@@ -556,6 +793,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         EnsureViewScratch(totalSlots);
         int cursor = 0;
         ulong hash = 14695981039346656037UL;
+        bool persistentEligible = persistentCache != null;
         for (int r = 0; r < table.Ranges.Length; r++)
         {
             var range = table.Ranges[r];
@@ -565,6 +803,11 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 Resource? resource = binding.Id == 0 ? null : Get(binding.Id);
                 if (table.Kind == TableKind.Cbv && resource != null)
                     EnsureArenaResourceValidForCurrentFrame(resource);
+                if (persistentEligible && resource != null &&
+                    (resource.ArenaFrame != null || (resource.IsBuffer && resource.Mutable && resource.Map != 0)))
+                {
+                    persistentEligible = false;
+                }
                 var record = new BoundViewRecord(
                     binding.Id,
                     resource?.Version ?? 0,
@@ -591,6 +834,37 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
         ulong handle;
         var keySpan = _viewRecordScratch.AsSpan(0, totalSlots);
+
+        if (persistentEligible && persistentCache!.TryFind(hash, keySpan, out var persistentHit))
+        {
+            cursor = 0;
+            for (int r = 0; r < table.Ranges.Length; r++)
+            {
+                var range = table.Ranges[r];
+                for (int element = 0; element < range.Count; element++)
+                {
+                    TransitionAndValidateBinding(layout, range, _resolvedBindingScratch[cursor], _resolvedResourceScratch[cursor]);
+                    cursor++;
+                }
+            }
+            handle = persistentHit!.Handle;
+            persistentCache.HasMru = true;
+            persistentCache.MruBindingVersion = bindingVer;
+            persistentCache.MruComputeUavVersion = computeUavVer;
+            persistentCache.MruMutationEpoch = _srvUavMutationEpoch;
+            persistentCache.MruStateEpoch = _stateEpoch;
+            persistentCache.MruPassTargetEpoch = _passTargetIdEpoch;
+            persistentCache.MruSubmission = _submitted;
+            persistentCache.MruHandle = handle;
+            persistentCache.MruEntry = persistentHit;
+            DescriptorReuses += totalSlots;
+            TableCacheHits++;
+            PersistentSrvTableHits++;
+            touchedCache = false;
+            touchedPersistentCache = persistentCache;
+            return handle;
+        }
+
         if (cache != null && cache.TryFind(hash, keySpan, out handle))
         {
             cursor = 0;
@@ -613,6 +887,92 @@ internal sealed unsafe partial class D3D12PreviewDevice
             DescriptorReuses += totalSlots;
             TableCacheHits++;
             touchedCache = true;
+            return handle;
+        }
+
+        if (persistentEligible && TryReservePersistentSrvSlots(totalSlots, allowPersistentHeapGrowth, out int localOffset, out int persistentAbsSlot))
+        {
+            ulong pOffset = (ulong)persistentAbsSlot * _viewIncrement;
+            handle = _globalViewHeap.Gpu + pOffset;
+            nuint pCpu = _globalViewHeap.Cpu + (nuint)pOffset;
+            try
+            {
+                cursor = 0;
+                for (int r = 0; r < table.Ranges.Length; r++)
+                {
+                    var range = table.Ranges[r];
+                    for (int element = 0; element < range.Count; element++)
+                    {
+                        WriteBinding(layout, range, _resolvedBindingScratch[cursor], _resolvedResourceScratch[cursor], pCpu);
+                        pCpu += _viewIncrement;
+                        cursor++;
+                    }
+                }
+            }
+            catch
+            {
+                ReturnUnusedPersistentSrvSlots(localOffset, totalSlots);
+                throw;
+            }
+
+            int uniqueResCount = 0;
+            for (int i = 0; i < totalSlots; i++)
+            {
+                var res = _resolvedResourceScratch[i];
+                if (res == null) continue;
+                bool dup = false;
+                for (int j = 0; j < i; j++)
+                {
+                    if (ReferenceEquals(_resolvedResourceScratch[j], res)) { dup = true; break; }
+                }
+                if (!dup) uniqueResCount++;
+            }
+            var referenced = uniqueResCount == 0 ? [] : new Resource[uniqueResCount];
+            if (uniqueResCount > 0)
+            {
+                int w = 0;
+                for (int i = 0; i < totalSlots; i++)
+                {
+                    var res = _resolvedResourceScratch[i];
+                    if (res == null) continue;
+                    bool dup = false;
+                    for (int j = 0; j < w; j++)
+                    {
+                        if (ReferenceEquals(referenced[j], res)) { dup = true; break; }
+                    }
+                    if (!dup) referenced[w++] = res;
+                }
+            }
+
+            var entry = new PersistentSrvEntry
+            {
+                Owner = persistentCache!,
+                Hash = hash,
+                Handle = handle,
+                LocalOffset = localOffset,
+                SlotCount = totalSlots,
+                Records = keySpan.ToArray(),
+                ReferencedResources = referenced
+            };
+            persistentCache!.Insert(entry);
+            for (int i = 0; i < referenced.Length; i++)
+                (referenced[i].PersistentSrvEntries ??= []).Add(entry);
+            PersistentSrvActiveTables++;
+            DescriptorWrites += totalSlots;
+            DescriptorsCreated += totalSlots;
+            TableCacheMisses++;
+            PersistentSrvTableMisses++;
+            persistentCache.HasMru = true;
+            persistentCache.MruBindingVersion = bindingVer;
+            persistentCache.MruComputeUavVersion = computeUavVer;
+            persistentCache.MruMutationEpoch = _srvUavMutationEpoch;
+            persistentCache.MruStateEpoch = _stateEpoch;
+            persistentCache.MruPassTargetEpoch = _passTargetIdEpoch;
+            persistentCache.MruSubmission = _submitted;
+            persistentCache.MruHandle = handle;
+            persistentCache.MruEntry = entry;
+            touchedCache = false;
+            touchedPersistentCache = persistentCache;
             return handle;
         }
 
@@ -680,7 +1040,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
     {
         var frame = Current;
         var pages = frame.Pages ??= new();
-        var list = frame.Commands;
+        var list = frame.ActiveCommands;
 
         ref nint boundRoot = ref (compute ? ref pages.ComputeRoot : ref pages.GraphicsRoot);
         ref bool boundRootDirectIndexed = ref (compute ? ref pages.ComputeRootDirectIndexed : ref pages.GraphicsRootDirectIndexed);
@@ -698,6 +1058,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
         if (rootCbvCount == 0 && rootSrvCount == 0 && tableCount == 0 && !hasPushConstants && !needViews && !needSamplers)
         {
+            FlushBarriers(commitPromotions: true);
             if (boundRoot != layout.Signature)
             {
                 ((delegate* unmanaged[Stdcall]<nint, nint, void>)V(list)[compute ? 29 : 30])(list, layout.Signature);
@@ -740,6 +1101,9 @@ internal sealed unsafe partial class D3D12PreviewDevice
         ulong* resolvedTableHandles = stackalloc ulong[Math.Max(1, tableCount)];
         bool* tableTouchedCache = stackalloc bool[Math.Max(1, tableCount)];
         TableCache[]? caches = _cachePassState && layout.Views > 0 ? GetViewCaches(pages, layout) : null;
+        PersistentSrvTableCache?[]? touchedPersistent = null;
+        ulong viewGenBefore = _globalViewHeap.Generation;
+        bool allowPersistentGrowth = true;
         for (int i = 0; i < tableCount; i++)
         {
             var table = layout.Tables[i];
@@ -750,7 +1114,23 @@ internal sealed unsafe partial class D3D12PreviewDevice
             }
             else
             {
-                resolvedTableHandles[i] = ResolveViewTable(frame, pages, layout, in table, caches?[i], out tableTouchedCache[i]);
+                resolvedTableHandles[i] = ResolveViewTable(
+                    frame, pages, layout, i, in table, caches?[i], allowPersistentGrowth,
+                    out tableTouchedCache[i], out var pCache);
+                if (pCache != null)
+                {
+                    touchedPersistent ??= new PersistentSrvTableCache?[tableCount];
+                    touchedPersistent[i] = pCache;
+                }
+                if (_globalViewHeap.Generation != viewGenBefore)
+                {
+                    viewGenBefore = _globalViewHeap.Generation;
+                    allowPersistentGrowth = false;
+                    if (needViews) ReserveTransientViews(frame, pages, layout.Views);
+                    if (touchedPersistent != null) Array.Clear(touchedPersistent);
+                    i = -1;
+                    continue;
+                }
             }
         }
 
@@ -765,6 +1145,11 @@ internal sealed unsafe partial class D3D12PreviewDevice
         {
             for (int i = 0; i < tableCount; i++)
                 if (tableTouchedCache[i]) caches[i].MruStateEpoch = epochAfterFlush;
+        }
+        if (touchedPersistent != null)
+        {
+            for (int i = 0; i < tableCount; i++)
+                if (touchedPersistent[i] is { } pCache) pCache.MruStateEpoch = epochAfterFlush;
         }
 
         // Bind shader-visible descriptor heaps before SetRootSignature so directly-indexed

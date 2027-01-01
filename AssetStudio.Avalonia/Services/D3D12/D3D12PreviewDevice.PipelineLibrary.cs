@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -29,22 +30,115 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private PipelineLibrary? _pipelineLibrary;
     private bool _pipelineLibraryAttempted;
     private readonly Lock _asyncPsoGate = new();
-    private readonly Dictionary<ShaderContentDigest, Task<bool>> _inFlightAsyncPsos = [];
+    private readonly Dictionary<ShaderContentDigest, AsyncPsoWorkItem> _inFlightAsyncPsos = [];
+    private readonly Queue<AsyncPsoWorkItem> _asyncPsoQueue = new();
+    private readonly List<Task> _activeAsyncPsoWorkers = [];
     private readonly Dictionary<ShaderContentDigest, PendingAsyncPso> _completedAsyncPsos = [];
+    private readonly Lock _psoFailureGate = new();
+    private readonly Dictionary<(ShaderContentDigest Key, long Revision), CachedPsoFailure> _psoFailureCache = [];
+    private long _psoFailureCacheRevision;
+    private long _psoFailureCacheHits;
+    private long _psoFailureCacheStores;
+    private long _syncAwaitedAsyncPsos;
     private int _asyncPsoStopped;
 
     private readonly record struct PendingAsyncPso(nint Pointer, bool WasLibraryHit, double ElapsedMs);
 
+    private readonly record struct CachedPsoFailure(int HResult, string Message);
+
+    private sealed class AsyncPsoWorkItem(
+        nint device,
+        nint rootSignature,
+        PreviewGraphicsPipelineDesc description,
+        AttachmentKey attachments,
+        ShaderContentDigest key,
+        int programId)
+    {
+        internal const int StateQueued = 0;
+        internal const int StateRunningBackground = 1;
+        internal const int StateClaimedSync = 2;
+        internal const int StateCancelled = 3;
+
+        internal readonly nint Device = device;
+        internal readonly nint RootSignature = rootSignature;
+        internal readonly PreviewGraphicsPipelineDesc Description = description;
+        internal readonly AttachmentKey Attachments = attachments;
+        internal readonly ShaderContentDigest Key = key;
+        internal readonly int ProgramId = programId;
+        internal readonly TaskCompletionSource<bool> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int State;
+    }
+
     internal long PipelineLibraryHits { get; private set; }
+    internal long PipelineLibraryLoadFallbacks => Volatile.Read(ref _pipelineLibraryLoadFallbacks);
+    private long _pipelineLibraryLoadFallbacks;
     internal string? PipelineLibraryDiagnostic { get; private set; }
     internal bool PipelineLibraryIsReadOnly => _pipelineLibrary?.IsReadOnly == true;
     internal bool PipelineLibraryActive => _pipelineLibrary != null;
     internal long AsyncPipelineCompilations => Volatile.Read(ref _asyncPipelineCompilations);
     internal long AsyncPipelineDeduplicatedRequests => Volatile.Read(ref _asyncPipelineDeduplicatedRequests);
     internal long AsyncPipelineCacheHits => Volatile.Read(ref _asyncPipelineCacheHits);
+    internal long SyncAwaitedAsyncPsos => Volatile.Read(ref _syncAwaitedAsyncPsos);
+    internal long PsoFailureCacheRevision => Volatile.Read(ref _psoFailureCacheRevision);
+    internal long PsoFailureCacheHits => Volatile.Read(ref _psoFailureCacheHits);
+    internal long PsoFailureCacheStores => Volatile.Read(ref _psoFailureCacheStores);
+    internal Action<ShaderContentDigest>? TestBeforeBackgroundPsoCompile { get; set; }
+    internal bool TestForcePipelineLibraryLoadFailure { get; set; }
+    internal int? TestForcePsoCreationHResult { get; set; }
     private long _asyncPipelineCompilations;
     private long _asyncPipelineDeduplicatedRequests;
     private long _asyncPipelineCacheHits;
+
+    internal long AdvancePsoFailureCacheRevision()
+    {
+        long next = Interlocked.Increment(ref _psoFailureCacheRevision);
+        lock (_psoFailureGate) _psoFailureCache.Clear();
+        return next;
+    }
+
+    private bool IsDeterministicPsoHResult(nint device, int hr)
+    {
+        if (hr >= 0 || _lost || device == 0) return false;
+        uint code = unchecked((uint)hr);
+        if (code is 0x8007000Eu or 0x887A0005u or 0x887A0006u or 0x887A0007u or 0x887A0020u)
+            return false;
+        int removedReason = ((delegate* unmanaged[Stdcall]<nint, int>)V(device)[37])(device);
+        if (removedReason < 0) return false;
+        return code is 0x80070057u or 0x887A0001u or 0x80004001u or 0x80004005u;
+    }
+
+    private void ThrowIfCachedPsoFailure(ShaderContentDigest key)
+    {
+        long rev = Volatile.Read(ref _psoFailureCacheRevision);
+        CachedPsoFailure cached;
+        lock (_psoFailureGate)
+        {
+            if (!_psoFailureCache.TryGetValue((key, rev), out cached)) return;
+        }
+        Interlocked.Increment(ref _psoFailureCacheHits);
+        throw new COMException(cached.Message, cached.HResult);
+    }
+
+    private void RecordDeterministicPsoFailureIfApplicable(nint device, ShaderContentDigest key, int hr, string operation)
+    {
+        if (!IsDeterministicPsoHResult(device, hr)) return;
+        long rev = Volatile.Read(ref _psoFailureCacheRevision);
+        string message = $"D3D12 {operation} failed (0x{hr:X8}).";
+        lock (_psoFailureGate)
+        {
+            if (_psoFailureCache.TryAdd((key, rev), new CachedPsoFailure(hr, message)))
+                Interlocked.Increment(ref _psoFailureCacheStores);
+        }
+    }
+
+    private static int ComputeAsyncPsoWorkerLimit()
+    {
+        int recommended = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+            WorkloadKind.CpuBound,
+            WorkloadPriority.Background,
+            Environment.ProcessorCount);
+        return Math.Max(1, recommended);
+    }
 
     internal bool SupportsPipelineLibrary => (Optional(19, 1, 0).GetValueOrDefault() & 2) != 0;
 
@@ -222,14 +316,26 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private void DrainAsyncPsoPreparations()
     {
         Volatile.Write(ref _asyncPsoStopped, 1);
-        Task[] pending;
+        Task[] workers;
         lock (_asyncPsoGate)
         {
-            pending = _inFlightAsyncPsos.Count == 0 ? [] : [.. _inFlightAsyncPsos.Values];
+            while (_asyncPsoQueue.Count > 0)
+            {
+                var queued = _asyncPsoQueue.Dequeue();
+                if (Interlocked.CompareExchange(ref queued.State, AsyncPsoWorkItem.StateCancelled, AsyncPsoWorkItem.StateQueued) == AsyncPsoWorkItem.StateQueued)
+                {
+                    if (_inFlightAsyncPsos.TryGetValue(queued.Key, out var current) && ReferenceEquals(current, queued))
+                        _inFlightAsyncPsos.Remove(queued.Key);
+                    Release(queued.RootSignature);
+                    Release(queued.Device);
+                    queued.Completion.TrySetResult(false);
+                }
+            }
+            workers = _activeAsyncPsoWorkers.Count == 0 ? [] : [.. _activeAsyncPsoWorkers];
         }
-        if (pending.Length > 0)
+        if (workers.Length > 0)
         {
-            try { Task.WaitAll(pending); }
+            try { Task.WaitAll(workers); }
             catch { /* Faults are observed by callers and never prevent clean teardown. */ }
         }
         lock (_asyncPsoGate)
@@ -238,6 +344,59 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 Release(entry.Pointer);
             _completedAsyncPsos.Clear();
             _inFlightAsyncPsos.Clear();
+            _asyncPsoQueue.Clear();
+            _activeAsyncPsoWorkers.Clear();
+        }
+    }
+
+    private void EnsureAsyncPsoWorkersLocked()
+    {
+        if (Volatile.Read(ref _asyncPsoStopped) != 0 || _asyncPsoQueue.Count == 0) return;
+        for (int i = _activeAsyncPsoWorkers.Count - 1; i >= 0; i--)
+        {
+            if (_activeAsyncPsoWorkers[i].IsCompleted)
+                _activeAsyncPsoWorkers.RemoveAt(i);
+        }
+        int limit = ComputeAsyncPsoWorkerLimit();
+        while (_activeAsyncPsoWorkers.Count < limit && _activeAsyncPsoWorkers.Count < _asyncPsoQueue.Count)
+        {
+            _activeAsyncPsoWorkers.Add(Task.Run(RunAsyncPsoWorkerLoop));
+        }
+    }
+
+    private void RunAsyncPsoWorkerLoop()
+    {
+        while (Volatile.Read(ref _asyncPsoStopped) == 0)
+        {
+            AsyncPsoWorkItem? item = null;
+            lock (_asyncPsoGate)
+            {
+                while (_asyncPsoQueue.Count > 0)
+                {
+                    var candidate = _asyncPsoQueue.Dequeue();
+                    if (Interlocked.CompareExchange(ref candidate.State, AsyncPsoWorkItem.StateRunningBackground, AsyncPsoWorkItem.StateQueued) == AsyncPsoWorkItem.StateQueued)
+                    {
+                        item = candidate;
+                        break;
+                    }
+                }
+                if (item == null) return;
+            }
+            ExecuteAsyncPsoWorkItem(item);
+        }
+    }
+
+    private void ExecuteAsyncPsoWorkItem(AsyncPsoWorkItem item)
+    {
+        try
+        {
+            var library = Volatile.Read(ref _pipelineLibrary);
+            bool ok = CompileGraphicsPsoBackground(item, library);
+            item.Completion.TrySetResult(ok);
+        }
+        catch (Exception ex)
+        {
+            item.Completion.TrySetException(ex);
         }
     }
 
@@ -252,13 +411,13 @@ internal sealed unsafe partial class D3D12PreviewDevice
         PreviewGraphicsPipelineDesc desc;
         nint rootSignature;
         ShaderContentDigest key;
-        PipelineLibrary? library;
         nint nativeDevice;
 
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_lost) throw Invalidated();
+            if (Volatile.Read(ref _asyncPsoStopped) != 0) return Task.FromResult(false);
             if (!_graphicsPrograms.TryGetValue(pipeline.Id, out var program))
                 throw new InvalidOperationException("Invalid or retired Direct3D 12 graphics pipeline.");
 
@@ -269,6 +428,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
             }
 
             key = GraphicsKey(program.Description, program.Layout.SignatureDigest, attachments);
+            ThrowIfCachedPsoFailure(key);
             if (TryReferenceState(key, out var existing))
             {
                 program.Variants[attachments] = existing;
@@ -279,7 +439,6 @@ internal sealed unsafe partial class D3D12PreviewDevice
             EnsurePipelineLibrary();
             desc = program.Description;
             rootSignature = program.Layout.Signature;
-            library = _pipelineLibrary;
             nativeDevice = _device;
 
             PendingAsyncPso adopted = default;
@@ -287,13 +446,16 @@ internal sealed unsafe partial class D3D12PreviewDevice
             Task<bool>? returnTask = null;
             lock (_asyncPsoGate)
             {
+                if (Volatile.Read(ref _asyncPsoStopped) != 0)
+                    return Task.FromResult(false);
                 if (_completedAsyncPsos.Remove(key, out adopted))
                 {
                     hasAdopted = true;
                 }
-                else if (_inFlightAsyncPsos.TryGetValue(key, out var existingTask))
+                else if (_inFlightAsyncPsos.TryGetValue(key, out var existingItem))
                 {
                     Interlocked.Increment(ref _asyncPipelineDeduplicatedRequests);
+                    var existingTask = existingItem.Completion.Task;
                     returnTask = cancellationToken.CanBeCanceled ? existingTask.WaitAsync(cancellationToken) : existingTask;
                 }
                 else
@@ -302,9 +464,11 @@ internal sealed unsafe partial class D3D12PreviewDevice
                     ((delegate* unmanaged[Stdcall]<nint, uint>)V(nativeDevice)[1])(nativeDevice);
                     ((delegate* unmanaged[Stdcall]<nint, uint>)V(rootSignature)[1])(rootSignature);
 
-                    var task = Task.Run(() => CompileGraphicsPsoBackground(
-                        nativeDevice, rootSignature, library, desc, attachments, key, pipeline.Id));
-                    _inFlightAsyncPsos[key] = task;
+                    var item = new AsyncPsoWorkItem(nativeDevice, rootSignature, desc, attachments, key, pipeline.Id);
+                    _inFlightAsyncPsos[key] = item;
+                    _asyncPsoQueue.Enqueue(item);
+                    EnsureAsyncPsoWorkersLocked();
+                    var task = item.Completion.Task;
                     returnTask = cancellationToken.CanBeCanceled ? task.WaitAsync(cancellationToken) : task;
                 }
             }
@@ -347,6 +511,100 @@ internal sealed unsafe partial class D3D12PreviewDevice
         return true;
     }
 
+    private bool TryResolveInFlightAsyncPsoLocked(
+        GraphicsProgram program,
+        AttachmentKey attachments,
+        ShaderContentDigest key,
+        out NativePso? resolved,
+        out AsyncPsoWorkItem? claimedSyncItem)
+    {
+        resolved = null;
+        claimedSyncItem = null;
+        PendingAsyncPso ready = default;
+        bool hasReady = false;
+        AsyncPsoWorkItem? runningItem = null;
+
+        lock (_asyncPsoGate)
+        {
+            if (_completedAsyncPsos.Remove(key, out ready))
+            {
+                hasReady = true;
+            }
+            else if (_inFlightAsyncPsos.TryGetValue(key, out var item))
+            {
+                if (Interlocked.CompareExchange(ref item.State, AsyncPsoWorkItem.StateClaimedSync, AsyncPsoWorkItem.StateQueued) == AsyncPsoWorkItem.StateQueued)
+                {
+                    // Claim before a background worker pops it to avoid head-of-line delay while still deduplicating.
+                    Release(item.RootSignature);
+                    Release(item.Device);
+                    claimedSyncItem = item;
+                }
+                else
+                {
+                    runningItem = item;
+                }
+            }
+        }
+
+        if (hasReady)
+        {
+            AdoptPendingAsyncPsoLocked(program, attachments, key, ready);
+            if (program.Variants.TryGetValue(attachments, out var adoptedState))
+            {
+                resolved = adoptedState;
+                return true;
+            }
+            return false;
+        }
+
+        if (runningItem != null)
+        {
+            Interlocked.Increment(ref _asyncPipelineDeduplicatedRequests);
+            Interlocked.Increment(ref _syncAwaitedAsyncPsos);
+            try
+            {
+                _ = runningItem.Completion.Task.GetAwaiter().GetResult();
+            }
+            catch
+            {
+                ThrowIfCachedPsoFailure(key);
+                throw;
+            }
+
+            if (program.Variants.TryGetValue(attachments, out var variantState))
+            {
+                PipelineHits++;
+                resolved = variantState;
+                return true;
+            }
+            if (TryAdoptCompletedAsyncPsoLocked(program, attachments, key) &&
+                program.Variants.TryGetValue(attachments, out var adoptedAfterWait))
+            {
+                resolved = adoptedAfterWait;
+                return true;
+            }
+            if (TryReferenceState(key, out var existingState))
+            {
+                program.Variants.Add(attachments, existingState);
+                resolved = existingState;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void CompleteClaimedSyncAsyncPso(AsyncPsoWorkItem item, Exception? error)
+    {
+        lock (_asyncPsoGate)
+        {
+            if (_inFlightAsyncPsos.TryGetValue(item.Key, out var current) && ReferenceEquals(current, item))
+                _inFlightAsyncPsos.Remove(item.Key);
+        }
+        if (error != null) item.Completion.TrySetException(error);
+        else item.Completion.TrySetResult(true);
+    }
+
     private void AdoptPendingAsyncPsoLocked(GraphicsProgram program, AttachmentKey attachments, ShaderContentDigest key, PendingAsyncPso ready)
     {
         try
@@ -378,21 +636,23 @@ internal sealed unsafe partial class D3D12PreviewDevice
         }
     }
 
-    private bool CompileGraphicsPsoBackground(
-        nint device,
-        nint rootSignature,
-        PipelineLibrary? library,
-        PreviewGraphicsPipelineDesc desc,
-        AttachmentKey attachments,
-        ShaderContentDigest key,
-        int programId)
+    private bool CompileGraphicsPsoBackground(AsyncPsoWorkItem item, PipelineLibrary? library)
     {
+        nint device = item.Device;
+        nint rootSignature = item.RootSignature;
+        var desc = item.Description;
+        var attachments = item.Attachments;
+        var key = item.Key;
+        int programId = item.ProgramId;
         nint compiled = 0;
         bool wasLibraryHit = false;
         double elapsedMs = 0;
         try
         {
             if (Volatile.Read(ref _asyncPsoStopped) != 0) return false;
+            TestBeforeBackgroundPsoCompile?.Invoke(key);
+            if (Volatile.Read(ref _asyncPsoStopped) != 0) return false;
+            ThrowIfCachedPsoFailure(key);
 
             var vs = desc.NativeVertex?.Bytecode ?? desc.Vertex.Bytecode;
             var ps = desc.NativeFragment?.Bytecode ?? desc.Fragment?.Bytecode;
@@ -444,7 +704,10 @@ internal sealed unsafe partial class D3D12PreviewDevice
                             hr = ((delegate* unmanaged[Stdcall]<nint, void*, Guid*, nint*, int>)V(device)[10])
                                 (device, &native, &iid, &compiled);
                             cached = false;
+                            Interlocked.Increment(ref _pipelineLibraryLoadFallbacks);
                         }
+                        if (hr < 0)
+                            RecordDeterministicPsoFailureIfApplicable(device, key, hr, $"CreateGraphicsPipelineState {key}");
                         Check(hr, $"Async CreateGraphicsPipelineState {key}");
                     }
                     wasLibraryHit = cached;
@@ -508,7 +771,8 @@ internal sealed unsafe partial class D3D12PreviewDevice
             {
                 // Atomically publish completed PSO and clear in-flight entry under one lock so
                 // concurrent callers never observe a gap between _completedAsyncPsos and _inFlightAsyncPsos.
-                _inFlightAsyncPsos.Remove(key);
+                if (_inFlightAsyncPsos.TryGetValue(key, out var current) && ReferenceEquals(current, item))
+                    _inFlightAsyncPsos.Remove(key);
                 if (Volatile.Read(ref _asyncPsoStopped) != 0 || _completedAsyncPsos.ContainsKey(key))
                 {
                     Release(compiled);
@@ -525,7 +789,8 @@ internal sealed unsafe partial class D3D12PreviewDevice
             if (compiled != 0) Release(compiled);
             lock (_asyncPsoGate)
             {
-                _inFlightAsyncPsos.Remove(key);
+                if (_inFlightAsyncPsos.TryGetValue(key, out var current) && ReferenceEquals(current, item))
+                    _inFlightAsyncPsos.Remove(key);
             }
             Release(rootSignature);
             Release(device);

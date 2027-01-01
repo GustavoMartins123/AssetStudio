@@ -10,7 +10,12 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private sealed class Frame
     {
         internal int SlotIndex;
-        internal nint Allocator, Commands;
+        internal nint Allocator, Commands, Commands7;
+        internal nint ActiveCommands, ActiveEnhancedCommands;
+        internal readonly List<(nint Commands, nint Commands7)> ContinuationLists = [];
+        internal int ContinuationCursor;
+        internal readonly List<nint> SubmittedLists = [];
+        internal int ParallelLanesUsed;
         internal ulong Fence;
         internal ulong ComputeFence;
         internal readonly List<nint> Retired = [];
@@ -41,7 +46,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private bool _unsignaled;
     private Exception? _generationError;
     private Frame Current => _recording ?? BeginRecording();
-    private nint List => Current.Commands;
+    private nint List => Current.ActiveCommands;
     internal GpuFrameProfiler? ActiveProfiler { get; set; }
     internal ulong LastSubmission => _submitted;
     internal Guid Generation { get; } = Guid.NewGuid();
@@ -74,10 +79,10 @@ internal sealed unsafe partial class D3D12PreviewDevice
         if (_lost) throw Invalidated();
         var frame = _frames[_cursor] ??= new Frame { SlotIndex = _cursor };
         frame.SlotIndex = _cursor;
-        Wait(frame.Fence);
+        Wait(frame.Fence, D3D12CpuWaitReason.FrameSlotReuse);
         if (frame.ComputeFence != 0)
         {
-            WaitComputeFenceOnCpu(frame.ComputeFence);
+            WaitComputeFenceOnCpu(frame.ComputeFence, D3D12CpuWaitReason.FrameSlotComputeReuse);
             frame.ComputeFence = 0;
         }
         Reclaim(frame);
@@ -103,6 +108,12 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 Check(((delegate* unmanaged[Stdcall]<nint, nint, nint, int>)V(frame.Commands)[10])
                     (frame.Commands, frame.Allocator, 0), "CommandList.Reset");
             }
+            frame.ActiveCommands = frame.Commands;
+            frame.ActiveEnhancedCommands = frame.Commands7;
+            frame.ContinuationCursor = 0;
+            frame.SubmittedLists.Clear();
+            frame.ParallelLanesUsed = 0;
+            _framePeakParallelWorkers = 0;
             frame.Page = 0;
             frame.CbPadOffset = 0;
             frame.CbPadCache?.Clear();
@@ -155,12 +166,12 @@ internal sealed unsafe partial class D3D12PreviewDevice
         return value;
     }
 
-    private void Wait(ulong value)
+    private void Wait(ulong value, D3D12CpuWaitReason reason = D3D12CpuWaitReason.Unspecified)
     {
         try
         {
             if (value != 0) _beforeOperation?.Invoke(Operation.Wait);
-            WaitForCompletion(value);
+            WaitForCompletion(value, reason);
             if (_messages != 0 && value != 0 && !_lost) ValidateMessages();
         }
         catch (Exception error)
@@ -170,15 +181,31 @@ internal sealed unsafe partial class D3D12PreviewDevice
         }
     }
 
-    private void WaitForCompletion(ulong value)
+    private void WaitForCompletion(ulong value, D3D12CpuWaitReason reason = D3D12CpuWaitReason.Unspecified)
     {
-        if (value == 0 || CompletedValue() >= value) return;
+        if (value == 0) return;
+        ulong completedBefore = CompletedValue();
+        if (completedBefore >= value) return;
         long start = Stopwatch.GetTimestamp();
         Check(((delegate* unmanaged[Stdcall]<nint, ulong, nint, int>)V(_fence)[9])
             (_fence, value, _completed.SafeWaitHandle.DangerousGetHandle()), "SetEventOnCompletion");
         _completed.WaitOne();
-        if (CompletedValue() < value) throw new InvalidOperationException("D3D12 fence completion was not observed.");
-        if (ActiveProfiler != null) ActiveProfiler.WaitMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        ulong completedAfter;
+        try
+        {
+            completedAfter = CompletedValue();
+        }
+        catch
+        {
+            double failedElapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            RecordCpuWaitEvent(D3D12CpuWaitQueue.Direct, reason, value, completedBefore, completedBefore, failedElapsedMs, start, deviceRemoved: true);
+            if (ActiveProfiler != null) ActiveProfiler.WaitMilliseconds += failedElapsedMs;
+            throw;
+        }
+        double elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        RecordCpuWaitEvent(D3D12CpuWaitQueue.Direct, reason, value, completedBefore, completedAfter, elapsedMs, start, deviceRemoved: false);
+        if (ActiveProfiler != null) ActiveProfiler.WaitMilliseconds += elapsedMs;
+        if (completedAfter < value) throw new InvalidOperationException("D3D12 fence completion was not observed.");
     }
 
     private int Signal(ulong value) =>
@@ -190,7 +217,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         if (_lost) throw Invalidated();
         if (_recording == null) return _submitted;
         Frame frame = _recording;
-        nint commands = frame.Commands;
+        nint commands = frame.ActiveCommands;
         try
         {
             ulong next = checked(_submitted + 1);
@@ -202,7 +229,20 @@ internal sealed unsafe partial class D3D12PreviewDevice
             SyncCopyQueueToDirect();
             SyncAsyncComputeToDirectBeforeExecute();
             _beforeOperation?.Invoke(Operation.Execute);
-            ((delegate* unmanaged[Stdcall]<nint, int, nint*, void>)V(_queue)[10])(_queue, 1, &commands);
+            if (frame.SubmittedLists.Count == 0)
+            {
+                ((delegate* unmanaged[Stdcall]<nint, int, nint*, void>)V(_queue)[10])(_queue, 1, &commands);
+            }
+            else
+            {
+                frame.SubmittedLists.Add(commands);
+                var span = CollectionsMarshal.AsSpan(frame.SubmittedLists);
+                fixed (nint* execLists = span)
+                {
+                    ((delegate* unmanaged[Stdcall]<nint, int, nint*, void>)V(_queue)[10])(_queue, span.Length, execLists);
+                }
+                frame.SubmittedLists.Clear();
+            }
             _unsignaled = true;
             _beforeOperation?.Invoke(Operation.Signal);
             Check(Signal(next), "DIRECT.Signal");
@@ -217,52 +257,69 @@ internal sealed unsafe partial class D3D12PreviewDevice
         catch (Exception error) { InvalidateQueue(error); throw; }
     }
 
-    private ulong SubmitWithParallelWorkerLanes(Frame frame, int workerCount)
+    private void OpenContinuationPrimaryCommandList(Frame frame)
+    {
+        int index = frame.ContinuationCursor++;
+        if (index < frame.ContinuationLists.Count)
+        {
+            var entry = frame.ContinuationLists[index];
+            Check(((delegate* unmanaged[Stdcall]<nint, nint, nint, int>)V(entry.Commands)[10])
+                (entry.Commands, frame.Allocator, 0), "ContinuationCommandList.Reset");
+            frame.ActiveCommands = entry.Commands;
+            frame.ActiveEnhancedCommands = entry.Commands7;
+            return;
+        }
+
+        Guid listId = new("5b160d0f-ac1b-4185-8ba8-b3ae42a5a455");
+        nint commands = 0;
+        Check(((delegate* unmanaged[Stdcall]<nint, uint, int, nint, nint, Guid*, nint*, int>)V(_device)[12])
+            (_device, 0, 0, frame.Allocator, 0, &listId, &commands), "CreateCommandList(Continuation)");
+        try
+        {
+            Name(commands, $"AssetStudio DIRECT {frame.SlotIndex} Cont {index}");
+            frame.ContinuationLists.Add((commands, 0));
+            frame.ActiveCommands = commands;
+            frame.ActiveEnhancedCommands = 0;
+        }
+        catch
+        {
+            Release(commands);
+            throw;
+        }
+    }
+
+    private void CommitParallelWorkerLanesDeferred(Frame frame, int laneStart, int workerCount)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_lost) throw Invalidated();
-        nint primary = frame.Commands;
+        nint previousPrimary = frame.ActiveCommands;
         try
         {
-            ulong next = checked(_submitted + 1);
-            FlushBarriers(commitPromotions: false);
-            OnSubmittedDescriptors();
+            FlushQueuedBarriers();
             ValidateMessages();
             _beforeOperation?.Invoke(Operation.Close);
-            Check(((delegate* unmanaged[Stdcall]<nint, int>)V(primary)[9])(primary), "CommandList.Close");
-            SyncCopyQueueToDirect();
-            SyncAsyncComputeToDirectBeforeExecute();
-            int totalLists = checked(1 + workerCount);
-            nint[]? rented = totalLists > 64 ? System.Buffers.ArrayPool<nint>.Shared.Rent(totalLists) : null;
-            try
+            Check(((delegate* unmanaged[Stdcall]<nint, int>)V(previousPrimary)[9])(previousPrimary), "CommandList.Close(ParallelSegment)");
+            frame.SubmittedLists.Add(previousPrimary);
+            for (int i = 0; i < workerCount; i++)
+                frame.SubmittedLists.Add(frame.ParallelLanes[laneStart + i].Commands);
+            frame.ParallelLanesUsed = checked(laneStart + workerCount);
+
+            OpenContinuationPrimaryCommandList(frame);
+            InvalidateStateCache();
+            if (frame.Pages is { } pages)
             {
-                nint* stackLists = stackalloc nint[totalLists <= 64 ? totalLists : 1];
-                fixed (nint* rentedPtr = rented)
-                {
-                    nint* execLists = rented != null ? rentedPtr : stackLists;
-                    execLists[0] = primary;
-                    for (int i = 0; i < workerCount; i++)
-                        execLists[i + 1] = frame.ParallelLanes[i].Commands;
-                    _beforeOperation?.Invoke(Operation.Execute);
-                    ((delegate* unmanaged[Stdcall]<nint, int, nint*, void>)V(_queue)[10])(_queue, totalLists, execLists);
-                }
+                pages.GraphicsRoot = pages.ComputeRoot = pages.Pipeline = 0;
+                pages.GraphicsRootDirectIndexed = pages.ComputeRootDirectIndexed = false;
+                pages.BoundViews = pages.BoundSamplers = 0;
+                pages.BoundGraphicsRootMask = pages.BoundComputeRootMask = 0;
+                pages.HasBoundGraphicsPush = pages.HasBoundComputePush = false;
             }
-            finally
-            {
-                if (rented != null) System.Buffers.ArrayPool<nint>.Shared.Return(rented);
-            }
-            _unsignaled = true;
-            _beforeOperation?.Invoke(Operation.Signal);
-            Check(Signal(next), "DIRECT.Signal(Parallel)");
-            _unsignaled = false;
-            _submitted = frame.Fence = next;
-            if (PoolDynamicBuffers || TrimUploadPages) CompleteUploadRecording(frame);
-            if (TrimUploadPages) ReturnedUploadBytes += TrimCopyStagingPages().ReclaimedBytes;
-            _recording = null;
-            _cursor = (_cursor + 1) % _frames.Length;
-            return next;
         }
-        catch (Exception error) { InvalidateQueue(error); throw; }
+        catch (Exception error)
+        {
+            InvalidateQueue(error);
+            throw;
+        }
     }
 
     public void Flush() => Submit();
@@ -340,7 +397,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
             }
             if (pendingTrimCompute > 0)
             {
-                WaitComputeFenceOnCpu(pendingTrimCompute);
+                WaitComputeFenceOnCpu(pendingTrimCompute, D3D12CpuWaitReason.TrimMemoryComputeDrain);
                 computeCompleted = ComputeCompletedValue();
                 foreach (var frame in _frames)
                 {
@@ -367,10 +424,11 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 _submitted = next;
                 _unsignaled = false;
             }
-            WaitForCompletion(_submitted);
+            WaitForCompletion(_submitted, D3D12CpuWaitReason.DeviceDrain);
         }
-        catch (COMException) when (_device != 0 && ((delegate* unmanaged[Stdcall]<nint, int>)V(_device)[37])(_device) < 0)
+        catch (COMException ex) when (_device != 0 && ((delegate* unmanaged[Stdcall]<nint, int>)V(_device)[37])(_device) is int removedReason && removedReason < 0)
         {
+            RecordRemoval(ex, removedReason);
             _lost = true;
         }
     }
@@ -429,6 +487,17 @@ internal sealed unsafe partial class D3D12PreviewDevice
                     frame.CbPadOffset = 0;
                 }
                 ReleaseParallelLanes(frame);
+                frame.SubmittedLists.Clear();
+                for (int ci = 0; ci < frame.ContinuationLists.Count; ci++)
+                {
+                    Release(frame.ContinuationLists[ci].Commands7);
+                    Release(frame.ContinuationLists[ci].Commands);
+                }
+                frame.ContinuationLists.Clear();
+                Release(frame.Commands7);
+                frame.Commands7 = 0;
+                frame.ActiveCommands = 0;
+                frame.ActiveEnhancedCommands = 0;
                 Release(frame.Commands);
                 Release(frame.Allocator);
                 DestroyPages(frame.Pages);

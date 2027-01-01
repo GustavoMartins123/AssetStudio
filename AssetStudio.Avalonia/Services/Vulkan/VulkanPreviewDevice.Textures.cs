@@ -774,6 +774,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
             WaitForCompute();
         }
 
+        if (tex.PendingTransferQueueAcquire)
+        {
+            FlushPendingTransferQueueAcquireForTexture(tex);
+        }
         MaterializePendingClear(tex);
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
@@ -862,6 +866,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
                 bool useMipPrePassTransfer = tex.LastUsedInBatchSeq == 0UL &&
                     !tex.PendingTransferQueueAcquire &&
+                    !_batch.IsOpen &&
+                    tex.ArrayLayers == 1 &&
                     (tex.Desc.Usage & (PreviewTextureUsage.RenderTarget | PreviewTextureUsage.DepthStencil)) == 0 &&
                     _context.HasDedicatedTransferQueue &&
                     _context.UsesTimelineSync &&
@@ -943,6 +949,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
             int preparedByteCount = GetPreparedByteCount2D(tex.Format, tightSpan, w, h);
             bool useTexPrePassTransfer = tex.LastUsedInBatchSeq == 0UL &&
                 !tex.PendingTransferQueueAcquire &&
+                !_batch.IsOpen &&
+                tex.ArrayLayers == 1 &&
                 (tex.Desc.Usage & (PreviewTextureUsage.RenderTarget | PreviewTextureUsage.DepthStencil)) == 0 &&
                 _context.HasDedicatedTransferQueue &&
                 _context.UsesTimelineSync &&

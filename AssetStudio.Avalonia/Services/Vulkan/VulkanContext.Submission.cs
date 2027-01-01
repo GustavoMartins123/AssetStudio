@@ -367,7 +367,7 @@ internal sealed unsafe partial class VulkanContext
                 SType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                 Semaphore = _transferTimelineSemaphore,
                 Value = signalVal,
-                StageMask = VK_PIPELINE_STAGE_2_COPY_BIT
+                StageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
             };
             var submit2 = new VkSubmitInfo2
             {

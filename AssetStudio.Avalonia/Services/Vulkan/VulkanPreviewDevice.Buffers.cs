@@ -841,13 +841,27 @@ internal sealed unsafe partial class VulkanPreviewDevice
         return (nint)res.MappedPtr;
     }
 
-    public void UnmapDynamicBuffer(GpuBufferHandle buffer)
+    public void UnmapDynamicBuffer(GpuBufferHandle buffer) =>
+        UnmapDynamicBufferCore(buffer, writtenBytes: -1);
+
+    public void UnmapDynamicBuffer(GpuBufferHandle buffer, int writtenBytes) =>
+        UnmapDynamicBufferCore(buffer, writtenBytes);
+
+    private void UnmapDynamicBufferCore(GpuBufferHandle buffer, int writtenBytes)
     {
         var res = _resources.GetBuffer(buffer);
         res.PeakRecentUsedBytes = (long)res.AllocatedSize;
         res.ConsecutiveUndersizedUpdates = 0;
         res.WasMappedDirectly = true;
         _resources.ShrinkCandidateBuffers.Remove(res);
+        int maxBytes = res.ByteSize > 0
+            ? (int)Math.Min(res.ByteSize, int.MaxValue)
+            : (int)Math.Min(res.AllocatedSize, (ulong)int.MaxValue);
+        int recorded = writtenBytes >= 0 ? Math.Min(writtenBytes, maxBytes) : maxBytes;
+        if (recorded > 0)
+        {
+            ActiveProfiler?.RecordUpload(recorded);
+        }
     }
 
     public GpuBufferHandle CreateGpuWritableConstantBuffer(int byteSize)

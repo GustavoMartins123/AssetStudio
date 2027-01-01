@@ -13,12 +13,15 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
     private readonly record struct RetiredBindlessSlot(uint Slot, ulong RetiredAtSubmission, ulong RetiredAtComputeSubmission = 0);
 
+    private readonly record struct RetiredPersistentSrvRange(int LocalOffset, int SlotCount, ulong RetiredAtSubmission, ulong RetiredAtComputeSubmission = 0);
+
     private sealed class GlobalViewHeapState
     {
         public nint Pointer;
         public nuint Cpu;
         public ulong Gpu, Generation;
         public int PersistentCapacity, PersistentHighWater;
+        public int CachedSrvCapacity;
         public int TransientSliceCapacity;
         public int TotalCapacity;
     }
@@ -61,12 +64,16 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private readonly Queue<RetiredBindlessSlot> _retiredBindlessSamplers = new();
     private readonly Stack<uint> _readyBindlessSamplers = new();
     private readonly Dictionary<int, uint> _bindlessSamplerSlotById = [];
+    private FreeRanges? _persistentSrvRanges;
+    private readonly Queue<RetiredPersistentSrvRange> _retiredPersistentSrvRanges = new();
+    private const int InitialPersistentSrvCapacity = 4096;
 
     private int _viewHeapLimit = 1_000_000;
     private int _samplerHeapLimit = 2048;
     private uint _viewIncrement, _samplerIncrement;
 
     internal bool BindlessEnabled { get; private set; }
+    internal bool PersistentSrvTablesEnabled { get; private set; }
     internal int MaxBindlessTextureCapacity { get; private set; }
     internal int InitialBindlessViewCapacity { get; set; } = 1024;
     internal int InitialBindlessSamplerCapacity { get; set; } = 64;
@@ -77,6 +84,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
     internal int BindlessActiveSamplerSlots => _bindlessSamplerSlotById.Count;
     internal int BindlessViewCapacity => _globalViewHeap.PersistentCapacity;
     internal int BindlessSamplerCapacity => _globalSamplerHeap.PersistentCapacity;
+    internal int PersistentSrvCapacity => _globalViewHeap.CachedSrvCapacity;
     internal int GlobalViewHeapCapacity => _globalViewHeap.TotalCapacity;
 
     internal static bool SelectBindless(string? setting, bool hardwareSupported) => setting switch
@@ -210,25 +218,28 @@ internal sealed unsafe partial class D3D12PreviewDevice
             _bindlessSamplerGenerations[i] = 1u;
     }
 
-    private void EnsureGlobalViewHeap(int minTransientPerFrame = 4096)
+    private void EnsureGlobalViewHeap(int minTransientPerFrame = 4096, int minCachedSrv = 0)
     {
         if (_globalViewHeap.Pointer != 0) return;
         EnsureDescriptorIncrements();
         int requestedPersistent = Math.Max(2, InitialBindlessViewCapacity);
         int persistentCap = BindlessEnabled ? Math.Min(requestedPersistent, Math.Max(2, _viewHeapLimit / 4)) : 0;
         int sliceCount = TotalViewHeapSlices;
-        int maxTransientSlice = (_viewHeapLimit - persistentCap) / sliceCount;
+        int desiredCachedSrv = PersistentSrvTablesEnabled ? Math.Max(InitialPersistentSrvCapacity, minCachedSrv) : 0;
+        int maxCachedSrv = Math.Max(0, _viewHeapLimit - persistentCap - sliceCount * Math.Max(4096, minTransientPerFrame));
+        int cachedSrvCap = Math.Min(desiredCachedSrv, maxCachedSrv);
+        int maxTransientSlice = (_viewHeapLimit - persistentCap - cachedSrvCap) / sliceCount;
         if (minTransientPerFrame > maxTransientSlice)
             throw new NotSupportedException($"A descriptor table needs {minTransientPerFrame} entries, above the device limit {_viewHeapLimit}.");
         int transientSlice = Math.Min(maxTransientSlice, Math.Max(4096, minTransientPerFrame));
-        AllocateGlobalViewHeap(persistentCap, transientSlice, isGrowth: false);
+        AllocateGlobalViewHeap(persistentCap, cachedSrvCap, transientSlice, isGrowth: false);
     }
 
-    private void AllocateGlobalViewHeap(int persistentCap, int transientSlice, bool isGrowth)
+    private void AllocateGlobalViewHeap(int persistentCap, int cachedSrvCap, int transientSlice, bool isGrowth)
     {
         EnsureDescriptorIncrements();
         int sliceCount = TotalViewHeapSlices;
-        int totalCapacity = checked(persistentCap + sliceCount * transientSlice);
+        int totalCapacity = checked(persistentCap + cachedSrvCap + sliceCount * transientSlice);
         if (totalCapacity > _viewHeapLimit)
             throw new NotSupportedException($"Descriptor heap request {totalCapacity} exceeds hardware limit {_viewHeapLimit}.");
 
@@ -245,15 +256,19 @@ internal sealed unsafe partial class D3D12PreviewDevice
                     (_device, checked((uint)_globalViewHeap.PersistentHighWater), nextCpu, _bindlessShadowViews.Cpu, 0);
             }
             if (_globalViewHeap.Pointer != 0 && _computeQueue != 0 && _computeSubmitted > ComputeCompletedValue())
-                WaitComputeFenceOnCpu(_computeSubmitted);
+                WaitComputeFenceOnCpu(_computeSubmitted, D3D12CpuWaitReason.BindlessHeapGrowthComputeDrain);
             Retire(_globalViewHeap.Pointer);
             _globalViewHeap.Pointer = next;
             _globalViewHeap.Cpu = nextCpu;
             _globalViewHeap.Gpu = nextGpu;
             _globalViewHeap.PersistentCapacity = persistentCap;
+            _globalViewHeap.CachedSrvCapacity = cachedSrvCap;
             _globalViewHeap.TransientSliceCapacity = transientSlice;
             _globalViewHeap.TotalCapacity = totalCapacity;
             _globalViewHeap.Generation++;
+            _persistentSrvRanges = cachedSrvCap > 0 ? new FreeRanges(cachedSrvCap) : null;
+            _retiredPersistentSrvRanges.Clear();
+            ResetAllPersistentSrvTableCaches(_globalViewHeap.Generation);
             foreach (var f in _frames)
             {
                 if (f?.Pages is { } p)
@@ -307,7 +322,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
                     (_device, checked((uint)_globalSamplerHeap.PersistentHighWater), nextCpu, _bindlessShadowSamplers.Cpu, 1);
             }
             if (_globalSamplerHeap.Pointer != 0 && _computeQueue != 0 && _computeSubmitted > ComputeCompletedValue())
-                WaitComputeFenceOnCpu(_computeSubmitted);
+                WaitComputeFenceOnCpu(_computeSubmitted, D3D12CpuWaitReason.BindlessHeapGrowthComputeDrain);
             Retire(_globalSamplerHeap.Pointer);
             _globalSamplerHeap.Pointer = next;
             _globalSamplerHeap.Cpu = nextCpu;
@@ -334,13 +349,20 @@ internal sealed unsafe partial class D3D12PreviewDevice
         if (_globalViewHeap.TransientSliceCapacity - pages.TransientUsed >= count) return false;
 
         int sliceCount = TotalViewHeapSlices;
-        int maxSlice = (_viewHeapLimit - _globalViewHeap.PersistentCapacity) / sliceCount;
+        int cachedSrvCap = _globalViewHeap.CachedSrvCapacity;
+        int maxSlice = (_viewHeapLimit - _globalViewHeap.PersistentCapacity - cachedSrvCap) / sliceCount;
+        if (count > maxSlice && cachedSrvCap > 0)
+        {
+            int maxCached = Math.Max(0, _viewHeapLimit - _globalViewHeap.PersistentCapacity - sliceCount * count);
+            cachedSrvCap = Math.Min(cachedSrvCap, maxCached);
+            maxSlice = (_viewHeapLimit - _globalViewHeap.PersistentCapacity - cachedSrvCap) / sliceCount;
+        }
         if (count > maxSlice)
             throw new NotSupportedException($"A descriptor table needs {count} entries, above the device limit {_viewHeapLimit}.");
 
         long desired = Math.Max((long)_globalViewHeap.TransientSliceCapacity * 2, (long)pages.TransientUsed + count);
         int nextSlice = (int)Math.Min(maxSlice, Math.Max(count, desired));
-        AllocateGlobalViewHeap(_globalViewHeap.PersistentCapacity, nextSlice, isGrowth: true);
+        AllocateGlobalViewHeap(_globalViewHeap.PersistentCapacity, cachedSrvCap, nextSlice, isGrowth: true);
         return true;
     }
 
@@ -350,24 +372,119 @@ internal sealed unsafe partial class D3D12PreviewDevice
         if (_globalViewHeap.TransientSliceCapacity - computeFrame.TransientUsed >= count) return;
 
         int sliceCount = TotalViewHeapSlices;
-        int maxSlice = (_viewHeapLimit - _globalViewHeap.PersistentCapacity) / sliceCount;
+        int cachedSrvCap = _globalViewHeap.CachedSrvCapacity;
+        int maxSlice = (_viewHeapLimit - _globalViewHeap.PersistentCapacity - cachedSrvCap) / sliceCount;
+        if (count > maxSlice && cachedSrvCap > 0)
+        {
+            int maxCached = Math.Max(0, _viewHeapLimit - _globalViewHeap.PersistentCapacity - sliceCount * count);
+            cachedSrvCap = Math.Min(cachedSrvCap, maxCached);
+            maxSlice = (_viewHeapLimit - _globalViewHeap.PersistentCapacity - cachedSrvCap) / sliceCount;
+        }
         if (count > maxSlice)
             throw new NotSupportedException($"A compute descriptor table needs {count} entries, above the device limit {_viewHeapLimit}.");
 
         long desired = Math.Max((long)_globalViewHeap.TransientSliceCapacity * 2, (long)computeFrame.TransientUsed + count);
         int nextSlice = (int)Math.Min(maxSlice, Math.Max(count, desired));
-        AllocateGlobalViewHeap(_globalViewHeap.PersistentCapacity, nextSlice, isGrowth: true);
+        AllocateGlobalViewHeap(_globalViewHeap.PersistentCapacity, cachedSrvCap, nextSlice, isGrowth: true);
     }
+
+    private void DrainRetiredPersistentSrvRanges()
+    {
+        if (_retiredPersistentSrvRanges.Count == 0 || _persistentSrvRanges == null) return;
+        ulong completed = CompletedValue();
+        ulong computeCompleted = _computeFence != 0 ? ComputeCompletedValue() : ulong.MaxValue;
+        while (_retiredPersistentSrvRanges.Count > 0)
+        {
+            var head = _retiredPersistentSrvRanges.Peek();
+            if (head.RetiredAtSubmission > completed || head.RetiredAtComputeSubmission > computeCompleted)
+                break;
+            var retired = _retiredPersistentSrvRanges.Dequeue();
+            _persistentSrvRanges.Return(retired.LocalOffset, retired.SlotCount);
+            PersistentSrvSlotsUsed = Math.Max(0, PersistentSrvSlotsUsed - retired.SlotCount);
+        }
+    }
+
+    private bool TryReservePersistentSrvSlots(int count, bool allowHeapGrowth, out int localOffset, out int absoluteSlot)
+    {
+        localOffset = 0;
+        absoluteSlot = 0;
+        if (!PersistentSrvTablesEnabled || count <= 0) return false;
+        if (_globalViewHeap.Pointer == 0) EnsureGlobalViewHeap(minCachedSrv: count);
+        if (_persistentSrvRanges == null) return false;
+
+        if (_persistentSrvRanges.TryRent(count, 1, out long rented))
+        {
+            localOffset = checked((int)rented);
+            absoluteSlot = checked(_globalViewHeap.PersistentCapacity + localOffset);
+            PersistentSrvSlotsUsed += count;
+            return true;
+        }
+
+        DrainRetiredPersistentSrvRanges();
+        if (_persistentSrvRanges.TryRent(count, 1, out rented))
+        {
+            localOffset = checked((int)rented);
+            absoluteSlot = checked(_globalViewHeap.PersistentCapacity + localOffset);
+            PersistentSrvSlotsUsed += count;
+            return true;
+        }
+
+        if (!allowHeapGrowth) return false;
+
+        int sliceCount = TotalViewHeapSlices;
+        int transientTotal = checked(sliceCount * _globalViewHeap.TransientSliceCapacity);
+        int maxCachedSrv = _viewHeapLimit - _globalViewHeap.PersistentCapacity - transientTotal;
+        if (maxCachedSrv <= _globalViewHeap.CachedSrvCapacity)
+            return false;
+
+        long desired = Math.Max((long)_globalViewHeap.CachedSrvCapacity * 2L, (long)_globalViewHeap.CachedSrvCapacity + count);
+        int nextCachedSrv = (int)Math.Min(maxCachedSrv, Math.Max(count, desired));
+        if (nextCachedSrv <= _globalViewHeap.CachedSrvCapacity || nextCachedSrv < count)
+            return false;
+
+        AllocateGlobalViewHeap(_globalViewHeap.PersistentCapacity, nextCachedSrv, _globalViewHeap.TransientSliceCapacity, isGrowth: true);
+        if (_persistentSrvRanges != null && _persistentSrvRanges.TryRent(count, 1, out rented))
+        {
+            localOffset = checked((int)rented);
+            absoluteSlot = checked(_globalViewHeap.PersistentCapacity + localOffset);
+            PersistentSrvSlotsUsed += count;
+            return true;
+        }
+        return false;
+    }
+
+    private void ReturnUnusedPersistentSrvSlots(int localOffset, int count)
+    {
+        if (count <= 0 || _persistentSrvRanges == null) return;
+        _persistentSrvRanges.Return(localOffset, count);
+        PersistentSrvSlotsUsed = Math.Max(0, PersistentSrvSlotsUsed - count);
+    }
+
+    private void RetirePersistentSrvSlots(int localOffset, int count)
+    {
+        if (count <= 0 || _persistentSrvRanges == null) return;
+        bool computeInFlight = !_disposed && _computeQueue != 0 && _computeSubmitted > ComputeCompletedValue();
+        if (_disposed || (!computeInFlight && _recording == null && _submitted == 0))
+        {
+            _persistentSrvRanges.Return(localOffset, count);
+            PersistentSrvSlotsUsed = Math.Max(0, PersistentSrvSlotsUsed - count);
+            return;
+        }
+        _retiredPersistentSrvRanges.Enqueue(new RetiredPersistentSrvRange(
+            localOffset, count, CurrentRetirementFence(), computeInFlight ? _computeSubmitted : 0UL));
+    }
+
+    private int TransientRegionBase => checked(_globalViewHeap.PersistentCapacity + _globalViewHeap.CachedSrvCapacity);
 
     private int FrameTransientBase(Frame frame)
     {
         int frameIndex = frame.SlotIndex;
         if ((uint)frameIndex >= (uint)_frames.Length) frameIndex = _cursor;
-        return checked(_globalViewHeap.PersistentCapacity + frameIndex * _globalViewHeap.TransientSliceCapacity);
+        return checked(TransientRegionBase + frameIndex * _globalViewHeap.TransientSliceCapacity);
     }
 
     private int ComputeFrameTransientBase(int computeCursor) =>
-        checked(_globalViewHeap.PersistentCapacity + (_frames.Length + computeCursor) * _globalViewHeap.TransientSliceCapacity);
+        checked(TransientRegionBase + (_frames.Length + computeCursor) * _globalViewHeap.TransientSliceCapacity);
 
     private void GrowPersistentBindlessViews()
     {
@@ -378,8 +495,10 @@ internal sealed unsafe partial class D3D12PreviewDevice
             throw new NotSupportedException($"Bindless view descriptor heap reached hardware limit {_viewHeapLimit}.");
         int nextPersistent = (int)Math.Min(maxPersistent,
             Math.Max((long)_globalViewHeap.PersistentCapacity * 2, (long)_globalViewHeap.PersistentCapacity + 1));
-        int nextTransient = Math.Min(_globalViewHeap.TransientSliceCapacity, (_viewHeapLimit - nextPersistent) / sliceCount);
-        AllocateGlobalViewHeap(nextPersistent, nextTransient, isGrowth: true);
+        int remaining = _viewHeapLimit - nextPersistent;
+        int nextCachedSrv = Math.Min(_globalViewHeap.CachedSrvCapacity, Math.Max(0, remaining - sliceCount * minTransient));
+        int nextTransient = Math.Min(_globalViewHeap.TransientSliceCapacity, (remaining - nextCachedSrv) / sliceCount);
+        AllocateGlobalViewHeap(nextPersistent, nextCachedSrv, nextTransient, isGrowth: true);
         BindlessHeapGrows++;
     }
 
@@ -899,11 +1018,15 @@ internal sealed unsafe partial class D3D12PreviewDevice
         _bindlessBuffersSyncedSubmission = ulong.MaxValue;
         _globalSamplerTables.Clear();
         _globalSamplerEntries = [];
+        _retiredPersistentSrvRanges.Clear();
+        _persistentSrvRanges = null;
+        ResetAllPersistentSrvTableCaches(0UL);
         Release(_globalViewHeap.Pointer);
         Release(_globalSamplerHeap.Pointer);
         Release(_bindlessShadowViews.Pointer);
         Release(_bindlessShadowSamplers.Pointer);
         _globalViewHeap.Pointer = 0;
+        _globalViewHeap.CachedSrvCapacity = 0;
         _globalSamplerHeap.Pointer = 0;
         _bindlessShadowViews.Pointer = 0;
         _bindlessShadowSamplers.Pointer = 0;

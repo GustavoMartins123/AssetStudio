@@ -13,7 +13,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private const int BucketCount = StageCount * KindCount;
 
     private readonly record struct RegisterKey(ShaderPreviewProgramKind Stage, RangeKind Kind, int Slot);
-    private readonly record struct Binding(int Id, int Mip = -1, int Offset = 0, int Size = 0, bool Counter = false);
+    private readonly record struct Binding(int Id, int Mip = -1, int Offset = 0, int Size = 0, bool Counter = false, uint ValidatedAlignedSize = 0);
 
     private readonly Binding[][] _slotBindings = CreateBindingBuckets();
     private readonly int[] _slotMaxUsed = CreateMaxUsedArray();
@@ -227,8 +227,10 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
     public void SetConstantBufferRange(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer, int byteOffset, int byteSize)
     {
-        if (buffer.IsValid) ValidateConstantRange(GetConstantBufferSizeFast(buffer.Id), byteOffset, byteSize);
-        Bind(stage, RangeKind.Cbv, slot, new(buffer.Id, Offset: byteOffset, Size: byteSize));
+        uint validatedAlignedSize = 0;
+        if (buffer.IsValid)
+            validatedAlignedSize = ValidateConstantRange(GetConstantBufferSizeFast(buffer.Id), byteOffset, byteSize);
+        Bind(stage, RangeKind.Cbv, slot, new(buffer.Id, Offset: byteOffset, Size: byteSize, ValidatedAlignedSize: validatedAlignedSize));
     }
 
     internal static uint ValidateConstantRange(long capacity, int offset, int size)
@@ -298,6 +300,11 @@ internal sealed unsafe partial class D3D12PreviewDevice
             return;
         }
 
+        int readId = read.Id;
+        if (readId < _activePassWriteMinId || readId > _activePassWriteMaxId ||
+            (_activePassWriteIdBloom & (1UL << (readId & 63))) == 0UL)
+            return;
+
         // A texture SRV spans all slices of its mip range. The current DSV is writable at mip zero.
         RejectOverlap(read, _pass.ColorTarget.Id, _pass.RenderTargetMipSlice);
         RejectOverlap(read, _pass.SecondaryColorTarget.Id, _pass.RenderTargetMipSlice);
@@ -332,8 +339,11 @@ internal sealed unsafe partial class D3D12PreviewDevice
             if (!resource.IsBuffer || resource.Kind != PreviewBufferKind.Constant)
                 throw new InvalidDataException("A non-constant buffer was assigned to a CBV.");
             EnsureArenaResourceValidForCurrentFrame(resource);
-            _ = ValidateConstantRange(resource.Size, binding.Offset,
-                binding.Size == 0 ? checked((int)resource.Size) : binding.Size);
+            if (binding.ValidatedAlignedSize == 0)
+            {
+                _ = ValidateConstantRange(resource.Size, binding.Offset,
+                    binding.Size == 0 ? checked((int)resource.Size) : binding.Size);
+            }
             Transition(resource, 1, allowImplicitPromotion: true);
             return;
         }
@@ -417,8 +427,10 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 if (!resource.IsBuffer || resource.Kind != PreviewBufferKind.Constant)
                     throw new InvalidDataException("A non-constant buffer was assigned to a CBV.");
                 EnsureArenaResourceValidForCurrentFrame(resource);
-                cbv.Size = ValidateConstantRange(resource.Size, binding.Offset,
-                    binding.Size == 0 ? checked((int)resource.Size) : binding.Size);
+                cbv.Size = binding.ValidatedAlignedSize != 0
+                    ? binding.ValidatedAlignedSize
+                    : ValidateConstantRange(resource.Size, binding.Offset,
+                        binding.Size == 0 ? checked((int)resource.Size) : binding.Size);
                 cbv.Address = resource.Address + (uint)binding.Offset;
                 Transition(resource, 1, allowImplicitPromotion: true);
             }

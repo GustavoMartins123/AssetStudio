@@ -69,6 +69,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         public ShaderContentDigest StructureDigest;
         public ShaderContentDigest SignatureDigest;
         public nint Signature;
+        public PersistentSrvTableCache?[]? PersistentSrvCaches;
     }
 
     private sealed class SignatureEntry(nint native, ShaderContentDigest blobDigest)

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,6 +10,8 @@ namespace AssetStudio.Avalonia.Services;
 
 internal sealed unsafe partial class D3D12PreviewDevice
 {
+    internal const int ParallelRecordingMinDraws = 64;
+
     internal sealed class ParallelWorkerLane
     {
         internal nint Allocator, Commands;
@@ -23,6 +26,18 @@ internal sealed unsafe partial class D3D12PreviewDevice
     }
 
     private readonly record struct ParallelRootArg(int RootIndex, byte Kind, ulong Value);
+
+    private readonly record struct ParallelDeferredCbvTable(int Offset, int Count, int AbsSlot);
+
+    private struct ParallelTrackedResource
+    {
+        internal Resource Resource;
+        internal int State;
+        internal int Pending;
+        internal int SubOffset;
+        internal int SubLength;
+        internal ulong CapturedStateEpoch;
+    }
 
     internal readonly struct ParallelDrawPacket
     {
@@ -43,6 +58,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         internal int IndexFormat { get; init; }
         internal int RootArgOffset { get; init; }
         internal int RootArgCount { get; init; }
+        internal int DeferredCbvCount { get; init; }
         internal int PushConstantRootIndex { get; init; }
         internal int PushConstantOffset { get; init; }
         internal int PushConstantDwords { get; init; }
@@ -78,6 +94,8 @@ internal sealed unsafe partial class D3D12PreviewDevice
         internal int TableCount;
         internal int[] TableRootIndices = new int[16];
         internal ulong[] TableHandles = new ulong[16];
+        internal byte[] TableArgKinds = new byte[16];
+        internal int DeferredCbvCount;
 
         internal void EnsureRootCbvCapacity(int count)
         {
@@ -104,6 +122,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
             while (next < count) next = checked(next * 2);
             TableRootIndices = new int[next];
             TableHandles = new ulong[next];
+            TableArgKinds = new byte[next];
         }
     }
 
@@ -115,16 +134,68 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private int _parallelPushDwordCount;
     private ParallelRootArg[] _parallelRootArgs = [];
     private int _parallelRootArgCount;
-    private readonly Dictionary<int, (Resource Resource, int State, int Pending, int[]? Substates)> _parallelCapturedResourceStates = [];
+    private ConstantView[] _parallelDeferredCbvs = [];
+    private int _parallelDeferredCbvCount;
+    private ParallelDeferredCbvTable[] _parallelDeferredCbvTables = [];
+    private int _parallelDeferredCbvTableCount;
+    private int[] _parallelSubstateScratch = [];
+    private int _parallelSubstateCount;
+    private readonly Dictionary<int, ParallelTrackedResource> _parallelCapturedResourceStates = [];
     private ulong _parallelCaptureSubmission = ulong.MaxValue;
     private ulong _parallelCapturePassTargetEpoch;
     private (int X, int Y, int Width, int Height) _parallelCaptureViewport;
+    private int _parallelCapturedPacketCount;
+    private long _parallelCaptureStartTicks;
     private bool _parallelCaptureActive;
+    private int _framePeakParallelWorkers;
 
     internal bool ParallelRecordingEnabled { get; private set; }
     internal long ParallelRecordPasses { get; private set; }
     internal long ParallelCommandListsSubmitted { get; private set; }
     internal long ParallelDrawPacketsRecorded { get; private set; }
+    internal long ParallelWorkerDescriptorsCreated { get; private set; }
+    internal long ParallelActiveWorkerSum { get; private set; }
+    internal int LastParallelActiveWorkers { get; private set; }
+    internal int PeakParallelActiveWorkersInSubmission => _framePeakParallelWorkers;
+    internal double ParallelCaptureMilliseconds { get; private set; }
+    internal double ParallelRecordMilliseconds { get; private set; }
+    internal double ParallelJoinMilliseconds { get; private set; }
+    internal int? TestMaxTransientViewsPerParallelBatchOverride { get; set; }
+
+    internal int MaxTransientViewsPerParallelBatch
+    {
+        get
+        {
+            int persistentCap = _globalViewHeap.Pointer != 0
+                ? _globalViewHeap.PersistentCapacity
+                : (BindlessEnabled ? Math.Min(Math.Max(2, InitialBindlessViewCapacity), Math.Max(2, _viewHeapLimit / 4)) : 0);
+            int cachedSrvCap = _globalViewHeap.Pointer != 0
+                ? _globalViewHeap.CachedSrvCapacity
+                : (PersistentSrvTablesEnabled ? InitialPersistentSrvCapacity : 0);
+            int maxSlice = Math.Max(0, (_viewHeapLimit - persistentCap - cachedSrvCap) / TotalViewHeapSlices);
+            int used = _recording?.Pages?.TransientUsed ?? 0;
+            int hardwareBudget = Math.Max(0, maxSlice - used);
+            if (TestMaxTransientViewsPerParallelBatchOverride is { } testCap)
+                return Math.Min(hardwareBudget, Math.Max(0, testCap));
+            return hardwareBudget;
+        }
+    }
+
+    internal bool HasParallelCaptureHeadroomForViews(int viewsNeeded)
+    {
+        if (!_parallelCaptureActive || viewsNeeded <= 0) return true;
+        if (_globalViewHeap.Pointer == 0) return false;
+        int used = Current.Pages?.TransientUsed ?? 0;
+        return used + viewsNeeded <= _globalViewHeap.TransientSliceCapacity;
+    }
+
+    internal bool HasParallelCaptureHeadroomForSamplers(int samplersNeeded)
+    {
+        if (!_parallelCaptureActive || samplersNeeded <= 0) return true;
+        if (_globalSamplerHeap.Pointer == 0) return false;
+        int available = _globalSamplerHeap.Capacity - (_globalSamplerHeap.PersistentCapacity + _globalSamplerHeap.DynamicUsed);
+        return samplersNeeded <= available;
+    }
 
     internal int ComputeAdaptiveWorkerCount(int workItemCount, int requestedWorkers = 0)
     {
@@ -136,26 +207,19 @@ internal sealed unsafe partial class D3D12PreviewDevice
         if (requestedWorkers > 0)
             return Math.Clamp(requestedWorkers, 1, Math.Min(workItemCount, Math.Max(1, available)));
         // Bypass parallel fan-out when per-worker work is too small to amortize command-list setup.
-        const int minWorkItemsPerWorker = 32;
-        if (workItemCount < minWorkItemsPerWorker * 2) return 1;
+        const int minWorkItemsPerWorker = ParallelRecordingMinDraws / 2;
+        if (workItemCount < ParallelRecordingMinDraws) return 1;
         int costPlanned = workItemCount / minWorkItemsPerWorker;
         return Math.Clamp(costPlanned, 1, Math.Min(workItemCount, available));
     }
 
-    private void EnsureParallelWorkerLanes(Frame frame, int workerCount, int descriptorsPerWorker = 0)
+    private void EnsureParallelWorkerLanes(Frame frame, int laneStart, int workerCount)
     {
         Guid allocatorId = new("6102dee4-af59-4b09-b999-b44d73f09b24");
         Guid listId = new("5b160d0f-ac1b-4185-8ba8-b3ae42a5a455");
 
-        var pages = frame.Pages ??= new();
-        int totalNeededDescriptors = checked(workerCount * descriptorsPerWorker);
-        if (totalNeededDescriptors > 0)
-            ReserveTransientViews(frame, pages, totalNeededDescriptors);
-
-        int descBase = totalNeededDescriptors > 0 ? FrameTransientBase(frame) + pages.TransientUsed : 0;
-        pages.TransientUsed += totalNeededDescriptors;
-
-        while (frame.ParallelLanes.Count < workerCount)
+        int requiredLanes = checked(laneStart + workerCount);
+        while (frame.ParallelLanes.Count < requiredLanes)
         {
             int idx = frame.ParallelLanes.Count;
             nint allocator = 0, commands = 0;
@@ -179,9 +243,9 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
         for (int i = 0; i < workerCount; i++)
         {
-            var lane = frame.ParallelLanes[i];
-            lane.DescriptorSliceBase = descriptorsPerWorker > 0 ? descBase + i * descriptorsPerWorker : 0;
-            lane.DescriptorSliceCapacity = descriptorsPerWorker;
+            var lane = frame.ParallelLanes[laneStart + i];
+            lane.DescriptorSliceBase = 0;
+            lane.DescriptorSliceCapacity = 0;
             lane.DescriptorSliceUsed = 0;
             lane.UploadOffset = 0;
         }
@@ -209,11 +273,37 @@ internal sealed unsafe partial class D3D12PreviewDevice
         frame.ParallelLanes.Clear();
     }
 
+    private void EnsureGlobalSamplerHeapCapacityForCapture(int estimatedSamplers)
+    {
+        if (_globalSamplerHeap.Pointer == 0)
+        {
+            int requestedPersistent = Math.Max(2, InitialBindlessSamplerCapacity);
+            int persistentCap = BindlessEnabled ? Math.Min(requestedPersistent, Math.Max(2, _samplerHeapLimit / 4)) : 0;
+            int maxDynamicInitial = Math.Max(0, _samplerHeapLimit - persistentCap);
+            int targetInitial = Math.Min(Math.Max(64, estimatedSamplers), maxDynamicInitial);
+            EnsureGlobalSamplerHeap(targetInitial);
+            return;
+        }
+        int maxDynamic = Math.Max(0, _samplerHeapLimit - _globalSamplerHeap.PersistentCapacity);
+        int targetNeeded = Math.Min(Math.Max(0, estimatedSamplers), maxDynamic);
+        int available = _globalSamplerHeap.Capacity - (_globalSamplerHeap.PersistentCapacity + _globalSamplerHeap.DynamicUsed);
+        if (available >= targetNeeded) return;
+        int nextCap = _globalSamplerHeap.Capacity < _samplerHeapLimit
+            ? (int)Math.Min(_samplerHeapLimit, Math.Max((long)_globalSamplerHeap.Capacity * 2L,
+                (long)_globalSamplerHeap.PersistentCapacity + _globalSamplerHeap.DynamicUsed + targetNeeded))
+            : _samplerHeapLimit;
+        AllocateGlobalSamplerHeap(_globalSamplerHeap.PersistentCapacity, nextCap, isGrowth: true);
+    }
+
     private void ResetParallelCaptureBatch()
     {
         _parallelVbStreamCount = 0;
         _parallelPushDwordCount = 0;
         _parallelRootArgCount = 0;
+        _parallelDeferredCbvCount = 0;
+        _parallelDeferredCbvTableCount = 0;
+        _parallelSubstateCount = 0;
+        _parallelCapturedPacketCount = 0;
         _parallelCapturedResourceStates.Clear();
         _parallelCaptureSubmission = _submitted;
         _parallelCapturePassTargetEpoch = _passTargetIdEpoch;
@@ -221,13 +311,34 @@ internal sealed unsafe partial class D3D12PreviewDevice
         _parallelCaptureActive = true;
     }
 
-    internal void BeginParallelPacketCapture(int estimatedPacketCount, int estimatedViewsPerPacket = 8)
+    internal void BeginParallelPacketCapture(int estimatedPacketCount, int estimatedViewsPerPacket = 8, int estimatedSamplers = 64)
     {
+        _parallelCaptureStartTicks = Stopwatch.GetTimestamp();
         var frame = Current;
         var pages = frame.Pages ??= new();
-        if (estimatedPacketCount > 0 && estimatedViewsPerPacket > 0)
-            ReserveTransientViews(frame, pages, checked(estimatedPacketCount * estimatedViewsPerPacket));
+        int estViews = estimatedPacketCount > 0 && estimatedViewsPerPacket > 0
+            ? checked(estimatedPacketCount * estimatedViewsPerPacket)
+            : 0;
+        if (estViews > 0)
+            ReserveTransientViews(frame, pages, estViews);
+        EnsureGlobalSamplerHeapCapacityForCapture(Math.Max(16, estimatedSamplers));
         ResetParallelCaptureBatch();
+    }
+
+    internal void AbortParallelPacketCapture()
+    {
+        if (!_parallelCaptureActive) return;
+        DiscardPendingPromotions();
+        _parallelCaptureActive = false;
+        _parallelCaptureStartTicks = 0;
+        _parallelCapturedPacketCount = 0;
+        _parallelVbStreamCount = 0;
+        _parallelPushDwordCount = 0;
+        _parallelRootArgCount = 0;
+        _parallelDeferredCbvCount = 0;
+        _parallelDeferredCbvTableCount = 0;
+        _parallelSubstateCount = 0;
+        _parallelCapturedResourceStates.Clear();
     }
 
     private static void EnsureBackingCapacity<T>(ref T[] buffer, int needed, int initialCapacity)
@@ -249,13 +360,13 @@ internal sealed unsafe partial class D3D12PreviewDevice
             (prevPending & ~ReadSrvMask) == 0 && (curPending & ~ReadSrvMask) == 0;
     }
 
-    private static bool AreSubstatesCompatible(int[]? prevSubs, int prevScalar, int[]? curSubs, int curScalar)
+    private static bool AreSubstatesCompatible(ReadOnlySpan<int> prevSubs, int prevScalar, int[]? curSubs, int curScalar)
     {
-        if (prevSubs == null && curSubs == null) return true;
+        if (prevSubs.IsEmpty && curSubs == null) return true;
         if (curSubs == null) return false;
         for (int i = 0; i < curSubs.Length; i++)
         {
-            int ps = prevSubs != null && i < prevSubs.Length ? prevSubs[i] : prevScalar;
+            int ps = i < prevSubs.Length ? prevSubs[i] : prevScalar;
             if (!AreStatesCompatible(ps, curSubs[i], 0, 0)) return false;
         }
         return true;
@@ -264,22 +375,66 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private void TrackParallelResourceState(Resource resource)
     {
         if (resource.IsBuffer && resource.Map != 0) return;
-        int curState = resource.State;
-        int curPending = resource.PendingPromotedState;
-        int[]? curSubs = resource.Substates;
+        ulong epoch = _stateEpoch;
         if (_parallelCapturedResourceStates.TryGetValue(resource.Id, out var prev))
         {
-            bool compatible = curSubs == null && prev.Substates == null
+            if (prev.CapturedStateEpoch == epoch && prev.Pending == resource.PendingPromotedState)
+                return;
+
+            int curState = resource.State;
+            int curPending = resource.PendingPromotedState;
+            int[]? curSubs = resource.Substates;
+            bool compatible = curSubs == null && prev.SubLength == 0
                 ? AreStatesCompatible(prev.State, curState, prev.Pending, curPending)
-                : AreSubstatesCompatible(prev.Substates, prev.State, curSubs, curState);
+                : AreSubstatesCompatible(
+                    prev.SubLength > 0 ? _parallelSubstateScratch.AsSpan(prev.SubOffset, prev.SubLength) : ReadOnlySpan<int>.Empty,
+                    prev.State, curSubs, curState);
             if (!compatible)
                 throw new InvalidOperationException(
                     $"Cross-packet resource state conflict on D3D12 resource {resource.Id} during parallel packet capture.");
-            int[]? updatedSubs = curSubs != null ? (int[])curSubs.Clone() : null;
-            _parallelCapturedResourceStates[resource.Id] = (resource, curState, curPending, updatedSubs);
+
+            int subOffset = prev.SubOffset;
+            int subLen = curSubs?.Length ?? 0;
+            if (subLen > 0)
+            {
+                if (subLen != prev.SubLength)
+                {
+                    subOffset = _parallelSubstateCount;
+                    EnsureBackingCapacity(ref _parallelSubstateScratch, subOffset + subLen, 64);
+                    _parallelSubstateCount = subOffset + subLen;
+                }
+                curSubs.AsSpan().CopyTo(_parallelSubstateScratch.AsSpan(subOffset, subLen));
+            }
+            _parallelCapturedResourceStates[resource.Id] = new ParallelTrackedResource
+            {
+                Resource = resource,
+                State = curState,
+                Pending = curPending,
+                SubOffset = subOffset,
+                SubLength = subLen,
+                CapturedStateEpoch = epoch
+            };
             return;
         }
-        _parallelCapturedResourceStates[resource.Id] = (resource, curState, curPending, curSubs != null ? (int[])curSubs.Clone() : null);
+
+        int newSubLen = resource.Substates?.Length ?? 0;
+        int newSubOffset = 0;
+        if (newSubLen > 0)
+        {
+            newSubOffset = _parallelSubstateCount;
+            EnsureBackingCapacity(ref _parallelSubstateScratch, newSubOffset + newSubLen, 64);
+            resource.Substates.AsSpan().CopyTo(_parallelSubstateScratch.AsSpan(newSubOffset, newSubLen));
+            _parallelSubstateCount = newSubOffset + newSubLen;
+        }
+        _parallelCapturedResourceStates[resource.Id] = new ParallelTrackedResource
+        {
+            Resource = resource,
+            State = resource.State,
+            Pending = resource.PendingPromotedState,
+            SubOffset = newSubOffset,
+            SubLength = newSubLen,
+            CapturedStateEpoch = epoch
+        };
     }
 
     private void VerifyNoCrossPacketStateConflicts()
@@ -289,9 +444,11 @@ internal sealed unsafe partial class D3D12PreviewDevice
             var entry = pair.Value;
             var r = entry.Resource;
             if (r.Disposed) continue;
-            bool ok = r.Substates == null && entry.Substates == null
+            bool ok = r.Substates == null && entry.SubLength == 0
                 ? AreStatesCompatible(entry.State, r.State, entry.Pending, r.PendingPromotedState)
-                : AreSubstatesCompatible(entry.Substates, entry.State, r.Substates, r.State);
+                : AreSubstatesCompatible(
+                    entry.SubLength > 0 ? _parallelSubstateScratch.AsSpan(entry.SubOffset, entry.SubLength) : ReadOnlySpan<int>.Empty,
+                    entry.State, r.Substates, r.State);
             if (!ok)
                 throw new InvalidOperationException(
                     $"Cross-packet resource state conflict on D3D12 resource {r.Id} during parallel packet capture; submit or flush before changing access states.");
@@ -313,16 +470,15 @@ internal sealed unsafe partial class D3D12PreviewDevice
         header.RootCbvCount = 0;
         header.RootSrvCount = 0;
         header.TableCount = 0;
+        header.DeferredCbvCount = 0;
 
         var p = _pass;
-        int colorCount = p.SecondaryColorTarget.IsValid ? 2 : p.ColorTarget.IsValid ? 1 : 0;
-        if (p.AdditionalColorTargets is { } additional)
-            for (int i = 0; i < additional.Count; i++)
-                if (additional[i].IsValid) colorCount = i + 3;
+        Span<GpuTextureHandle> colorSlots = stackalloc GpuTextureHandle[8];
+        int colorCount = ResolvePassColorTargets(in p, colorSlots);
         header.ColorCount = colorCount;
         for (int i = 0; i < colorCount; i++)
         {
-            var handle = i switch { 0 => p.ColorTarget, 1 => p.SecondaryColorTarget, _ => p.AdditionalColorTargets![i - 2] };
+            var handle = colorSlots[i];
             header.ColorHandles[i] = handle.IsValid
                 ? (ulong)Target(Get(handle.Id), p.RenderTargetArraySlice, p.RenderTargetMipSlice)
                 : (ulong)NullTarget();
@@ -366,6 +522,10 @@ internal sealed unsafe partial class D3D12PreviewDevice
         _passAttachmentValid = true;
         var state = ResolveGraphicsPso(program, attachments);
         var layout = program.Layout;
+        bool hasUavs = _pass.AppendTarget.IsValid || layout.HasUavs;
+        if (trackForParallelBatch && hasUavs)
+            throw new InvalidOperationException("Graphics pipelines with UAV or append outputs are not supported in multi-packet parallel capture.");
+        _hasActiveGraphicsUavs = hasUavs;
 
         header.RootSignature = layout.Signature;
         header.PipelineState = state.Pointer;
@@ -478,17 +638,45 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
         int tableCount = layout.Tables.Length;
         header.TableCount = tableCount;
+        header.DeferredCbvCount = 0;
         if (tableCount > 0)
             header.EnsureTableCapacity(tableCount);
         TableCache[]? caches = _cachePassState && layout.Views > 0 ? GetViewCaches(pages, layout) : null;
+        ulong viewGenBefore = _globalViewHeap.Generation;
+        bool allowPersistentGrowth = !trackForParallelBatch;
         for (int t = 0; t < tableCount; t++)
         {
             var table = layout.Tables[t];
             header.TableRootIndices[t] = table.RootIndex;
-            header.TableHandles[t] = table.Samplers
-                ? _samplerTables[t]
-                : ResolveViewTable(frame, pages, layout, in table, caches?[t], out _);
-            if (trackForParallelBatch && !table.Samplers)
+            header.TableArgKinds[t] = 0;
+            if (table.Samplers)
+            {
+                header.TableHandles[t] = _samplerTables[t];
+                continue;
+            }
+
+            if (trackForParallelBatch && table.Kind == TableKind.Cbv &&
+                TryCaptureDeferredCbvTable(frame, pages, in table, out ulong packedDeferred))
+            {
+                header.TableHandles[t] = packedDeferred;
+                header.TableArgKinds[t] = 3;
+                header.DeferredCbvCount += table.TotalSlots;
+                continue;
+            }
+
+            header.TableHandles[t] = ResolveViewTable(
+                frame, pages, layout, t, in table, caches?[t],
+                allowPersistentHeapGrowth: allowPersistentGrowth, out _, out _);
+            if (_globalViewHeap.Generation != viewGenBefore)
+            {
+                viewGenBefore = _globalViewHeap.Generation;
+                allowPersistentGrowth = false;
+                if (needViews) ReserveTransientViews(frame, pages, layout.Views);
+                header.DeferredCbvCount = 0;
+                t = -1;
+                continue;
+            }
+            if (trackForParallelBatch)
             {
                 for (int r = 0; r < table.Ranges.Length; r++)
                 {
@@ -506,6 +694,58 @@ internal sealed unsafe partial class D3D12PreviewDevice
         header.SamplerHeap = _globalSamplerHeap.Pointer;
     }
 
+    private bool TryCaptureDeferredCbvTable(Frame frame, DescriptorPages pages, in Table table, out ulong deferredTableIndex)
+    {
+        deferredTableIndex = 0UL;
+        int totalSlots = table.TotalSlots;
+        if (totalSlots <= 0) return false;
+        // Reserve disjoint transient slots immediately so neither subsequent view tables nor worker slices can roll the heap.
+        if (pages.TransientUsed + totalSlots > _globalViewHeap.TransientSliceCapacity)
+            return false;
+
+        int defOffset = _parallelDeferredCbvCount;
+        EnsureBackingCapacity(ref _parallelDeferredCbvs, defOffset + totalSlots, 64);
+        int cursor = defOffset;
+        for (int r = 0; r < table.Ranges.Length; r++)
+        {
+            var range = table.Ranges[r];
+            for (int e = 0; e < range.Count; e++)
+            {
+                var binding = GetBinding(range.Stage, RangeKind.Cbv, range.Slot + e);
+                if (binding.Id == 0)
+                {
+                    _parallelDeferredCbvs[cursor++] = new ConstantView { Address = EnsureNullConstantBuffer(), Size = 65536u };
+                    continue;
+                }
+                var resource = Get(binding.Id);
+                if (!resource.IsBuffer || resource.Kind != PreviewBufferKind.Constant)
+                    throw new System.IO.InvalidDataException("A non-constant buffer was assigned to a CBV.");
+                EnsureArenaResourceValidForCurrentFrame(resource);
+                uint alignedSize = binding.ValidatedAlignedSize != 0
+                    ? binding.ValidatedAlignedSize
+                    : ValidateConstantRange(resource.Size, binding.Offset,
+                        binding.Size == 0 ? checked((int)resource.Size) : binding.Size);
+                Transition(resource, 1, allowImplicitPromotion: true);
+                TrackParallelResourceState(resource);
+                _parallelDeferredCbvs[cursor++] = new ConstantView
+                {
+                    Address = resource.Address + (ulong)binding.Offset,
+                    Size = alignedSize
+                };
+            }
+        }
+
+        int absSlot = FrameTransientBase(frame) + pages.TransientUsed;
+        pages.TransientUsed += totalSlots;
+        _parallelDeferredCbvCount = cursor;
+        int tableIdx = _parallelDeferredCbvTableCount;
+        EnsureBackingCapacity(ref _parallelDeferredCbvTables, tableIdx + 1, 32);
+        _parallelDeferredCbvTables[tableIdx] = new ParallelDeferredCbvTable(defOffset, totalSlots, absSlot);
+        _parallelDeferredCbvTableCount = tableIdx + 1;
+        deferredTableIndex = (ulong)(uint)tableIdx;
+        return true;
+    }
+
     internal ParallelDrawPacket CaptureCurrentDrawPacket(bool indexed, int count, int instanceCount = 1,
         int startIndex = 0, int baseVertex = 0, int startInstance = 0)
     {
@@ -515,7 +755,15 @@ internal sealed unsafe partial class D3D12PreviewDevice
         var frame = Current;
         var pages = frame.Pages ??= new();
         if (!_parallelCaptureActive || _parallelCaptureSubmission != _submitted)
+        {
+            _parallelCaptureStartTicks = Stopwatch.GetTimestamp();
             ResetParallelCaptureBatch();
+        }
+        else if (_parallelCapturedPacketCount == 0)
+        {
+            _parallelCapturePassTargetEpoch = _passTargetIdEpoch;
+            _parallelCaptureViewport = (_pass.ViewportX, _pass.ViewportY, _pass.ViewportWidth, _pass.ViewportHeight);
+        }
         else if (_parallelCapturePassTargetEpoch != _passTargetIdEpoch ||
             _parallelCaptureViewport != (_pass.ViewportX, _pass.ViewportY, _pass.ViewportWidth, _pass.ViewportHeight))
             throw new InvalidOperationException("Render targets or viewport changed mid-batch during parallel packet capture; submit or start a new capture batch.");
@@ -555,10 +803,11 @@ internal sealed unsafe partial class D3D12PreviewDevice
             for (int s = 0; s < header.RootSrvCount; s++)
                 _parallelRootArgs[w++] = new ParallelRootArg(header.RootSrvIndices[s], 2, header.RootSrvAddresses[s]);
             for (int t = 0; t < header.TableCount; t++)
-                _parallelRootArgs[w++] = new ParallelRootArg(header.TableRootIndices[t], 0, header.TableHandles[t]);
+                _parallelRootArgs[w++] = new ParallelRootArg(header.TableRootIndices[t], header.TableArgKinds[t], header.TableHandles[t]);
             _parallelRootArgCount = w;
         }
 
+        _parallelCapturedPacketCount++;
         return new ParallelDrawPacket
         {
             RootSignature = header.RootSignature,
@@ -578,6 +827,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
             IndexFormat = header.IndexFormat,
             RootArgOffset = argOffset,
             RootArgCount = totalArgs,
+            DeferredCbvCount = header.DeferredCbvCount,
             PushConstantRootIndex = header.PushConstantRootIndex,
             PushConstantOffset = pushOffset,
             PushConstantDwords = pushCount,
@@ -665,11 +915,14 @@ internal sealed unsafe partial class D3D12PreviewDevice
         var pages = frame.Pages ??= new();
         try
         {
+            long captureStart = Stopwatch.GetTimestamp();
             Transition(args, 512, allowImplicitPromotion: true);
             var header = _parallelPassHeader;
             CaptureCurrentPassHeader(frame, pages, header, validateIndexed: true, startIndex: 0, indexCount: 0, trackForParallelBatch: false);
             FlushQueuedBarriers();
-            EnsureParallelWorkerLanes(frame, workerCount);
+            int laneStart = frame.ParallelLanesUsed;
+            EnsureParallelWorkerLanes(frame, laneStart, workerCount);
+            ParallelCaptureMilliseconds += Stopwatch.GetElapsedTime(captureStart).TotalMilliseconds;
 
             nint signature = Signature(ref _drawSignature, 1, 20);
             nint argsPtr = args.Ptr;
@@ -677,12 +930,13 @@ internal sealed unsafe partial class D3D12PreviewDevice
             int remainder = drawCount % workerCount;
             var lanes = frame.ParallelLanes;
 
+            long recordStart = Stopwatch.GetTimestamp();
             var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = workerCount };
             Parallel.For(0, workerCount, parallelOptions, workerIdx =>
             {
                 int sliceStart = workerIdx * baseSlice + Math.Min(workerIdx, remainder);
                 int sliceCount = baseSlice + (workerIdx < remainder ? 1 : 0);
-                var lane = lanes[workerIdx];
+                var lane = lanes[laneStart + workerIdx];
                 Check(((delegate* unmanaged[Stdcall]<nint, int>)V(lane.Allocator)[8])(lane.Allocator), "WorkerAllocator.Reset");
                 Check(((delegate* unmanaged[Stdcall]<nint, nint, nint, int>)V(lane.Commands)[10])
                     (lane.Commands, lane.Allocator, 0), "WorkerCommandList.Reset");
@@ -700,14 +954,21 @@ internal sealed unsafe partial class D3D12PreviewDevice
                     lane.Closed = true;
                 }
             });
+            ParallelRecordMilliseconds += Stopwatch.GetElapsedTime(recordStart).TotalMilliseconds;
 
+            long joinStart = Stopwatch.GetTimestamp();
             CommitPendingPromotions();
-            SubmitWithParallelWorkerLanes(frame, workerCount);
+            if (_hasActiveGraphicsUavs) MarkActiveGraphicsUavsDirty();
+            CommitParallelWorkerLanesDeferred(frame, laneStart, workerCount);
+            ParallelJoinMilliseconds += Stopwatch.GetElapsedTime(joinStart).TotalMilliseconds;
+
             ParallelRecordPasses++;
             ParallelCommandListsSubmitted += workerCount;
+            LastParallelActiveWorkers = workerCount;
+            ParallelActiveWorkerSum += workerCount;
+            if (workerCount > _framePeakParallelWorkers) _framePeakParallelWorkers = workerCount;
             MultiDrawIndirectCalls += workerCount;
             IndirectCommandsExecuted += drawCount;
-            MarkActiveGraphicsUavsDirty();
         }
         catch
         {
@@ -755,27 +1016,58 @@ internal sealed unsafe partial class D3D12PreviewDevice
             CapturePassRenderTargetHeader(header);
             FlushQueuedBarriers();
 
+            if (_parallelCaptureStartTicks != 0)
+            {
+                ParallelCaptureMilliseconds += Stopwatch.GetElapsedTime(_parallelCaptureStartTicks).TotalMilliseconds;
+                _parallelCaptureStartTicks = 0;
+            }
+
             var vbPool = _parallelVbStreams;
             var pushPool = _parallelPushDwords;
             var rootArgPool = _parallelRootArgs;
+            var deferredCbvPool = _parallelDeferredCbvs;
+            var deferredCbvTablePool = _parallelDeferredCbvTables;
+            nint nativeDevice = _device;
+            nuint viewHeapCpu = _globalViewHeap.Cpu;
+            ulong viewHeapGpu = _globalViewHeap.Gpu;
+            uint viewIncrement = _viewIncrement;
 
             if (workerCount <= 1)
             {
-                nint list = frame.Commands;
-                BindPassHeaderOnWorkerList(list, header);
-                RecordPacketSlice(list, packets, 0, packetCount, vbPool, pushPool, rootArgPool, cancellationToken);
+                long serialRecordStart = Stopwatch.GetTimestamp();
+                nint list = frame.ActiveCommands;
+                int serialDescUsed = 0;
+                try
+                {
+                    BindPassHeaderOnWorkerList(list, header);
+                    RecordPacketSlice(list, packets, 0, packetCount, header.Topology, header.StencilRef,
+                        vbPool, pushPool, rootArgPool, deferredCbvPool, deferredCbvTablePool,
+                        nativeDevice, viewHeapCpu, viewHeapGpu, viewIncrement,
+                        ref serialDescUsed, cancellationToken);
+                }
+                finally
+                {
+                    InvalidateStateCache();
+                    pages.BoundViews = header.ViewHeap;
+                    pages.BoundSamplers = header.SamplerHeap;
+                    pages.GraphicsRoot = pages.ComputeRoot = pages.Pipeline = 0;
+                    pages.GraphicsRootDirectIndexed = pages.ComputeRootDirectIndexed = false;
+                    pages.BoundGraphicsRootMask = pages.BoundComputeRootMask = 0;
+                    pages.HasBoundGraphicsPush = pages.HasBoundComputePush = false;
+                }
+                DescriptorWrites += serialDescUsed;
+                DescriptorsCreated += serialDescUsed;
                 CommitPendingPromotions();
-                InvalidateStateCache();
-                pages.GraphicsRoot = pages.Pipeline = 0;
-                pages.BoundGraphicsRootMask = 0;
-                pages.HasBoundGraphicsPush = false;
+                ParallelRecordMilliseconds += Stopwatch.GetElapsedTime(serialRecordStart).TotalMilliseconds;
                 DirectDrawCalls += packetCount;
                 ParallelDrawPacketsRecorded += packetCount;
-                MarkActiveGraphicsUavsDirty();
                 return;
             }
 
-            EnsureParallelWorkerLanes(frame, workerCount);
+            int baseSlice = packetCount / workerCount;
+            int remainder = packetCount % workerCount;
+            int laneStart = frame.ParallelLanesUsed;
+            EnsureParallelWorkerLanes(frame, laneStart, workerCount);
             if (_parallelPacketScratch.Length < packetCount)
             {
                 int nextCap = _parallelPacketScratch.Length == 0 ? Math.Max(64, packetCount) : _parallelPacketScratch.Length;
@@ -784,8 +1076,6 @@ internal sealed unsafe partial class D3D12PreviewDevice
             }
             packets.CopyTo(_parallelPacketScratch);
             var packetArray = _parallelPacketScratch;
-            int baseSlice = packetCount / workerCount;
-            int remainder = packetCount % workerCount;
             var lanes = frame.ParallelLanes;
 
             var parallelOptions = new ParallelOptions
@@ -794,20 +1084,26 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 CancellationToken = cancellationToken
             };
 
+            long recordStart = Stopwatch.GetTimestamp();
             Parallel.For(0, workerCount, parallelOptions, workerIdx =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 int sliceStart = workerIdx * baseSlice + Math.Min(workerIdx, remainder);
                 int sliceCount = baseSlice + (workerIdx < remainder ? 1 : 0);
-                var lane = lanes[workerIdx];
+                var lane = lanes[laneStart + workerIdx];
                 Check(((delegate* unmanaged[Stdcall]<nint, int>)V(lane.Allocator)[8])(lane.Allocator), "WorkerAllocator.Reset");
                 Check(((delegate* unmanaged[Stdcall]<nint, nint, nint, int>)V(lane.Commands)[10])
                     (lane.Commands, lane.Allocator, 0), "WorkerCommandList.Reset");
                 lane.Closed = false;
                 try
                 {
+                    int descUsed = 0;
                     BindPassHeaderOnWorkerList(lane.Commands, header);
-                    RecordPacketSlice(lane.Commands, packetArray, sliceStart, sliceCount, vbPool, pushPool, rootArgPool, cancellationToken);
+                    RecordPacketSlice(lane.Commands, packetArray, sliceStart, sliceCount, header.Topology, header.StencilRef,
+                        vbPool, pushPool, rootArgPool, deferredCbvPool, deferredCbvTablePool,
+                        nativeDevice, viewHeapCpu, viewHeapGpu, viewIncrement,
+                        ref descUsed, cancellationToken);
+                    lane.DescriptorSliceUsed = descUsed;
                 }
                 finally
                 {
@@ -817,15 +1113,29 @@ internal sealed unsafe partial class D3D12PreviewDevice
                         Check(closeHr, "WorkerCommandList.Close");
                 }
             });
+            ParallelRecordMilliseconds += Stopwatch.GetElapsedTime(recordStart).TotalMilliseconds;
 
             cancellationToken.ThrowIfCancellationRequested();
+
+            long joinStart = Stopwatch.GetTimestamp();
+            int totalWorkerDescs = 0;
+            for (int w = 0; w < workerCount; w++)
+                totalWorkerDescs += lanes[laneStart + w].DescriptorSliceUsed;
+            DescriptorWrites += totalWorkerDescs;
+            DescriptorsCreated += totalWorkerDescs;
+            ParallelWorkerDescriptorsCreated += totalWorkerDescs;
+
             CommitPendingPromotions();
-            SubmitWithParallelWorkerLanes(frame, workerCount);
+            CommitParallelWorkerLanesDeferred(frame, laneStart, workerCount);
+            ParallelJoinMilliseconds += Stopwatch.GetElapsedTime(joinStart).TotalMilliseconds;
+
             ParallelRecordPasses++;
             ParallelCommandListsSubmitted += workerCount;
             ParallelDrawPacketsRecorded += packetCount;
+            LastParallelActiveWorkers = workerCount;
+            ParallelActiveWorkerSum += workerCount;
+            if (workerCount > _framePeakParallelWorkers) _framePeakParallelWorkers = workerCount;
             DirectDrawCalls += packetCount;
-            MarkActiveGraphicsUavsDirty();
         }
         catch
         {
@@ -835,9 +1145,14 @@ internal sealed unsafe partial class D3D12PreviewDevice
         finally
         {
             _parallelCaptureActive = false;
+            _parallelCaptureStartTicks = 0;
+            _parallelCapturedPacketCount = 0;
             _parallelVbStreamCount = 0;
             _parallelPushDwordCount = 0;
             _parallelRootArgCount = 0;
+            _parallelDeferredCbvCount = 0;
+            _parallelDeferredCbvTableCount = 0;
+            _parallelSubstateCount = 0;
             _parallelCapturedResourceStates.Clear();
         }
     }
@@ -847,20 +1162,33 @@ internal sealed unsafe partial class D3D12PreviewDevice
         ReadOnlySpan<ParallelDrawPacket> packets,
         int start,
         int count,
+        int initialTopology,
+        byte initialStencilRef,
         BufferView[] vbPool,
         uint[] pushPool,
         ParallelRootArg[] rootArgPool,
+        ConstantView[] deferredCbvPool,
+        ParallelDeferredCbvTable[] deferredCbvTablePool,
+        nint nativeDevice,
+        nuint viewHeapCpu,
+        ulong viewHeapGpu,
+        uint viewIncrement,
+        ref int descriptorSliceUsed,
         CancellationToken cancellationToken)
     {
         nint boundRoot = 0;
         nint boundPso = 0;
-        int boundTopology = 0;
-        int boundStencil = -1;
+        int boundTopology = initialTopology;
+        int boundStencil = initialStencilRef;
         int boundVbOffset = -1;
         int boundVbCount = 0;
         ulong boundIbAddress = 0;
         uint boundIbBytes = 0;
         int boundIbFormat = 0;
+        ulong* boundRootValues = stackalloc ulong[64];
+        ulong boundRootMask = 0UL;
+        int boundPushOffset = -1;
+        int boundPushDwords = 0;
 
         for (int i = 0; i < count; i++)
         {
@@ -871,6 +1199,9 @@ internal sealed unsafe partial class D3D12PreviewDevice
             {
                 ((delegate* unmanaged[Stdcall]<nint, nint, void>)V(list)[30])(list, pkt.RootSignature);
                 boundRoot = pkt.RootSignature;
+                boundRootMask = 0UL;
+                boundPushOffset = -1;
+                boundPushDwords = 0;
             }
             if (boundPso != pkt.PipelineState)
             {
@@ -915,10 +1246,18 @@ internal sealed unsafe partial class D3D12PreviewDevice
             }
             if (pkt.PushConstantRootIndex >= 0 && pkt.PushConstantDwords > 0)
             {
-                fixed (uint* pushPtr = pushPool)
+                bool samePush = boundPushOffset >= 0 && boundPushDwords == pkt.PushConstantDwords &&
+                    pushPool.AsSpan(boundPushOffset, boundPushDwords)
+                        .SequenceEqual(pushPool.AsSpan(pkt.PushConstantOffset, pkt.PushConstantDwords));
+                if (!samePush)
                 {
-                    ((delegate* unmanaged[Stdcall]<nint, int, int, void*, int, void>)V(list)[36])
-                        (list, pkt.PushConstantRootIndex, pkt.PushConstantDwords, pushPtr + pkt.PushConstantOffset, 0);
+                    fixed (uint* pushPtr = pushPool)
+                    {
+                        ((delegate* unmanaged[Stdcall]<nint, int, int, void*, int, void>)V(list)[36])
+                            (list, pkt.PushConstantRootIndex, pkt.PushConstantDwords, pushPtr + pkt.PushConstantOffset, 0);
+                    }
+                    boundPushOffset = pkt.PushConstantOffset;
+                    boundPushDwords = pkt.PushConstantDwords;
                 }
             }
 
@@ -926,8 +1265,35 @@ internal sealed unsafe partial class D3D12PreviewDevice
             for (int a = pkt.RootArgOffset; a < argEnd; a++)
             {
                 var arg = rootArgPool[a];
-                int vtableSlot = arg.Kind switch { 1 => 38, 2 => 40, _ => 32 };
-                ((delegate* unmanaged[Stdcall]<nint, int, ulong, void>)V(list)[vtableSlot])(list, arg.RootIndex, arg.Value);
+                ulong argValue = arg.Value;
+                int vtableSlot;
+                if (arg.Kind == 3)
+                {
+                    var deferred = deferredCbvTablePool[(int)(uint)argValue];
+                    ulong byteOffset = (ulong)deferred.AbsSlot * viewIncrement;
+                    nuint cpu = viewHeapCpu + (nuint)byteOffset;
+                    for (int d = 0; d < deferred.Count; d++)
+                    {
+                        var cbv = deferredCbvPool[deferred.Offset + d];
+                        ((delegate* unmanaged[Stdcall]<nint, ConstantView*, nuint, void>)V(nativeDevice)[17])
+                            (nativeDevice, &cbv, cpu);
+                        cpu += viewIncrement;
+                    }
+                    descriptorSliceUsed += deferred.Count;
+                    argValue = viewHeapGpu + byteOffset;
+                    vtableSlot = 32;
+                }
+                else
+                {
+                    vtableSlot = arg.Kind switch { 1 => 38, 2 => 40, _ => 32 };
+                }
+
+                ulong bit = 1UL << arg.RootIndex;
+                if ((boundRootMask & bit) != 0 && boundRootValues[arg.RootIndex] == argValue)
+                    continue;
+                ((delegate* unmanaged[Stdcall]<nint, int, ulong, void>)V(list)[vtableSlot])(list, arg.RootIndex, argValue);
+                boundRootValues[arg.RootIndex] = argValue;
+                boundRootMask |= bit;
             }
 
             if (pkt.Indexed)

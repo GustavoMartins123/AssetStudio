@@ -91,6 +91,13 @@ internal sealed unsafe partial class D3D12PreviewDevice
         internal int Width, Height;
         internal ulong Done, PendingDone;
         internal CompositionPacket? Loan;
+        internal int LastGeneration;
+        internal long LastSequence;
+        internal long LastSubmittedTimestamp;
+        internal ulong LastReady;
+        internal ulong LastObservedCompleted;
+        internal int ProducerHoldingMutex;
+        internal int LastMutexBusy;
     }
 
     private D3D11PreviewDevice? _compositor;
@@ -303,14 +310,97 @@ internal sealed unsafe partial class D3D12PreviewDevice
         if (slot.Output.IsValid) _compositor!.DestroyTexture(slot.Output);
     }
 
+    internal D3D12BridgeSlotTelemetry[] CaptureBridgeSlotTelemetry()
+    {
+        var slots = Volatile.Read(ref _bridgeSlots);
+        if (slots == null || slots.Length == 0)
+        {
+            return Array.Empty<D3D12BridgeSlotTelemetry>();
+        }
+
+        long now = Stopwatch.GetTimestamp();
+        var result = new D3D12BridgeSlotTelemetry[slots.Length];
+        for (int i = 0; i < slots.Length; i++)
+        {
+            var slot = Volatile.Read(ref slots[i]);
+            if (slot == null)
+            {
+                result[i] = new D3D12BridgeSlotTelemetry(
+                    SlotIndex: i,
+                    Allocated: false,
+                    Width: 0,
+                    Height: 0,
+                    Generation: 0,
+                    Sequence: 0,
+                    ProducerAdapterLuid: AdapterLuid,
+                    ConsumerLoanActive: false,
+                    KeyedMutexHeldByProducer: false,
+                    LastMutexBusy: false,
+                    ReadyFence: 0,
+                    DoneFence: 0,
+                    CompletedFence: 0,
+                    PendingDoneFence: 0,
+                    AgeMilliseconds: 0.0,
+                    BusyReason: null);
+                continue;
+            }
+
+            var loan = Volatile.Read(ref slot.Loan);
+            bool loanActive = loan is { Active: true };
+            bool producerHolding = Volatile.Read(ref slot.ProducerHoldingMutex) != 0;
+            bool lastMutexBusy = Volatile.Read(ref slot.LastMutexBusy) != 0;
+            ulong ready = Volatile.Read(ref slot.LastReady);
+            ulong done = Volatile.Read(ref slot.Done);
+            ulong completed = Volatile.Read(ref slot.LastObservedCompleted);
+            ulong pendingDone = Volatile.Read(ref slot.PendingDone);
+            long submittedTs = Volatile.Read(ref slot.LastSubmittedTimestamp);
+            double ageMs = submittedTs > 0 && now > submittedTs
+                ? (now - submittedTs) * 1000.0 / Stopwatch.Frequency
+                : 0.0;
+
+            string? busyReason = producerHolding
+                ? "keyed-mutex-held-by-producer"
+                : loanActive
+                    ? "consumer-loan-active"
+                    : pendingDone != 0
+                        ? "copy-signal-pending"
+                        : done > completed
+                            ? "copy-fence-pending"
+                            : lastMutexBusy
+                                ? "keyed-mutex-busy"
+                                : null;
+
+            result[i] = new D3D12BridgeSlotTelemetry(
+                SlotIndex: i,
+                Allocated: true,
+                Width: Volatile.Read(ref slot.Width),
+                Height: Volatile.Read(ref slot.Height),
+                Generation: Volatile.Read(ref slot.LastGeneration),
+                Sequence: Volatile.Read(ref slot.LastSequence),
+                ProducerAdapterLuid: AdapterLuid,
+                ConsumerLoanActive: loanActive,
+                KeyedMutexHeldByProducer: producerHolding,
+                LastMutexBusy: lastMutexBusy,
+                ReadyFence: ready,
+                DoneFence: done,
+                CompletedFence: completed,
+                PendingDoneFence: pendingDone,
+                AgeMilliseconds: ageMs,
+                BusyReason: busyReason);
+        }
+
+        return result;
+    }
+
     private void SignalBridgeCopy(BridgeSlot slot)
     {
         BeforeBridgeOperation?.Invoke(BridgeOperation.SignalCopy);
+        ulong pending = Volatile.Read(ref slot.PendingDone);
         Check(((delegate* unmanaged[Stdcall]<nint, nint, ulong, int>)V(_context4)[147])
-            (_context4, slot.Receiver, slot.PendingDone), "Signal D3D11 composition copy");
+            (_context4, slot.Receiver, pending), "Signal D3D11 composition copy");
         ((delegate* unmanaged[Stdcall]<nint, void>)V(_context4)[111])(_context4);
-        slot.Done = slot.PendingDone;
-        slot.PendingDone = 0;
+        Volatile.Write(ref slot.Done, pending);
+        Volatile.Write(ref slot.PendingDone, 0UL);
     }
 
     private int CompositionStatus() => ((delegate* unmanaged[Stdcall]<nint, int>)V(_device5)[39])(_device5);
@@ -321,6 +411,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         // cannot confirm that D3D11 has finished reading the shared texture.
         ulong completed = ((delegate* unmanaged[Stdcall]<nint, ulong>)V(slot.Receiver)[8])(slot.Receiver);
         if (completed == ulong.MaxValue) throw new COMException("Composition fence is unavailable.");
+        Volatile.Write(ref slot.LastObservedCompleted, completed);
         return completed;
     }
 
@@ -351,14 +442,27 @@ internal sealed unsafe partial class D3D12PreviewDevice
         uint cookie = 0;
         Check(((delegate* unmanaged[Stdcall]<nint, nint, uint*, int>)V(_device5)[65])
             (_device5, removed.SafeWaitHandle.DangerousGetHandle(), &cookie), "RegisterDeviceRemovedEvent");
+        ulong target = Volatile.Read(ref slot.Done);
+        ulong completedBefore = Volatile.Read(ref slot.LastObservedCompleted);
+        long waitStart = Stopwatch.GetTimestamp();
         try
         {
             Check(CompositionStatus(), "Composition device status");
             Check(((delegate* unmanaged[Stdcall]<nint, ulong, nint, int>)V(slot.Receiver)[9])
-                (slot.Receiver, slot.Done, complete.SafeWaitHandle.DangerousGetHandle()), "Wait for composition release");
-            WaitHandle.WaitAny([complete, removed]);
-            Check(CompositionStatus(), "Composition device status");
-            if (CompletedBridgeCopy(slot) < slot.Done)
+                (slot.Receiver, target, complete.SafeWaitHandle.DangerousGetHandle()), "Wait for composition release");
+            int signaled = WaitHandle.WaitAny([complete, removed]);
+            int status = CompositionStatus();
+            double elapsedMs = Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds;
+            if (status < 0 || signaled == 1)
+            {
+                RecordCpuWaitEvent(D3D12CpuWaitQueue.Bridge, D3D12CpuWaitReason.CompositionBridgeDrain,
+                    target, completedBefore, completedBefore, elapsedMs, waitStart, deviceRemoved: true);
+                Check(status, "Composition device status");
+            }
+            ulong completedAfter = CompletedBridgeCopy(slot);
+            RecordCpuWaitEvent(D3D12CpuWaitQueue.Bridge, D3D12CpuWaitReason.CompositionBridgeDrain,
+                target, completedBefore, completedAfter, elapsedMs, waitStart, deviceRemoved: false);
+            if (completedAfter < target)
                 throw new InvalidOperationException("D3D11 composition completion was not observed.");
         }
         finally { ((delegate* unmanaged[Stdcall]<nint, uint, void>)V(_device5)[66])(_device5, cookie); }
@@ -415,9 +519,15 @@ internal sealed unsafe partial class D3D12PreviewDevice
             slot ??= slots[index] = CreateBridgeSlot(id.Width, id.Height);
             if (!_compositor!.TryAcquireKeyedMutex(slot.Output, 0, out bool busy))
             {
-                if (busy) continue;
+                if (busy)
+                {
+                    Volatile.Write(ref slot.LastMutexBusy, 1);
+                    continue;
+                }
                 throw new InvalidOperationException("Composition output acquisition failed.");
             }
+            Volatile.Write(ref slot.LastMutexBusy, 0);
+            Volatile.Write(ref slot.ProducerHoldingMutex, 1);
             int releaseStatus;
             try
             {
@@ -428,6 +538,10 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 Submit();
                 ulong ready = checked(slot.Done + 1);
                 ulong done = checked(ready + 1);
+                Volatile.Write(ref slot.LastGeneration, id.Generation);
+                Volatile.Write(ref slot.LastSequence, id.Sequence);
+                Volatile.Write(ref slot.LastReady, ready);
+                Volatile.Write(ref slot.LastSubmittedTimestamp, startTimestamp);
                 Check(((delegate* unmanaged[Stdcall]<nint, nint, ulong, int>)V(_queue)[14])
                     (_queue, slot.Fence, ready), "Signal composition producer");
                 // The producer signal on slot.Fence is queued after Submit()'s internal fence signal;
@@ -436,19 +550,23 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 _unsignaled = true;
                 Check(((delegate* unmanaged[Stdcall]<nint, nint, ulong, int>)V(_context4)[148])
                     (_context4, slot.Receiver, ready), "Wait for D3D12 producer");
-                slot.PendingDone = done;
+                Volatile.Write(ref slot.PendingDone, done);
                 var output = _compositor.CompositionImage(slot.Output);
                 ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)V(_context4)[47])(_context4, output, slot.Opened);
                 SignalBridgeCopy(slot);
                 _nextBridge = (index + 1) % slots.Length;
-                slot.Loan = new(id, index, AdapterLuid, Generation, _compositor.GetTextureSharedHandle(slot.Output), output, done);
+                Volatile.Write(ref slot.Loan, new(id, index, AdapterLuid, Generation, _compositor.GetTextureSharedHandle(slot.Output), output, done));
             }
             catch (Exception error)
             {
                 InvalidateQueue(error);
                 throw;
             }
-            finally { releaseStatus = _compositor.ReleaseCompositionMutex(slot.Output); }
+            finally
+            {
+                releaseStatus = _compositor.ReleaseCompositionMutex(slot.Output);
+                Volatile.Write(ref slot.ProducerHoldingMutex, 0);
+            }
             if (releaseStatus < 0)
             {
                 slot.Loan?.Return();

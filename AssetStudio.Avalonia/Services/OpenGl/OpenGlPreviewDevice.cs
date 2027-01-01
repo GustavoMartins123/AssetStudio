@@ -899,7 +899,13 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         return _bufferAllocator.MapDynamicBuffer(buffer, noOverwrite);
     }
 
-    public void UnmapDynamicBuffer(GpuBufferHandle buffer)
+    public void UnmapDynamicBuffer(GpuBufferHandle buffer) =>
+        UnmapDynamicBufferCore(buffer, writtenBytes: -1);
+
+    public void UnmapDynamicBuffer(GpuBufferHandle buffer, int writtenBytes) =>
+        UnmapDynamicBufferCore(buffer, writtenBytes);
+
+    private void UnmapDynamicBufferCore(GpuBufferHandle buffer, int writtenBytes)
     {
         var resource = _resources.GetBuffer(buffer);
         try
@@ -911,6 +917,12 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             if (resource.Kind == PreviewBufferKind.Vertex)
             {
                 _bindingDirty |= GlBindingDirtyFlags.VertexStreams;
+            }
+            int maxBytes = (int)Math.Min(Math.Max(0L, resource.ByteSize), int.MaxValue);
+            int recorded = writtenBytes >= 0 ? Math.Min(writtenBytes, maxBytes) : maxBytes;
+            if (recorded > 0)
+            {
+                ActiveProfiler?.RecordUpload(recorded);
             }
         }
     }

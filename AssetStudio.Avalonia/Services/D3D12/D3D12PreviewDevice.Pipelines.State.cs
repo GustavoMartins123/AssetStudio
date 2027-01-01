@@ -61,6 +61,37 @@ internal sealed unsafe partial class D3D12PreviewDevice
             colors = (ulong)checked((byte)DxFormat(cf, srgb));
             count = 1;
         }
+        return MakeAttachmentKeyCore(colors, count, depthFormat, sampleCount, topology, includeStencil);
+    }
+
+    internal static AttachmentKey MakeAttachmentKey(
+        System.Collections.Generic.IReadOnlyList<PreviewTextureFormat>? colorFormats,
+        PreviewTextureFormat? depthFormat = null,
+        int sampleCount = 1,
+        PreviewPrimitiveTopology topology = PreviewPrimitiveTopology.TriangleList,
+        bool includeStencil = false,
+        bool srgb = false)
+    {
+        ulong colors = 0;
+        int count = 0;
+        if (colorFormats is { Count: > 0 })
+        {
+            int limit = Math.Min(colorFormats.Count, 8);
+            count = limit;
+            for (int i = 0; i < limit; i++)
+                colors |= (ulong)checked((byte)DxFormat(colorFormats[i], srgb)) << (8 * i);
+        }
+        return MakeAttachmentKeyCore(colors, count, depthFormat, sampleCount, topology, includeStencil);
+    }
+
+    private static AttachmentKey MakeAttachmentKeyCore(
+        ulong colors,
+        int count,
+        PreviewTextureFormat? depthFormat,
+        int sampleCount,
+        PreviewPrimitiveTopology topology,
+        bool includeStencil)
+    {
         int depth = 0;
         if (depthFormat is { } df)
         {

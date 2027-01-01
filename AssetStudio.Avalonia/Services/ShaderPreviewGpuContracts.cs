@@ -722,7 +722,12 @@ internal readonly record struct PreviewTextureDesc(
     bool IncludeStencil = false,
     bool SharedKeyedMutex = false,
     bool BgraOrder = false,
-    bool GenerateMips = false);
+    bool GenerateMips = false)
+{
+    internal NumericsVector4? OptimizedClearColor { get; init; }
+    internal float? OptimizedClearDepth { get; init; }
+    internal byte OptimizedClearStencil { get; init; }
+}
 
 internal readonly record struct PreviewTextureSubresource(
     int Offset,
@@ -935,6 +940,8 @@ internal interface IShaderPreviewDevice : IDisposable
         throw new NotSupportedException($"{BackendName} does not support mapping dynamic buffers.");
     void UnmapDynamicBuffer(GpuBufferHandle buffer) =>
         throw new NotSupportedException($"{BackendName} does not support unmapping dynamic buffers.");
+    void UnmapDynamicBuffer(GpuBufferHandle buffer, int writtenBytes) =>
+        UnmapDynamicBuffer(buffer);
 
     GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride);
     void DestroyComputeBuffer(GpuComputeBufferHandle buffer) { }

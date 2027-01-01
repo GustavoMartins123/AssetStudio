@@ -386,10 +386,21 @@ internal sealed unsafe partial class D3D11PreviewDevice
         return (nint)mapped.Data;
     }
 
-    public void UnmapDynamicBuffer(GpuBufferHandle buffer)
+    public void UnmapDynamicBuffer(GpuBufferHandle buffer) =>
+        UnmapDynamicBufferCore(buffer, writtenBytes: -1);
+
+    public void UnmapDynamicBuffer(GpuBufferHandle buffer, int writtenBytes) =>
+        UnmapDynamicBufferCore(buffer, writtenBytes);
+
+    private void UnmapDynamicBufferCore(GpuBufferHandle buffer, int writtenBytes)
     {
         var resource = GetBuffer(buffer);
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 15))(_context, resource.Buffer, 0);
+        int recorded = writtenBytes >= 0 ? Math.Min(writtenBytes, resource.ByteWidth) : resource.ByteWidth;
+        if (recorded > 0)
+        {
+            ActiveProfiler?.RecordUpload(recorded);
+        }
     }
 
     public void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data)

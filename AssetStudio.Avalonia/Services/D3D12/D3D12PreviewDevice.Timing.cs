@@ -306,7 +306,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
             }
             if (target != 0)
             {
-                _owner.Wait(target);
+                _owner.Wait(target, D3D12CpuWaitReason.TimestampProfilerDrain);
             }
             PollCompletedSlots();
         }

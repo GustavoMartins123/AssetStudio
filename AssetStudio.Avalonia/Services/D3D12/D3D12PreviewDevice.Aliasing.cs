@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -53,7 +54,14 @@ internal sealed unsafe partial class D3D12PreviewDevice
         int TargetFormat,
         int SrvFormat,
         int Stride,
-        PreviewBufferKind BufferKind);
+        PreviewBufferKind BufferKind,
+        bool HasClearValue = false,
+        int ClearFormat = 0,
+        float ClearR = 0f,
+        float ClearG = 0f,
+        float ClearB = 0f,
+        float ClearA = 0f,
+        byte ClearStencil = 0);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct InfoQueueFilterDesc
@@ -484,12 +492,45 @@ internal sealed unsafe partial class D3D12PreviewDevice
                         Check(((delegate* unmanaged[Stdcall]<nint, nint, ulong, int>)V(_queue)[15])
                             (_queue, fence, signalValue), "CommandQueue.Wait(Residency)");
                         ulong observed = ((delegate* unmanaged[Stdcall]<nint, ulong>)V(fence)[8])(fence);
+                        if (observed == ulong.MaxValue)
+                        {
+                            int reason = ((delegate* unmanaged[Stdcall]<nint, int>)V(_device)[37])(_device);
+                            RecordCpuWaitEvent(D3D12CpuWaitQueue.Residency, D3D12CpuWaitReason.ResidencyMakeResident,
+                                signalValue, observed, observed, 0.0, Stopwatch.GetTimestamp(), deviceRemoved: true);
+                            var err = new COMException(
+                                "D3D12 device removed during residency fence check.",
+                                reason < 0 ? reason : unchecked((int)0x887A0005));
+                            InvalidateQueue(err);
+                            throw err;
+                        }
                         if (observed < signalValue)
                         {
+                            long waitStart = Stopwatch.GetTimestamp();
                             var ev = _residencyEvent!;
                             Check(((delegate* unmanaged[Stdcall]<nint, ulong, nint, int>)V(fence)[9])
                                 (fence, signalValue, ev.SafeWaitHandle.DangerousGetHandle()), "Residency.SetEventOnCompletion");
                             ev.WaitOne();
+                            ulong afterWait = ((delegate* unmanaged[Stdcall]<nint, ulong>)V(fence)[8])(fence);
+                            double elapsedMs = Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds;
+                            bool removed = afterWait == ulong.MaxValue;
+                            RecordCpuWaitEvent(D3D12CpuWaitQueue.Residency, D3D12CpuWaitReason.ResidencyMakeResident,
+                                signalValue, observed, removed ? observed : afterWait, elapsedMs, waitStart, deviceRemoved: removed);
+                            if (ActiveProfiler != null) ActiveProfiler.WaitMilliseconds += elapsedMs;
+                            if (removed)
+                            {
+                                int reason = ((delegate* unmanaged[Stdcall]<nint, int>)V(_device)[37])(_device);
+                                var err = new COMException(
+                                    "D3D12 device removed during residency fence wait.",
+                                    reason < 0 ? reason : unchecked((int)0x887A0005));
+                                InvalidateQueue(err);
+                                throw err;
+                            }
+                            if (afterWait < signalValue)
+                            {
+                                var err = new InvalidOperationException("D3D12 residency fence completion was not observed.");
+                                InvalidateQueue(err);
+                                throw err;
+                            }
                         }
                         madeResidentAsync = true;
                         ResidencyAsyncMakeResidentCalls++;
@@ -850,6 +891,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         ObjectDisposedException.ThrowIf(_disposed, this);
         var bucket = EnsureTransientHeapBucket(heapFlags, bucketPeakBytes);
         var heap = bucket.Heap!;
+        bool hasClearValue = TryBuildOptimizedClearValue(in resourceDesc, in effectiveDesc, targetFormat, out var clearValue);
         var key = new TransientAliasingResourceKey(
             heap.Ptr,
             heapOffset,
@@ -866,7 +908,14 @@ internal sealed unsafe partial class D3D12PreviewDevice
             targetFormat,
             srvFormat,
             0,
-            default);
+            default,
+            hasClearValue,
+            hasClearValue ? clearValue.Format : 0,
+            hasClearValue ? clearValue.R : 0f,
+            hasClearValue ? clearValue.G : 0f,
+            hasClearValue ? clearValue.B : 0f,
+            hasClearValue ? clearValue.A : 0f,
+            hasClearValue ? clearValue.Stencil : (byte)0);
 
         if (bucket.CachedResources.TryGetValue(key, out int existingId) && _resources.TryGetValue(existingId, out var existing))
         {
@@ -877,8 +926,9 @@ internal sealed unsafe partial class D3D12PreviewDevice
         nint ptr = 0;
         ResourceDesc desc = resourceDesc;
         Guid iid = new("696442be-a72e-4059-bc79-5b5c98040fad");
+        ClearValue* clearPtr = hasClearValue ? &clearValue : null;
         Check(((delegate* unmanaged[Stdcall]<nint, nint, long, ResourceDesc*, int, void*, Guid*, nint*, int>)V(_device)[29])
-            (_device, heap.Ptr, heapOffset, &desc, 0, null, &iid, &ptr), "CreatePlacedResource(TransientTexture)");
+            (_device, heap.Ptr, heapOffset, &desc, 0, clearPtr, &iid, &ptr), "CreatePlacedResource(TransientTexture)");
 
         int id = 0;
         try

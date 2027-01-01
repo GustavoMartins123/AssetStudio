@@ -66,16 +66,32 @@ internal sealed unsafe partial class D3D12PreviewDevice
         return value;
     }
 
-    private void WaitCopyFenceOnCpu(ulong value)
+    private void WaitCopyFenceOnCpu(ulong value, D3D12CpuWaitReason reason = D3D12CpuWaitReason.Unspecified)
     {
-        if (value == 0 || _copyFence == 0 || CopyCompletedValue() >= value) return;
+        if (value == 0 || _copyFence == 0) return;
+        ulong completedBefore = CopyCompletedValue();
+        if (completedBefore >= value) return;
         long start = Stopwatch.GetTimestamp();
         Check(((delegate* unmanaged[Stdcall]<nint, ulong, nint, int>)V(_copyFence)[9])
             (_copyFence, value, _copyCompleted!.SafeWaitHandle.DangerousGetHandle()), "COPY.SetEventOnCompletion");
         _copyCompleted.WaitOne();
-        if (CopyCompletedValue() < value)
+        ulong completedAfter;
+        try
+        {
+            completedAfter = CopyCompletedValue();
+        }
+        catch
+        {
+            double failedElapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            RecordCpuWaitEvent(D3D12CpuWaitQueue.Copy, reason, value, completedBefore, completedBefore, failedElapsedMs, start, deviceRemoved: true);
+            if (ActiveProfiler != null) ActiveProfiler.WaitMilliseconds += failedElapsedMs;
+            throw;
+        }
+        double elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        RecordCpuWaitEvent(D3D12CpuWaitQueue.Copy, reason, value, completedBefore, completedAfter, elapsedMs, start, deviceRemoved: false);
+        if (ActiveProfiler != null) ActiveProfiler.WaitMilliseconds += elapsedMs;
+        if (completedAfter < value)
             throw new InvalidOperationException("D3D12 COPY fence completion was not observed.");
-        if (ActiveProfiler != null) ActiveProfiler.WaitMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
     }
 
     private CopyFrame BeginCopyRecording()
@@ -84,7 +100,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         if (_lost) throw Invalidated();
         if (_copyRecording != null) return _copyRecording;
         var frame = _copyFrames[_copyCursor] ??= new CopyFrame();
-        WaitCopyFenceOnCpu(frame.Fence);
+        WaitCopyFenceOnCpu(frame.Fence, D3D12CpuWaitReason.CopySlotReuse);
         try
         {
             if (frame.Commands == 0)
@@ -247,7 +263,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         if (_copyRecording != null && _copyRecording.HasCommands && resource.CopyFence > _copySubmitted)
             FlushCopyQueue();
         if (resource.CopyFence > CopyCompletedValue())
-            WaitCopyFenceOnCpu(resource.CopyFence);
+            WaitCopyFenceOnCpu(resource.CopyFence, D3D12CpuWaitReason.ResourceDestroyCopyDrain);
         resource.CopyFence = 0;
     }
 
@@ -326,10 +342,11 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 _copySubmitted = next;
                 _copyUnsignaled = false;
             }
-            WaitCopyFenceOnCpu(_copySubmitted);
+            WaitCopyFenceOnCpu(_copySubmitted, D3D12CpuWaitReason.CopyQueueDrain);
         }
-        catch (COMException) when (_device != 0 && ((delegate* unmanaged[Stdcall]<nint, int>)V(_device)[37])(_device) < 0)
+        catch (COMException ex) when (_device != 0 && ((delegate* unmanaged[Stdcall]<nint, int>)V(_device)[37])(_device) is int removedReason && removedReason < 0)
         {
+            RecordRemoval(ex, removedReason);
             _lost = true;
         }
     }

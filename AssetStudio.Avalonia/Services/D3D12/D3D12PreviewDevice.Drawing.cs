@@ -73,9 +73,13 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private nuint _boundDepth;
     private (int X, int Y, int Width, int Height) _boundViewport;
     private int _boundStencil = -1, _boundTopology;
-    private readonly GpuTextureHandle[] _lastAdditionalColorTargets = new GpuTextureHandle[6];
+    private readonly GpuTextureHandle[] _lastAdditionalColorTargets = new GpuTextureHandle[7];
     private int _lastAdditionalColorTargetCount;
+    private int _lastAdditionalColorStartSlot;
     private ulong _passStateGeneration = 1, _cachedPassStateGeneration, _passTargetIdEpoch = 1;
+    private int _activePassWriteMinId = int.MaxValue, _activePassWriteMaxId = int.MinValue;
+    private ulong _activePassWriteIdBloom;
+    private bool _hasActiveGraphicsUavs;
     private bool _passAttachmentValid, _hasPass;
     private AttachmentKey _passAttachmentKey;
     private bool _vertexStreamsDirty = true, _indexBufferDirty = true;
@@ -123,12 +127,14 @@ internal sealed unsafe partial class D3D12PreviewDevice
         _passAttachmentValid = false;
         _hasPass = false;
         _lastAdditionalColorTargetCount = 0;
+        _lastAdditionalColorStartSlot = 0;
         Array.Clear(_lastAdditionalColorTargets);
         _vertexStreamsDirty = true;
         _indexBufferDirty = true;
         _fastVertexSubmission = ulong.MaxValue;
         _fastIndexSubmission = ulong.MaxValue;
         _passStateGeneration++;
+        _hasActiveGraphicsUavs = _pass.AppendTarget.IsValid;
         _lastGraphicsProgramId = 0;
         _lastGraphicsProgram = null;
         _lastComputeProgramId = 0;
@@ -302,9 +308,52 @@ internal sealed unsafe partial class D3D12PreviewDevice
             _lastAdditionalColorTargets[i] = default;
     }
 
+    internal int ResolveAdditionalColorStartSlot(in PreviewRenderPassDesc pass)
+    {
+        if (pass.AdditionalColorTargets is not { Count: > 0 } extra) return 0;
+        if (pass.SecondaryColorTarget.IsValid) return 2;
+        int expected = pass.Pipeline.IsValid && _graphicsPrograms.TryGetValue(pass.Pipeline.Id, out var program)
+            ? program.Description.EffectiveColorTargetCount
+            : 0;
+        return expected - extra.Count == 2 ? 2 : 1;
+    }
+
+    internal int ResolvePassColorTargets(in PreviewRenderPassDesc pass, Span<GpuTextureHandle> targets)
+    {
+        targets.Clear();
+        int extent = 0;
+        if (pass.ColorTarget.IsValid)
+        {
+            targets[0] = pass.ColorTarget;
+            extent = 1;
+        }
+        if (pass.SecondaryColorTarget.IsValid)
+        {
+            targets[1] = pass.SecondaryColorTarget;
+            extent = 2;
+        }
+        if (pass.AdditionalColorTargets is not { Count: > 0 } extra)
+            return extent;
+
+        // HDRP passes every attachment after RT0 in AdditionalColorTargets; sparse callers leave RT1 unbound.
+        int first = ResolveAdditionalColorStartSlot(in pass);
+        if (extra.Count > targets.Length - first)
+            throw new ArgumentException("Invalid D3D12 viewport or color target count.");
+        for (int i = 0; i < extra.Count; i++)
+        {
+            var handle = extra[i];
+            if (!handle.IsValid) continue;
+            targets[first + i] = handle;
+            extent = first + i + 1;
+        }
+        return extent;
+    }
+
     public void SetRenderPass(PreviewRenderPassDesc pass)
     {
-        if (pass.ViewportWidth <= 0 || pass.ViewportHeight <= 0 || pass.AdditionalColorTargets is { Count: > 6 })
+        int additionalStart = ResolveAdditionalColorStartSlot(in pass);
+        if (pass.ViewportWidth <= 0 || pass.ViewportHeight <= 0 ||
+            (pass.AdditionalColorTargets is { Count: > 0 } extra && extra.Count > 8 - additionalStart))
             throw new ArgumentException("Invalid D3D12 viewport or color target count.");
         if (pass.AppendTarget.IsValid) ResetCounter(Get(pass.AppendTarget.Id), 0);
         bool sameTargets = _hasPass &&
@@ -314,6 +363,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
             _pass.AppendTarget == pass.AppendTarget &&
             _pass.RenderTargetArraySlice == pass.RenderTargetArraySlice &&
             _pass.RenderTargetMipSlice == pass.RenderTargetMipSlice &&
+            _lastAdditionalColorStartSlot == additionalStart &&
             AdditionalTargetsMatchSnapshot(pass.AdditionalColorTargets);
         bool sameViewportAndStencil = _hasPass &&
             _pass.ViewportX == pass.ViewportX &&
@@ -325,7 +375,9 @@ internal sealed unsafe partial class D3D12PreviewDevice
         _hasPass = true;
         if (!sameTargets)
         {
+            _lastAdditionalColorStartSlot = additionalStart;
             SnapshotAdditionalTargets(pass.AdditionalColorTargets);
+            UpdateActivePassWriteFilter(in pass);
             _passAttachmentValid = false;
             _passStateGeneration++;
             _passTargetIdEpoch++;
@@ -333,6 +385,31 @@ internal sealed unsafe partial class D3D12PreviewDevice
         else if (!sameViewportAndStencil)
         {
             _passStateGeneration++;
+        }
+        _hasActiveGraphicsUavs = pass.AppendTarget.IsValid || GraphicsPipelineHasUavs(pass.Pipeline);
+    }
+
+    private void UpdateActivePassWriteFilter(in PreviewRenderPassDesc pass)
+    {
+        int minId = int.MaxValue;
+        int maxId = int.MinValue;
+        ulong bloom = 0UL;
+        Include(pass.ColorTarget.Id, ref minId, ref maxId, ref bloom);
+        Include(pass.SecondaryColorTarget.Id, ref minId, ref maxId, ref bloom);
+        Include(pass.DepthTarget.Id, ref minId, ref maxId, ref bloom);
+        Include(pass.AppendTarget.Id, ref minId, ref maxId, ref bloom);
+        if (pass.AdditionalColorTargets is { } extra)
+            for (int i = 0; i < extra.Count; i++) Include(extra[i].Id, ref minId, ref maxId, ref bloom);
+        _activePassWriteMinId = minId;
+        _activePassWriteMaxId = maxId;
+        _activePassWriteIdBloom = bloom;
+
+        static void Include(int id, ref int min, ref int max, ref ulong mask)
+        {
+            if (id == 0) return;
+            if (id < min) min = id;
+            if (id > max) max = id;
+            mask |= 1UL << (id & 63);
         }
     }
 
@@ -347,13 +424,12 @@ internal sealed unsafe partial class D3D12PreviewDevice
         else
         {
             var p = _pass;
-            int count = p.SecondaryColorTarget.IsValid ? 2 : p.ColorTarget.IsValid ? 1 : 0;
-            if (p.AdditionalColorTargets is { } additional)
-                for (int i = 0; i < additional.Count; i++) if (additional[i].IsValid) count = i + 3;
+            Span<GpuTextureHandle> colorSlots = stackalloc GpuTextureHandle[8];
+            int count = ResolvePassColorTargets(in p, colorSlots);
             nuint* colors = stackalloc nuint[8];
             for (int i = 0; i < count; i++)
             {
-                var handle = i switch { 0 => p.ColorTarget, 1 => p.SecondaryColorTarget, _ => p.AdditionalColorTargets![i - 2] };
+                var handle = colorSlots[i];
                 colors[i] = handle.IsValid ? Target(Get(handle.Id), p.RenderTargetArraySlice, p.RenderTargetMipSlice) : NullTarget();
             }
             nuint depth = p.DepthTarget.IsValid ? Target(Get(p.DepthTarget.Id), p.RenderTargetArraySlice) : 0;
@@ -588,22 +664,20 @@ internal sealed unsafe partial class D3D12PreviewDevice
     {
         if (instanceCount < 0 || startInstance < 0) throw new ArgumentOutOfRangeException(nameof(instanceCount));
         PrepareDraw(true, startIndex, indexCount);
-        FlushBarriers(commitPromotions: true);
         nint list = List;
         ((delegate* unmanaged[Stdcall]<nint, int, int, int, int, int, void>)V(list)[13])
             (list, indexCount, instanceCount, startIndex, baseVertex, startInstance);
         DirectDrawCalls++;
-        MarkActiveGraphicsUavsDirty();
+        if (_hasActiveGraphicsUavs) MarkActiveGraphicsUavsDirty();
     }
 
     public void DrawVertices(int vertexCount)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(vertexCount);
         PrepareDraw(false);
-        FlushBarriers(commitPromotions: true);
         nint list = List;
         ((delegate* unmanaged[Stdcall]<nint, int, int, int, int, void>)V(list)[12])(list, vertexCount, 1, 0, 0);
         DirectDrawCalls++;
-        MarkActiveGraphicsUavsDirty();
+        if (_hasActiveGraphicsUavs) MarkActiveGraphicsUavsDirty();
     }
 }

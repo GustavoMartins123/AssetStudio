@@ -106,7 +106,13 @@ internal sealed unsafe partial class D3D12PreviewDevice : IShaderPreviewDevice
         long AsyncComputeDispatches = 0,
         long CrossQueueFenceWaits = 0,
         long ParallelRecordPasses = 0,
-        long ParallelCommandListsSubmitted = 0);
+        long ParallelCommandListsSubmitted = 0,
+        long ParallelDrawPacketsRecorded = 0,
+        long DescriptorsCreated = 0,
+        long PersistentSrvTableHits = 0,
+        long PersistentSrvTableMisses = 0,
+        long PersistentSrvTableEvictions = 0,
+        int PersistentSrvActiveTables = 0);
 
     internal D3D12TelemetrySnapshot CaptureTelemetrySnapshot() => new(
         RootCbvCalls: RootCbvCalls,
@@ -158,7 +164,13 @@ internal sealed unsafe partial class D3D12PreviewDevice : IShaderPreviewDevice
         AsyncComputeDispatches: AsyncComputeDispatches,
         CrossQueueFenceWaits: CrossQueueFenceWaits,
         ParallelRecordPasses: ParallelRecordPasses,
-        ParallelCommandListsSubmitted: ParallelCommandListsSubmitted);
+        ParallelCommandListsSubmitted: ParallelCommandListsSubmitted,
+        ParallelDrawPacketsRecorded: ParallelDrawPacketsRecorded,
+        DescriptorsCreated: DescriptorsCreated,
+        PersistentSrvTableHits: PersistentSrvTableHits,
+        PersistentSrvTableMisses: PersistentSrvTableMisses,
+        PersistentSrvTableEvictions: PersistentSrvTableEvictions,
+        PersistentSrvActiveTables: PersistentSrvActiveTables);
 
     internal static ShaderPreviewBackendSupport Probe()
     {
@@ -234,6 +246,7 @@ internal sealed unsafe partial class D3D12PreviewDevice : IShaderPreviewDevice
             OptimizationPolicy = policy.Report;
             _pageSize = policy.PlacedHeapPageSizeBytes;
             _cachePassState = policy.StateCache;
+            PersistentSrvTablesEnabled = policy.PersistentSrvTables;
             _batchBarriers = policy.BarrierBatching;
             PoolDynamicBuffers = policy.DynamicBufferPooling;
             TrimUploadPages = policy.TrimUploadPages;

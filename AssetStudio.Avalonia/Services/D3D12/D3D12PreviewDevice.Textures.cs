@@ -296,7 +296,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         var layout = program.Layout;
         var frame = Current;
         var pages = frame.Pages ??= new();
-        nint list = frame.Commands;
+        nint list = frame.ActiveCommands;
 
         int srvRootIndex = -1;
         int cbvTableRootIndex = -1;
@@ -539,12 +539,26 @@ internal sealed unsafe partial class D3D12PreviewDevice
             (list, &dst, 0, 0, 0, &src, null);
     }
 
+    private static int CopyFormatFamily(int dxgiFormat) => dxgiFormat switch
+    {
+        28 or 29 => 27, // R8G8B8A8_UNORM / SRGB
+        87 or 91 => 90, // B8G8R8A8_UNORM / SRGB
+        71 or 72 => 70, // BC1_UNORM / SRGB
+        74 or 75 => 73, // BC2_UNORM / SRGB
+        77 or 78 => 76, // BC3_UNORM / SRGB
+        98 or 99 => 97, // BC7_UNORM / SRGB
+        _ => dxgiFormat
+    };
+
     public void CopyColor(GpuTextureHandle source, GpuTextureHandle destination, bool resolveMultisample)
     {
         var src = Get(source.Id);
         var dst = Get(destination.Id);
+        bool compatibleFormat = resolveMultisample
+            ? src.Desc.Format == dst.Desc.Format
+            : CopyFormatFamily(src.Desc.Format) == CopyFormatFamily(dst.Desc.Format);
         if (src == dst || src.Desc.Dimension != dst.Desc.Dimension || src.Desc.Width != dst.Desc.Width || src.Desc.Height != dst.Desc.Height ||
-            src.Desc.DepthOrArray != dst.Desc.DepthOrArray || src.Desc.Format != dst.Desc.Format)
+            src.Desc.DepthOrArray != dst.Desc.DepthOrArray || !compatibleFormat)
             throw new ArgumentException("D3D12 copy requires distinct compatible textures.");
         if (resolveMultisample)
         {
@@ -580,8 +594,8 @@ internal sealed unsafe partial class D3D12PreviewDevice
         var dst = Get(destination.Id);
         int from = Subresource(src, sourceSlice, sourceMip);
         int to = Subresource(dst, destinationSlice, destinationMip);
-        if (src == dst && from == to || src.Desc.Format != dst.Desc.Format || src.Desc.Samples != dst.Desc.Samples ||
-            src.Desc.Dimension != dst.Desc.Dimension ||
+        if (src == dst && from == to || CopyFormatFamily(src.Desc.Format) != CopyFormatFamily(dst.Desc.Format) ||
+            src.Desc.Samples != dst.Desc.Samples || src.Desc.Dimension != dst.Desc.Dimension ||
             Math.Max(1, src.Texture.Depth >> sourceMip) != Math.Max(1, dst.Texture.Depth >> destinationMip) ||
             Math.Max(1, src.Texture.Width >> sourceMip) != Math.Max(1, dst.Texture.Width >> destinationMip) ||
             Math.Max(1, src.Texture.Height >> sourceMip) != Math.Max(1, dst.Texture.Height >> destinationMip))
@@ -666,7 +680,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         Transition(r, CopySource, copySubresource);
         CopyTexture(new() { Ptr = buffer, Type = 1, Layout = layout }, new() { Ptr = r.Ptr });
         profiler?.EndTransfer();
-        Wait(Submit());
+        Wait(Submit(), D3D12CpuWaitReason.SynchronousReadback);
         long start = Stopwatch.GetTimestamp();
         bool twoPlaneDepth = r.Desc.Format == 19 && bytes == 8 * width;
         if (!packed && !bgra && !twoPlaneDepth && layout.Pitch == stride)

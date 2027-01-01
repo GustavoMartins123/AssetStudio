@@ -274,10 +274,12 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private nint Allocate(Resource resource)
     {
         ResourceDesc desc = resource.Desc;
+        bool hasCommittedClear = TryBuildOptimizedClearValue(in desc, in resource.Texture, resource.TargetFormat, out var committedClear);
+        ClearValue* committedClearPtr = hasCommittedClear ? &committedClear : null;
         if (_pageSize == 0 || desc.Samples > 1)
         {
             DedicatedAllocationCount++;
-            return Committed(desc, 1, 0);
+            return Committed(desc, 1, 0, committedClearPtr);
         }
 
         int minAlignment = resource.IsBuffer && resource.Kind == PreviewBufferKind.Constant ? 256 : 1;
@@ -287,7 +289,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         if (alignment > DefaultHeapAlignment)
         {
             DedicatedAllocationCount++;
-            return Committed(desc, 1, 0);
+            return Committed(desc, 1, 0, committedClearPtr);
         }
 
         int flags = ResolveHeapFlags(in adjustedDesc);
@@ -309,14 +311,14 @@ internal sealed unsafe partial class D3D12PreviewDevice
             if (useDedicated)
             {
                 DedicatedAllocationCount++;
-                return Committed(desc, 1, 0);
+                return Committed(desc, 1, 0, committedClearPtr);
             }
 
             nint pointer = CreateDefaultHeap(slabSize, flags);
             if (pointer == 0)
             {
                 DedicatedAllocationCount++;
-                return Committed(desc, 1, 0);
+                return Committed(desc, 1, 0, committedClearPtr);
             }
             try
             {
@@ -340,8 +342,10 @@ internal sealed unsafe partial class D3D12PreviewDevice
             bool isRtOrDsv = !resource.IsBuffer && (placedDesc.Flags & 3) != 0;
             int rtOrDsvState = (placedDesc.Flags & 1) != 0 ? 4 : 16;
             int initialState = isRtOrDsv && !EnhancedBarriersEnabled ? rtOrDsvState : 0;
+            bool hasPlacedClear = TryBuildOptimizedClearValue(in placedDesc, in resource.Texture, resource.TargetFormat, out var placedClear);
+            ClearValue* placedClearPtr = hasPlacedClear ? &placedClear : null;
             Check(((delegate* unmanaged[Stdcall]<nint, nint, long, ResourceDesc*, int, void*, Guid*, nint*, int>)V(_device)[29])
-                (_device, page!.Ptr, offset, &placedDesc, initialState, null, &id, &ptr), "CreatePlacedResource");
+                (_device, page!.Ptr, offset, &placedDesc, initialState, placedClearPtr, &id, &ptr), "CreatePlacedResource");
             resource.Desc = placedDesc;
             resource.State = initialState;
 

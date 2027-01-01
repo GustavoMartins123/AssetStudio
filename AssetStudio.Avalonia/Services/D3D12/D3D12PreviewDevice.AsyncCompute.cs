@@ -91,16 +91,32 @@ internal sealed unsafe partial class D3D12PreviewDevice : IAsyncComputePlanDevic
         return value;
     }
 
-    private void WaitComputeFenceOnCpu(ulong value)
+    private void WaitComputeFenceOnCpu(ulong value, D3D12CpuWaitReason reason = D3D12CpuWaitReason.Unspecified)
     {
-        if (value == 0 || _computeFence == 0 || ComputeCompletedValue() >= value) return;
+        if (value == 0 || _computeFence == 0) return;
+        ulong completedBefore = ComputeCompletedValue();
+        if (completedBefore >= value) return;
         long start = Stopwatch.GetTimestamp();
         Check(((delegate* unmanaged[Stdcall]<nint, ulong, nint, int>)V(_computeFence)[9])
             (_computeFence, value, _computeCompleted!.SafeWaitHandle.DangerousGetHandle()), "COMPUTE.SetEventOnCompletion");
         _computeCompleted.WaitOne();
-        if (ComputeCompletedValue() < value)
+        ulong completedAfter;
+        try
+        {
+            completedAfter = ComputeCompletedValue();
+        }
+        catch
+        {
+            double failedElapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            RecordCpuWaitEvent(D3D12CpuWaitQueue.Compute, reason, value, completedBefore, completedBefore, failedElapsedMs, start, deviceRemoved: true);
+            if (ActiveProfiler != null) ActiveProfiler.WaitMilliseconds += failedElapsedMs;
+            throw;
+        }
+        double elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        RecordCpuWaitEvent(D3D12CpuWaitQueue.Compute, reason, value, completedBefore, completedAfter, elapsedMs, start, deviceRemoved: false);
+        if (ActiveProfiler != null) ActiveProfiler.WaitMilliseconds += elapsedMs;
+        if (completedAfter < value)
             throw new InvalidOperationException("D3D12 COMPUTE fence completion was not observed.");
-        if (ActiveProfiler != null) ActiveProfiler.WaitMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
     }
 
     private void QueueDirectWaitForCompute()
@@ -126,7 +142,7 @@ internal sealed unsafe partial class D3D12PreviewDevice : IAsyncComputePlanDevic
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_lost) throw Invalidated();
         var frame = _computeFrames[_computeCursor] ??= new ComputeFrame();
-        WaitComputeFenceOnCpu(frame.Fence);
+        WaitComputeFenceOnCpu(frame.Fence, D3D12CpuWaitReason.ComputeSlotReuse);
         try
         {
             if (frame.Commands == 0)
@@ -223,7 +239,7 @@ internal sealed unsafe partial class D3D12PreviewDevice : IAsyncComputePlanDevic
     {
         if (_disposed || _lost || _computeQueue == 0 || resource.ComputeFence == 0) return;
         if (resource.ComputeFence > ComputeCompletedValue())
-            WaitComputeFenceOnCpu(resource.ComputeFence);
+            WaitComputeFenceOnCpu(resource.ComputeFence, D3D12CpuWaitReason.ResourceDestroyComputeDrain);
         resource.ComputeFence = 0;
     }
 
@@ -699,6 +715,8 @@ internal sealed unsafe partial class D3D12PreviewDevice : IAsyncComputePlanDevic
                 resource.UavDirty = false;
                 if (resource.SubUavDirty != null) Array.Fill(resource.SubUavDirty, false);
             }
+            if (_asyncComputeBindingsScratch.Count > 0)
+                _stateEpoch++;
 
             Check(((delegate* unmanaged[Stdcall]<nint, int>)V(cmdList)[9])(cmdList), "ComputeCommandList.Close");
             ((delegate* unmanaged[Stdcall]<nint, int, nint*, void>)V(_computeQueue)[10])(_computeQueue, 1, &cmdList);
@@ -844,10 +862,11 @@ internal sealed unsafe partial class D3D12PreviewDevice : IAsyncComputePlanDevic
                 _computeSubmitted = next;
                 _computeUnsignaled = false;
             }
-            WaitComputeFenceOnCpu(_computeSubmitted);
+            WaitComputeFenceOnCpu(_computeSubmitted, D3D12CpuWaitReason.ComputeQueueDrain);
         }
-        catch (COMException) when (_device != 0 && ((delegate* unmanaged[Stdcall]<nint, int>)V(_device)[37])(_device) < 0)
+        catch (COMException ex) when (_device != 0 && ((delegate* unmanaged[Stdcall]<nint, int>)V(_device)[37])(_device) is int removedReason && removedReason < 0)
         {
+            RecordRemoval(ex, removedReason);
             _lost = true;
         }
     }

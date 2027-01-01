@@ -320,6 +320,8 @@ internal sealed unsafe partial class VulkanContext
             if (UsesSynchronization2)
             {
                 (ulong dstStage2, ulong dstAccess2) = LayoutToStageAccess2(newLayout, isSource: false);
+                dstStage2 |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                dstAccess2 |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
                 var barrier = new VkImageMemoryBarrier2
                 {
                     SType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -352,6 +354,8 @@ internal sealed unsafe partial class VulkanContext
             else
             {
                 (uint dstStage, uint dstAccess) = LayoutToStageAccess(newLayout, isSource: false);
+                dstStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                dstAccess |= VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
                 var legacy = new VkImageMemoryBarrier
                 {
                     SType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,

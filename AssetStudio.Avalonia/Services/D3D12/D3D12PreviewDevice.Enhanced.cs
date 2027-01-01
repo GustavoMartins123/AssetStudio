@@ -6,8 +6,8 @@ namespace AssetStudio.Avalonia.Services;
 internal sealed unsafe partial class D3D12PreviewDevice
 {
     // The API model belongs to the device generation, never to an individual pass.
-    private nint[]? _enhancedLists;
-    internal bool EnhancedBarriersEnabled => _enhancedLists != null;
+    private bool _enhancedBarriersEnabled;
+    internal bool EnhancedBarriersEnabled => _enhancedBarriersEnabled;
     internal long EnhancedBarrierCount { get; private set; }
     internal long EnhancedBarrierGroups { get; private set; }
 
@@ -17,7 +17,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private void ApplyEnhancedBarriersPolicy(bool enabled)
     {
         ReleaseEnhancedLists();
-        _enhancedLists = enabled ? new nint[_frames.Length] : null;
+        _enhancedBarriersEnabled = enabled;
     }
 
     internal void ConfigureEnhancedBarriers(bool? enabled = null)
@@ -47,23 +47,47 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
     private nint EnhancedList()
     {
-        var lists = _enhancedLists ?? throw new InvalidOperationException("Enhanced Barriers were not enabled.");
-        nint commands = List;
-        ref nint slot = ref lists[_cursor];
-        if (slot != 0) return slot;
+        if (!_enhancedBarriersEnabled) throw new InvalidOperationException("Enhanced Barriers were not enabled.");
+        var frame = Current;
+        if (frame.ActiveEnhancedCommands != 0) return frame.ActiveEnhancedCommands;
+        nint commands = frame.ActiveCommands;
         Guid iid = new("dd171223-8b61-4769-90e3-160ccde4e2c1");
         nint result = 0;
         int hr = ((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)V(commands)[0])(commands, &iid, &result);
         Check(hr, "QueryInterface(ID3D12GraphicsCommandList7)");
         if (result == 0) throw new InvalidOperationException("Missing ID3D12GraphicsCommandList7 interface.");
-        return slot = result;
+        frame.ActiveEnhancedCommands = result;
+        if (frame.ContinuationCursor == 0)
+        {
+            frame.Commands7 = result;
+        }
+        else
+        {
+            int idx = frame.ContinuationCursor - 1;
+            frame.ContinuationLists[idx] = (frame.ContinuationLists[idx].Commands, result);
+        }
+        return result;
     }
 
     private void ReleaseEnhancedLists()
     {
-        if (_enhancedLists == null) return;
-        foreach (nint commands in _enhancedLists) Release(commands);
-        _enhancedLists = null;
+        for (int f = 0; f < _frames.Length; f++)
+        {
+            var frame = _frames[f];
+            if (frame == null) continue;
+            Release(frame.Commands7);
+            frame.Commands7 = 0;
+            for (int i = 0; i < frame.ContinuationLists.Count; i++)
+            {
+                if (frame.ContinuationLists[i].Commands7 != 0)
+                {
+                    Release(frame.ContinuationLists[i].Commands7);
+                    frame.ContinuationLists[i] = (frame.ContinuationLists[i].Commands, 0);
+                }
+            }
+            frame.ActiveEnhancedCommands = 0;
+        }
+        _enhancedBarriersEnabled = false;
     }
 
     [Flags]
