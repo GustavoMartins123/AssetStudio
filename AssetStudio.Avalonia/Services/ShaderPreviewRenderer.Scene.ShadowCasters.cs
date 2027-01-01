@@ -382,7 +382,7 @@ internal sealed partial class ShaderPreviewRenderer
             var bindState = default(PassBindState);
             bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
-            bool useVulkanMdi = UsesVulkanMdi;
+            bool useRealMdi = UsesMultiDrawIndirect;
             GpuTextureHandle lastFallbackAlphaTex = default;
             int shadowCbAlignedBytes = AlignCbRingSize(Unsafe.SizeOf<ShadowCasterCb>());
             var castersSpan = CollectionsMarshal.AsSpan(_shadowCastersScratch);
@@ -417,80 +417,11 @@ internal sealed partial class ShaderPreviewRenderer
                     {
                         var shadowPass = realMat!.ShadowCasterPass!;
                         bool hasExtraShadowPasses = realMat.AdditionalShadowCasterPasses is { Length: > 0 };
-                        if (useVulkanMdi && allowInstancing && !hasExtraShadowPasses
-                            && shadowPass.InstancedPass is { MaxBatchInstances: >= 2 } mdiShadowPass
-                            && CanUseMdiForInstancedRealPass(mdiShadowPass, includeFragment: true))
-                        {
-                            ref readonly var firstMesh = ref GetMeshByKey(item.MeshKey);
-                            var firstLayout = ResolveMeshVertexLayout(in firstMesh, depthOrShadowPass: true, mdiShadowPass.Gpu.CanUseSplitDepth20);
-                            int scanCount = 1;
-                            int subRunCount = 1;
-                            int prevMeshKey = item.MeshKey;
-                            uint deviceMaxMdi = _device.Capabilities.MaxMultiDrawIndirectCount;
-                            int maxSubRuns = deviceMaxMdi > 0u
-                                ? (int)Math.Min(deviceMaxMdi, (uint)mdiShadowPass.MaxBatchInstances)
-                                : mdiShadowPass.MaxBatchInstances;
-
-                            while (cursor + scanCount < total && scanCount < mdiShadowPass.MaxBatchInstances)
-                            {
-                                ref readonly var cand = ref castersSpan[culledSpan[cursor + scanCount]];
-                                if (cand.IsFallbackPbr
-                                    || cand.MaterialKey != item.MaterialKey
-                                    || (cand.CastShadows == Renderer.ShadowCastingModeTwoSided) != twoSidedCaster
-                                    || IsMirroredTransform(cand.WorldUnity) != isMirrored)
-                                {
-                                    break;
-                                }
-                                ref readonly var candMesh = ref GetMeshByKey(cand.MeshKey);
-                                var candLayout = ResolveMeshVertexLayout(in candMesh, depthOrShadowPass: true, mdiShadowPass.Gpu.CanUseSplitDepth20);
-                                if (!SameSharedGeometryBuffers(in firstMesh, in candMesh, firstLayout, candLayout))
-                                {
-                                    break;
-                                }
-                                if (cand.MeshKey != prevMeshKey)
-                                {
-                                    if (subRunCount >= maxSubRuns)
-                                    {
-                                        break;
-                                    }
-                                    subRunCount++;
-                                    prevMeshKey = cand.MeshKey;
-                                }
-                                scanCount++;
-                            }
-
-                            if (subRunCount >= 2)
-                            {
-                                batchCount = scanCount;
-                                isInstancedBatch = true;
-                                isVulkanMdiBatch = true;
-                                mdiCmdOffsetLocal = chunkMdiCmdCount;
-                                mdiCmdCountLocal = subRunCount;
-                                EnsureArrayCapacity(ref _cpuMdiCommands, (chunkMdiCmdCount + subRunCount) * 5, 1280);
-
-                                int localInst = 0;
-                                while (localInst < scanCount)
-                                {
-                                    int subMeshKey = castersSpan[culledSpan[cursor + localInst]].MeshKey;
-                                    int subStart = localInst;
-                                    localInst++;
-                                    while (localInst < scanCount && castersSpan[culledSpan[cursor + localInst]].MeshKey == subMeshKey)
-                                    {
-                                        localInst++;
-                                    }
-                                    ref readonly var subMesh = ref GetMeshByKey(subMeshKey);
-                                    int cw = chunkMdiCmdCount * 5;
-                                    _cpuMdiCommands[cw] = checked((uint)subMesh.Count);
-                                    _cpuMdiCommands[cw + 1] = checked((uint)(localInst - subStart));
-                                    _cpuMdiCommands[cw + 2] = checked((uint)subMesh.StartIndex);
-                                    _cpuMdiCommands[cw + 3] = 0u;
-                                    _cpuMdiCommands[cw + 4] = checked((uint)subStart);
-                                    chunkMdiCmdCount++;
-                                }
-                            }
-                        }
-
-                        if (!isVulkanMdiBatch && allowInstancing && !hasExtraShadowPasses && shadowPass.InstancedPass is { MaxBatchInstances: >= 2 } instShadowPass)
+                        bool hasSameMatNext = allowInstancing && !hasExtraShadowPasses
+                            && cursor + 1 < total
+                            && !castersSpan[culledSpan[cursor + 1]].IsFallbackPbr
+                            && castersSpan[culledSpan[cursor + 1]].MaterialKey == item.MaterialKey;
+                        if (hasSameMatNext && shadowPass.InstancedPass is { MaxBatchInstances: >= 2 } instShadowPass)
                         {
                             while (cursor + batchCount < total
                                 && batchCount < instShadowPass.MaxBatchInstances
@@ -499,6 +430,88 @@ internal sealed partial class ShaderPreviewRenderer
                                 batchCount++;
                             }
                             isInstancedBatch = batchCount >= 2;
+
+                            if (useRealMdi && cursor + batchCount < total && batchCount < instShadowPass.MaxBatchInstances)
+                            {
+                                ref readonly var nextAfterSame = ref castersSpan[culledSpan[cursor + batchCount]];
+                                if (!nextAfterSame.IsFallbackPbr
+                                    && nextAfterSame.MaterialKey == item.MaterialKey
+                                    && nextAfterSame.MeshKey != item.MeshKey
+                                    && (nextAfterSame.CastShadows == Renderer.ShadowCastingModeTwoSided) == twoSidedCaster
+                                    && IsMirroredTransform(nextAfterSame.WorldUnity) == isMirrored
+                                    && CanUseMdiForInstancedRealPass(instShadowPass, includeFragment: true))
+                                {
+                                    ref readonly var firstMesh = ref GetMeshByKey(item.MeshKey);
+                                    var firstLayout = ResolveMeshVertexLayout(in firstMesh, depthOrShadowPass: true, instShadowPass.Gpu.CanUseSplitDepth20);
+                                    ref readonly var nextMesh = ref GetMeshByKey(nextAfterSame.MeshKey);
+                                    var nextLayout = ResolveMeshVertexLayout(in nextMesh, depthOrShadowPass: true, instShadowPass.Gpu.CanUseSplitDepth20);
+                                    uint deviceMaxMdi = _device.Capabilities.MaxMultiDrawIndirectCount;
+                                    int maxSubRuns = deviceMaxMdi > 0u
+                                        ? (int)Math.Min(deviceMaxMdi, (uint)instShadowPass.MaxBatchInstances)
+                                        : instShadowPass.MaxBatchInstances;
+                                    if (maxSubRuns >= 2 && SameSharedGeometryBuffers(in firstMesh, in nextMesh, firstLayout, nextLayout))
+                                    {
+                                        int scanCount = batchCount + 1;
+                                        int subRunCount = 2;
+                                        int prevMeshKey = nextAfterSame.MeshKey;
+
+                                        while (cursor + scanCount < total && scanCount < instShadowPass.MaxBatchInstances)
+                                        {
+                                            ref readonly var cand = ref castersSpan[culledSpan[cursor + scanCount]];
+                                            if (cand.IsFallbackPbr
+                                                || cand.MaterialKey != item.MaterialKey
+                                                || (cand.CastShadows == Renderer.ShadowCastingModeTwoSided) != twoSidedCaster
+                                                || IsMirroredTransform(cand.WorldUnity) != isMirrored)
+                                            {
+                                                break;
+                                            }
+                                            ref readonly var candMesh = ref GetMeshByKey(cand.MeshKey);
+                                            var candLayout = ResolveMeshVertexLayout(in candMesh, depthOrShadowPass: true, instShadowPass.Gpu.CanUseSplitDepth20);
+                                            if (!SameSharedGeometryBuffers(in firstMesh, in candMesh, firstLayout, candLayout))
+                                            {
+                                                break;
+                                            }
+                                            if (cand.MeshKey != prevMeshKey)
+                                            {
+                                                if (subRunCount >= maxSubRuns)
+                                                {
+                                                    break;
+                                                }
+                                                subRunCount++;
+                                                prevMeshKey = cand.MeshKey;
+                                            }
+                                            scanCount++;
+                                        }
+
+                                        batchCount = scanCount;
+                                        isInstancedBatch = true;
+                                        isVulkanMdiBatch = true;
+                                        mdiCmdOffsetLocal = chunkMdiCmdCount;
+                                        mdiCmdCountLocal = subRunCount;
+                                        EnsureArrayCapacity(ref _cpuMdiCommands, (chunkMdiCmdCount + subRunCount) * 5, 1280);
+
+                                        int localInst = 0;
+                                        while (localInst < scanCount)
+                                        {
+                                            int subMeshKey = castersSpan[culledSpan[cursor + localInst]].MeshKey;
+                                            int subStart = localInst;
+                                            localInst++;
+                                            while (localInst < scanCount && castersSpan[culledSpan[cursor + localInst]].MeshKey == subMeshKey)
+                                            {
+                                                localInst++;
+                                            }
+                                            ref readonly var subMesh = ref GetMeshByKey(subMeshKey);
+                                            int cw = chunkMdiCmdCount * 5;
+                                            _cpuMdiCommands[cw] = checked((uint)subMesh.Count);
+                                            _cpuMdiCommands[cw + 1] = checked((uint)(localInst - subStart));
+                                            _cpuMdiCommands[cw + 2] = checked((uint)subMesh.StartIndex);
+                                            _cpuMdiCommands[cw + 3] = 0u;
+                                            _cpuMdiCommands[cw + 4] = checked((uint)subStart);
+                                            chunkMdiCmdCount++;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         itemBytes = isInstancedBatch
                             ? MeasureInstancedPassCbRingBytes(shadowPass.InstancedPass!, includeFragment: true, batchCount)
@@ -710,7 +723,10 @@ internal sealed partial class ShaderPreviewRenderer
                     {
                         var cull = twoSidedCaster ? ShaderPreviewCull.Off : shadowPass.Operation.Pass.State.Cull;
                         var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: true, shadowPass.Gpu.CanUseSplitDepth20);
-                        var pipe = GetRealShadowCasterPipeline(shadowPass.Operation.Pass, shadowPass.Gpu, cull, frontCcw, layout);
+                        bool useD3D12InstIdStream = isRealMdiShadow && UsesD3D12RootConstantMdi;
+                        var pipe = useD3D12InstIdStream
+                            ? GetD3D12MdiRealShadowCasterPipeline(shadowPass.Operation.Pass, shadowPass.Gpu, cull, frontCcw, layout)
+                            : GetRealShadowCasterPipeline(shadowPass.Operation.Pass, shadowPass.Gpu, cull, frontCcw, layout);
                         if (!bindState.HasPipeline || bindState.LastPipeline != pipe)
                         {
                             _device.SetRenderPass(new PreviewRenderPassDesc(
@@ -729,7 +745,11 @@ internal sealed partial class ShaderPreviewRenderer
                         var topology = shadowPass.HasTessellation ? PreviewPrimitiveTopology.TrianglePatchList : PreviewPrimitiveTopology.TriangleList;
                         if (isRealMdiShadow)
                         {
-                            BindMeshGeometryZeroIndexOffset(in mesh, layout, topology, ref bindState);
+                            if (useD3D12InstIdStream)
+                            {
+                                EnsureD3D12InstanceIdBuffer(batchCount);
+                            }
+                            BindMeshGeometryZeroIndexOffset(in mesh, layout, topology, ref bindState, bindInstanceIdStream: useD3D12InstIdStream);
                         }
                         else
                         {

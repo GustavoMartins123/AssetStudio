@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -18,6 +19,8 @@ internal sealed partial class ShaderPreviewRenderer
     internal sealed partial class SceneRenderer
     {
         private bool _vkCompactMdiUsesPushConstants;
+        private GpuComputePipelineHandle _hiZBuildMsaaPipeline;
+        private int _lastFrameGpuCullMdiPass0GroupCount;
 
         private void EnsureVulkanGpuCullMdiResources(int totalInstances, int totalMdiOutCmds, int mdiGroupCount)
         {
@@ -29,14 +32,38 @@ internal sealed partial class ShaderPreviewRenderer
                     _device.DestroyComputePipeline(_vkCompactMdiPipeline);
                     _vkCompactMdiPipeline = default;
                 }
-                byte[] compactSpirV = usePushConstants
-                    ? VulkanBuiltinSpirVKernels.BuildCompactVisibleIndirectDrawsPushConstantSpirV()
-                    : VulkanDxbcToSpirVTranslator.BuildCompactVisibleIndirectDrawsSpirV();
                 _vkCompactMdiUsesPushConstants = usePushConstants;
-                _vkCompactMdiPipeline = _device.CreateComputePipeline(new PreviewComputePipelineDesc(
-                    Kernel: SceneRendererBuiltinShaders.CreateComputeKernel("CSCompactVisibleIndirectDraws", [], 64, 1, 1),
-                    NativeCompute: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, compactSpirV, "main") { IsEngineInternal = true }));
+                if (_device is D3D12PreviewDevice d3d12)
+                {
+                    byte[] compactDxil = D3D12GpuDrivenShaders.CompileCompactVisibleIndirectDrawsCs(
+                        d3d12.ShaderModel,
+                        useWaveOps: d3d12.Hardware.WaveOps == true,
+                        CancellationToken.None);
+                    var csStage = new ShaderPreviewStage(compactDxil, [], []) { EntryPoint = "CSCompactVisibleIndirectDraws" };
+                    var csKernel = new ShaderPreviewComputeKernel(
+                        "CSCompactVisibleIndirectDraws",
+                        "CSCompactVisibleIndirectDraws",
+                        csStage,
+                        64, 1, 1,
+                        [])
+                    {
+                        IrFormat = ShaderIrFormat.Dxil
+                    };
+                    _vkCompactMdiPipeline = _device.CreateComputePipeline(new PreviewComputePipelineDesc(
+                        Kernel: csKernel,
+                        NativeCompute: new PreviewNativeShaderStage(PreviewShaderIrFormat.Dxil, compactDxil, "CSCompactVisibleIndirectDraws") { IsEngineInternal = true }));
+                }
+                else
+                {
+                    byte[] compactSpirV = usePushConstants
+                        ? VulkanBuiltinSpirVKernels.BuildCompactVisibleIndirectDrawsPushConstantSpirV()
+                        : VulkanDxbcToSpirVTranslator.BuildCompactVisibleIndirectDrawsSpirV();
+                    _vkCompactMdiPipeline = _device.CreateComputePipeline(new PreviewComputePipelineDesc(
+                        Kernel: SceneRendererBuiltinShaders.CreateComputeKernel("CSCompactVisibleIndirectDraws", [], 64, 1, 1),
+                        NativeCompute: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, compactSpirV, "main") { IsEngineInternal = true }));
+                }
             }
+            int cmdStrideUInts = FallbackMdiCmdUIntStride;
             if (totalInstances > _vkGpuCullMdiTemplateCapacity)
             {
                 int newCap = GrowCapacity(_vkGpuCullMdiTemplateCapacity, totalInstances, GpuCullInitialInstanceCapacity);
@@ -44,7 +71,7 @@ internal sealed partial class ShaderPreviewRenderer
                 _vkGpuCullMdiTemplateBuffer = default;
                 _vkGpuCullMdiTemplateCapacity = 0;
                 _vkGpuCullMdiTemplateBuffer = CreateZeroedCullStructuredBuffer(
-                    checked(newCap * 5 * sizeof(uint)),
+                    checked(newCap * cmdStrideUInts * sizeof(uint)),
                     sizeof(uint));
                 _vkGpuCullMdiTemplateCapacity = newCap;
             }
@@ -59,7 +86,9 @@ internal sealed partial class ShaderPreviewRenderer
                 }
                 _vkGpuCullMdiOutBuffer = default;
                 _vkGpuCullMdiOutCapacity = 0;
-                _vkGpuCullMdiOutBuffer = _device.CreateIndirectArgumentsBuffer(checked(newCap * 2));
+                _vkGpuCullMdiOutBuffer = _device is D3D12PreviewDevice d3d12Out
+                    ? d3d12Out.CreateIndirectArgumentsBufferWithStride(checked(newCap * 2), D3D12GpuDrivenShaders.FallbackMdiCommandByteStride)
+                    : _device.CreateIndirectArgumentsBuffer(checked(newCap * 2));
                 _vkGpuCullMdiOutCapacity = newCap;
             }
             int neededCounters = Math.Max(1, mdiGroupCount);
@@ -186,8 +215,10 @@ internal sealed partial class ShaderPreviewRenderer
                 return;
             }
 
-            bool compactWithCount = UsesVulkanIndirectCount;
+            long compactStart = Stopwatch.GetTimestamp();
+            bool compactWithCount = UsesIndirectCount;
             bool usePushConstants = _vkCompactMdiUsesPushConstants;
+            bool isD3D12 = _device is D3D12PreviewDevice;
             int cbAligned = usePushConstants ? 0 : AlignCbRingSize(Unsafe.SizeOf<CompactMdiConstants>());
             int startOffset = 0;
 
@@ -221,13 +252,16 @@ internal sealed partial class ShaderPreviewRenderer
                 }
             }
 
-            int bindingBase = usePushConstants ? 0 : 1;
+            int srv0Slot = isD3D12 ? 0 : (usePushConstants ? 0 : 1);
+            int srv1Slot = srv0Slot + 1;
+            int uav0Slot = isD3D12 ? 0 : (srv0Slot + 2);
+            int uav1Slot = uav0Slot + 1;
             var templateBuffer = templateBufferOverride.IsValid ? templateBufferOverride : _vkGpuCullMdiTemplateBuffer;
             _device.BindComputePipeline(_vkCompactMdiPipeline);
-            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, bindingBase + 0, templateBuffer);
-            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, bindingBase + 1, _cullVisibilityStateBuffer);
-            _device.SetComputeOutputIndirect(bindingBase + 2, _vkGpuCullMdiOutBuffer);
-            _device.SetComputeOutput(bindingBase + 3, _vkGpuCullMdiCountsBuffer);
+            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, srv0Slot, templateBuffer);
+            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, srv1Slot, _cullVisibilityStateBuffer);
+            _device.SetComputeOutputIndirect(uav0Slot, _vkGpuCullMdiOutBuffer);
+            _device.SetComputeOutput(uav1Slot, _vkGpuCullMdiCountsBuffer);
 
             int dispatchIdx = 0;
             for (int b = 0; b < batchCount; b++)
@@ -263,11 +297,63 @@ internal sealed partial class ShaderPreviewRenderer
                 dispatchIdx++;
             }
             // Unbind prior compute outputs before switching back to graphics indirect draws.
-            _device.SetComputeOutput(bindingBase + 2, default(GpuComputeBufferHandle));
-            _device.SetComputeOutput(bindingBase + 3, default(GpuComputeBufferHandle));
-            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, bindingBase + 0, default(GpuBufferHandle));
-            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, bindingBase + 1, default(GpuBufferHandle));
-            _device.MarkIndirectArgumentsWritten(_vkGpuCullMdiOutBuffer, checked(outCmdBaseOffset + totalOutCmdsPerPass));
+            _device.SetComputeOutput(uav0Slot, default(GpuComputeBufferHandle));
+            _device.SetComputeOutput(uav1Slot, default(GpuComputeBufferHandle));
+            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, srv0Slot, default(GpuBufferHandle));
+            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, srv1Slot, default(GpuBufferHandle));
+            if (_device is D3D12PreviewDevice d3d12Device)
+            {
+                d3d12Device.MarkIndirectArgumentsWrittenBytes(
+                    _vkGpuCullMdiOutBuffer,
+                    checked((outCmdBaseOffset + totalOutCmdsPerPass) * D3D12GpuDrivenShaders.FallbackMdiCommandByteStride));
+            }
+            else
+            {
+                _device.MarkIndirectArgumentsWritten(_vkGpuCullMdiOutBuffer, checked(outCmdBaseOffset + totalOutCmdsPerPass));
+            }
+            if (counterBaseWord == 0)
+            {
+                _lastFrameGpuCullMdiPass0GroupCount = mdiGroupCount;
+            }
+            RecordGpuCompactionTelemetry(dispatchIdx, Stopwatch.GetElapsedTime(compactStart).TotalMilliseconds);
+        }
+
+        internal uint ReadLastGpuCullMdiPass0VisibleCountForTest()
+        {
+            if (!_vkGpuCullMdiCountsBuffer.IsValid
+                || _lastFrameGpuCullMdiPass0GroupCount <= 0
+                || _device is not IPreviewComputeReadback readback)
+            {
+                return 0u;
+            }
+            using (_device.EnterContextScope())
+            {
+                var counts = MemoryMarshal.Cast<byte, uint>(readback.ReadComputeBuffer(_vkGpuCullMdiCountsBuffer).AsSpan());
+                int groupCount = Math.Min(_lastFrameGpuCullMdiPass0GroupCount, counts.Length);
+                uint total = 0u;
+                for (int i = 0; i < groupCount; i++)
+                {
+                    total += counts[i];
+                }
+                return total;
+            }
+        }
+
+        private void EnsureD3D12HiZMsaaPipeline()
+        {
+            if (_hiZBuildMsaaPipeline.IsValid || _device is not D3D12PreviewDevice d3d12)
+            {
+                return;
+            }
+            byte[] msaaDxil = D3D12GpuDrivenShaders.CompileBuildHiZMsaaCs(d3d12.ShaderModel, CancellationToken.None);
+            var stage = new ShaderPreviewStage(msaaDxil, [], []) { EntryPoint = "CSBuildHiZMsaa" };
+            var kernel = new ShaderPreviewComputeKernel("CSBuildHiZMsaa", "CSBuildHiZMsaa", stage, 8, 8, 1, [])
+            {
+                IrFormat = ShaderIrFormat.Dxil
+            };
+            _hiZBuildMsaaPipeline = _device.CreateComputePipeline(new PreviewComputePipelineDesc(
+                Kernel: kernel,
+                NativeCompute: new PreviewNativeShaderStage(PreviewShaderIrFormat.Dxil, msaaDxil, "CSBuildHiZMsaa") { IsEngineInternal = true }));
         }
 
         private void BuildHiZPyramid(
@@ -277,13 +363,29 @@ internal sealed partial class ShaderPreviewRenderer
             int fullHeight,
             bool reversedZ,
             CbRingSlice prepackedCbSlice = default)
+            => BuildHiZPyramidCore(depthSource, dstHiZ, fullWidth, fullHeight, reversedZ, prepackedCbSlice, multisampledDepth: false);
+
+        private void BuildHiZPyramidCore(
+            GpuTextureHandle depthSource,
+            GpuTextureHandle dstHiZ,
+            int fullWidth,
+            int fullHeight,
+            bool reversedZ,
+            CbRingSlice prepackedCbSlice,
+            bool multisampledDepth)
         {
             if (_frameHiZSnapshotTaken && dstHiZ == _currHiZTexture)
             {
                 throw new InvalidOperationException("Cannot overwrite captured static Hi-Z snapshot during the same frame.");
             }
+            long hizStart = Stopwatch.GetTimestamp();
             _device.ClearBindings();
-            _device.BindComputePipeline(_hiZBuildPipeline);
+            bool useMsaaMip0 = multisampledDepth && _device is D3D12PreviewDevice;
+            if (useMsaaMip0)
+            {
+                EnsureD3D12HiZMsaaPipeline();
+            }
+            _device.BindComputePipeline(useMsaaMip0 ? _hiZBuildMsaaPipeline : _hiZBuildPipeline);
 
             bool hasPrepacked = prepackedCbSlice.ByteSize > 0;
             bool useCbRing = hasPrepacked || (_device.Capabilities.SupportsConstantBufferRange && _hiZMipCount > 0 && EnsureCbRingBuffer());
@@ -315,6 +417,10 @@ internal sealed partial class ShaderPreviewRenderer
 
             for (int mip = 0; mip < _hiZMipCount; mip++)
             {
+                if (useMsaaMip0 && mip == 1)
+                {
+                    _device.BindComputePipeline(_hiZBuildPipeline);
+                }
                 int srcW = mip == 0 ? fullWidth : Math.Max(1, _hiZMip0Width >> (mip - 1));
                 int srcH = mip == 0 ? fullHeight : Math.Max(1, _hiZMip0Height >> (mip - 1));
                 int dstW = Math.Max(1, _hiZMip0Width >> mip);
@@ -357,6 +463,7 @@ internal sealed partial class ShaderPreviewRenderer
             _device.SetTexture(ShaderPreviewProgramKind.Compute, 0, default);
             LastGpuHiZBuildActive = true;
             _frameDirtyDepthSinceHiZ = false;
+            RecordHiZBuildTelemetry(Stopwatch.GetElapsedTime(hizStart).TotalMilliseconds);
         }
 
         private void DispatchGpuCullAndCompact(
@@ -372,8 +479,11 @@ internal sealed partial class ShaderPreviewRenderer
             int totalUnityCbBytes,
             int unityCbDstByteOffset,
             CbRingSlice prepackedCullSlice = default,
-            CbRingSlice prepackedCompactSlice = default)
+            CbRingSlice prepackedCompactSlice = default,
+            GpuBufferHandle instancesBufferOverride = default,
+            GpuBufferHandle batchesBufferOverride = default)
         {
+            long cullStart = Stopwatch.GetTimestamp();
             bool hasUnityCompact = unityTaskCount > 0 && totalUnityCbBytes > 0;
             bool hasPrepacked = prepackedCullSlice.ByteSize > 0 && (!hasUnityCompact || prepackedCompactSlice.ByteSize > 0);
             bool useCbRing = hasPrepacked || (_device.Capabilities.SupportsConstantBufferRange && EnsureCbRingBuffer());
@@ -422,13 +532,15 @@ internal sealed partial class ShaderPreviewRenderer
                 _device.UpdateBuffer(_gpuCullCb, MemoryMarshal.CreateReadOnlySpan(ref cullCb, 1));
                 _device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, GpuCullConstants.Slot, _gpuCullCb);
             }
-            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 0, _cullInstancesBuffer);
-            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 1, _cullBatchesBuffer);
+            var activeInstancesBuf = instancesBufferOverride.IsValid ? instancesBufferOverride : _cullInstancesBuffer;
+            var activeBatchesBuf = batchesBufferOverride.IsValid ? batchesBufferOverride : _cullBatchesBuffer;
+            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 0, activeInstancesBuf);
+            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 1, activeBatchesBuf);
             _device.SetTexture(ShaderPreviewProgramKind.Compute, 2, hiZTexture);
             _device.SetComputeOutputIndirect(0, _cullIndirectArgsBuffer);
             _device.SetComputeOutput(1, _cullVisibilityStateBuffer);
             _device.SetComputeOutput(2, _cullVisibleIndicesBuffer);
-            _device.Dispatch((uint)((instanceCount + 63) >> 6), 1u, 1u);
+            DispatchCullComputeGroups((uint)((instanceCount + 63) >> 6), 1u, 1u, allowAsyncCompute: !hasUnityCompact && passMode == 0 && !useHiZ);
 
             if (hasUnityCompact)
             {
@@ -466,6 +578,7 @@ internal sealed partial class ShaderPreviewRenderer
                 _device.SetComputeOutput(1, default(GpuComputeBufferHandle));
                 _device.SetComputeOutput(2, default(GpuComputeBufferHandle));
             }
+            RecordGpuCullTelemetry(Stopwatch.GetElapsedTime(cullStart).TotalMilliseconds);
         }
 
         private uint ResolveGpuCullInstanceFlags(in Scene3DShaderDraw draw, SceneMaterial? material, in SceneMesh mesh, bool depthOnly)
@@ -503,6 +616,19 @@ internal sealed partial class ShaderPreviewRenderer
                 }
             }
             return 0u;
+        }
+
+        private void DispatchCullComputeGroups(uint groupsX, uint groupsY, uint groupsZ, bool allowAsyncCompute)
+        {
+            // Keep tightly coupled single-frame culling on DIRECT when serial execution avoids cross-queue fence overhead,
+            // while supporting dedicated async compute queue routing when explicitly opted in via D3D12OptimizationPolicy.
+            if (allowAsyncCompute && _device is D3D12PreviewDevice { AsyncComputeEnabled: true, AsyncComputeCullingEnabled: true, IsSoftware: false } d3d12)
+            {
+                d3d12.DispatchAsync(groupsX, groupsY, groupsZ);
+                d3d12.WaitForCompute();
+                return;
+            }
+            _device.Dispatch(groupsX, groupsY, groupsZ);
         }
 
         private void ComputeConservativeDrawAabb(in Scene3DShaderDraw draw, out NumericsVector3 minW, out NumericsVector3 maxW)

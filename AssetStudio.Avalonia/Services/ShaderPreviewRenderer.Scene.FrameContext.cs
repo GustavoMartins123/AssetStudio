@@ -38,6 +38,8 @@ internal sealed partial class ShaderPreviewRenderer
             public int LastIndexByteOffset;
             public PreviewVertexLayoutKind LastVertexLayout;
             public PreviewPrimitiveTopology LastTopology;
+            public bool LastHasInstanceIdStream;
+            public GpuBufferHandle LastInstanceIdBuffer;
             public bool HasVertexBinding;
             public CompiledPass? LastMaterialPass;
             public bool HasPipeline;

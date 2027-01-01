@@ -804,6 +804,7 @@ internal sealed partial class ShaderPreviewRenderer
             var primaryVb = layout == PreviewVertexLayoutKind.Monolithic240 ? mesh.MonolithicVertices : mesh.Stream0;
             int indexByteOffset = _deviceSupportsIndexBufferOffset ? mesh.IndexByteOffset : 0;
             if (bindState.HasVertexBinding
+                && !bindState.LastHasInstanceIdStream
                 && bindState.LastVertexBuffer == primaryVb
                 && bindState.LastIndexBuffer == mesh.Indices
                 && bindState.LastIndexByteOffset == indexByteOffset
@@ -882,6 +883,8 @@ internal sealed partial class ShaderPreviewRenderer
             }
 
             bindState.HasVertexBinding = true;
+            bindState.LastHasInstanceIdStream = false;
+            bindState.LastInstanceIdBuffer = default;
             bindState.LastVertexBuffer = primaryVb;
             bindState.LastIndexBuffer = mesh.Indices;
             bindState.LastIndexByteOffset = indexByteOffset;

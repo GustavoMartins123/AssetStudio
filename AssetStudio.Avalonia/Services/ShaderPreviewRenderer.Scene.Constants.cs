@@ -477,7 +477,7 @@ internal sealed partial class ShaderPreviewRenderer
 
         // In translated D3D11 passes the same Unity slot can refer to a different
         // hardware register in each program. The device shadows the effective slot.
-        private bool CanTrackConstantBufferSlots => _device.BackendKind == ShaderPreviewBackendKind.Vulkan ||
+        private bool CanTrackConstantBufferSlots => _device.BackendKind is ShaderPreviewBackendKind.Vulkan or ShaderPreviewBackendKind.Direct3D12 ||
             _device.BackendKind == ShaderPreviewBackendKind.Direct3D11 && !_device.TranslatesSpirvGraphics;
 
         private void PackConstantBufferForFrame(

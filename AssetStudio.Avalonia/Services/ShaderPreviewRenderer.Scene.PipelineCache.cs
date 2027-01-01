@@ -105,6 +105,7 @@ internal sealed partial class ShaderPreviewRenderer
                 builder.AppendInt32(attr.InputSlot);
                 builder.AppendInt32(attr.Location ?? -1);
                 builder.AppendBool(attr.Signed);
+                builder.AppendInt32(attr.InstanceStepRate);
             }
             return builder.Finish();
         }

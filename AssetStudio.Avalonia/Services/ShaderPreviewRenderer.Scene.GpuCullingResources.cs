@@ -187,7 +187,7 @@ internal sealed partial class ShaderPreviewRenderer
             _primaryGpuCullChunkSet = default;
         }
 
-        private static long EstimateChunkSetBytes(in GpuCullChunkBufferSet set)
+        private static long EstimateChunkSetBytes(in GpuCullChunkBufferSet set, int mdiCmdUIntStride, int mdiCmdByteStride)
         {
             long total = 0L;
             total += (long)set.CullInstancesCapacity * GpuCullInstanceInput.SizeInBytes;
@@ -199,8 +199,8 @@ internal sealed partial class ShaderPreviewRenderer
             total += (long)set.CullUnityCbPoolByteCapacity * 5L;
             total += (long)set.CullUnityTasksCapacity * UnityCbCompactTask.SizeInBytes;
             total += (long)set.CullUnityArrayTasksCapacity * UnityCbArrayTask.SizeInBytes;
-            total += (long)set.VkGpuCullMdiTemplateCapacity * 5L * sizeof(uint);
-            total += (long)set.VkGpuCullMdiOutCapacity * 2L * 20L;
+            total += (long)set.VkGpuCullMdiTemplateCapacity * mdiCmdUIntStride * sizeof(uint);
+            total += (long)set.VkGpuCullMdiOutCapacity * 2L * mdiCmdByteStride;
             total += (long)set.VkGpuCullMdiCountsCapacity * 2L * sizeof(uint);
             return total;
         }
@@ -669,12 +669,14 @@ internal sealed partial class ShaderPreviewRenderer
             total += (long)_cullUnityCbPoolByteCapacity * 5L;
             total += (long)_cullUnityTasksCapacity * UnityCbCompactTask.SizeInBytes;
             total += (long)_cullUnityArrayTasksCapacity * UnityCbArrayTask.SizeInBytes;
-            total += (long)_vkGpuCullMdiTemplateCapacity * 5L * sizeof(uint);
-            total += (long)_vkGpuCullMdiOutCapacity * 2L * 20L;
+            int mdiCmdUIntStride = FallbackMdiCmdUIntStride;
+            int mdiCmdByteStride = FallbackMdiCmdByteStride;
+            total += (long)_vkGpuCullMdiTemplateCapacity * mdiCmdUIntStride * sizeof(uint);
+            total += (long)_vkGpuCullMdiOutCapacity * 2L * mdiCmdByteStride;
             total += (long)_vkGpuCullMdiCountsCapacity * 2L * sizeof(uint);
             for (int i = 0; i < _extraGpuCullChunkSetCount; i++)
             {
-                total += EstimateChunkSetBytes(in _extraGpuCullChunkSets[i]);
+                total += EstimateChunkSetBytes(in _extraGpuCullChunkSets[i], mdiCmdUIntStride, mdiCmdByteStride);
             }
             if (_hiZMip0Width > 0 && _hiZMip0Height > 0 && _hiZMipCount > 0)
             {
@@ -920,10 +922,12 @@ internal sealed partial class ShaderPreviewRenderer
             DisposeVulkanMdiResources();
 
             ReleaseComputePipeline(_hiZBuildPipeline);
+            ReleaseComputePipeline(_hiZBuildMsaaPipeline);
             ReleaseComputePipeline(_frustumHiZCullPipeline);
             ReleaseComputePipeline(_compactUnityCbPipeline);
             ReleaseComputePipeline(_vkCompactMdiPipeline);
             _hiZBuildPipeline = default;
+            _hiZBuildMsaaPipeline = default;
             _frustumHiZCullPipeline = default;
             _compactUnityCbPipeline = default;
             _vkCompactMdiPipeline = default;

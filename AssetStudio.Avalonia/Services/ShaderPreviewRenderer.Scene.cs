@@ -157,11 +157,68 @@ internal sealed partial class ShaderPreviewRenderer
         private int _cbRingOffset;
         internal double LastFrameCpuMilliseconds { get; private set; }
         internal double LastFramePreparationMilliseconds { get; private set; }
+        internal double LastFrameMaterialPrepMilliseconds { get; private set; }
+        internal double LastFrameSortAndBatchMilliseconds { get; private set; }
+        internal double? LastFrameCullingMilliseconds { get; private set; }
+        internal double? LastFrameInstancingMilliseconds { get; private set; }
         internal double LastFrameDrawMilliseconds { get; private set; }
         internal double LastFramePostProcessingMilliseconds { get; private set; }
         internal double LastFrameFinalCopyMilliseconds { get; private set; }
+        internal double LastFrameRecordMilliseconds { get; private set; }
+        internal double LastFrameSubmitMilliseconds { get; private set; }
+        internal double LastFrameWaitMilliseconds { get; private set; }
+        internal double LastFramePresentMilliseconds { get; private set; }
+        internal double LastFrameCpuCopyMilliseconds { get; private set; }
+        internal double LastFrameSynchronousReadMilliseconds { get; private set; }
+        internal long LastFrameId { get; private set; }
         private GpuFrameProfiler? _gpuProfiler;
+        private bool _retainCompletedGpuSamples;
+        private bool _gpuPerFrameCalibration;
         internal GpuFrameMetrics? LastFrameGpuMetrics { get; private set; }
+
+        internal void AddCullingMilliseconds(double milliseconds) =>
+            LastFrameCullingMilliseconds = (LastFrameCullingMilliseconds ?? 0.0) + milliseconds;
+        internal void AddInstancingMilliseconds(double milliseconds) =>
+            LastFrameInstancingMilliseconds = (LastFrameInstancingMilliseconds ?? 0.0) + milliseconds;
+
+        internal void SetRetainCompletedGpuSamples(bool retain)
+        {
+            _retainCompletedGpuSamples = retain;
+            if (_gpuProfiler != null)
+            {
+                _gpuProfiler.RetainCompletedSamples = retain;
+            }
+        }
+
+        internal void SetGpuPerFrameCalibration(bool enabled)
+        {
+            _gpuPerFrameCalibration = enabled;
+            if (_gpuProfiler != null)
+            {
+                _gpuProfiler.PerFrameCalibration = enabled;
+            }
+        }
+
+        internal int DrainCompletedGpuSamples(List<GpuFrameMetrics> destination, bool waitPending = false)
+        {
+            ArgumentNullException.ThrowIfNull(destination);
+            if (_gpuProfiler == null)
+            {
+                return 0;
+            }
+            if (waitPending)
+            {
+                int before = destination.Count;
+                using (_device.EnterContextScope())
+                {
+                    _gpuProfiler.DrainPending(destination);
+                }
+                return destination.Count - before;
+            }
+            return _gpuProfiler.DrainCompletedSamples(destination);
+        }
+
+        internal void ClearCompletedGpuSamples() => _gpuProfiler?.ClearCompletedSamples();
         internal int LastFrameCbRingMapCount { get; private set; }
         internal int LastFrameCbRingSliceCount { get; private set; }
         internal int LastFrameDrawCallCount { get; private set; }
@@ -632,12 +689,22 @@ internal sealed partial class ShaderPreviewRenderer
             LastFrameInstancedDrawCallCount = 0;
             LastFrameInstancedInstanceCount = 0;
             LastFramePreparationMilliseconds = 0;
+            LastFrameMaterialPrepMilliseconds = 0;
+            LastFrameSortAndBatchMilliseconds = 0;
+            LastFrameCullingMilliseconds = null;
+            LastFrameInstancingMilliseconds = null;
             LastFrameDrawMilliseconds = 0;
             LastFramePostProcessingMilliseconds = 0;
             LastFrameFinalCopyMilliseconds = 0;
-            if (options.MeasureGpuTime && (!options.UnifiedMode || !options.RequireCpuReadback ||
-                options.UseSharedPresent || HasExternalPresentTarget))
-                throw new NotSupportedException("GPU measurements require a unified frame with direct CPU readback.");
+            LastFrameRecordMilliseconds = 0;
+            LastFrameSubmitMilliseconds = 0;
+            LastFrameWaitMilliseconds = 0;
+            LastFramePresentMilliseconds = 0;
+            LastFrameCpuCopyMilliseconds = 0;
+            LastFrameSynchronousReadMilliseconds = 0;
+            LastFrameId = 0;
+            if (options.MeasureGpuTime && (!options.UnifiedMode || options.UseSharedPresent || HasExternalPresentTarget))
+                throw new NotSupportedException("GPU measurements require a unified offscreen frame.");
             if (options.UseSharedPresent && !HasExternalPresentTarget &&
                 _device.BackendKind != ShaderPreviewBackendKind.Direct3D11 &&
                 _device is not OpenGlPreviewDevice { SharesViewport: true })

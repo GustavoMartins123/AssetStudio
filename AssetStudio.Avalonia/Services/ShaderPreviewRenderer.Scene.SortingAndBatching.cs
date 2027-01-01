@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -23,6 +24,186 @@ internal sealed partial class ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        internal static void ComputeConservativeAabbBatchScalar(
+            ReadOnlySpan<NumericsVector3> centers,
+            ReadOnlySpan<NumericsVector3> extents,
+            float pad,
+            Span<NumericsVector3> minsOut,
+            Span<NumericsVector3> maxsOut)
+        {
+            var padVec = new NumericsVector3(pad);
+            for (int i = 0; i < centers.Length; i++)
+            {
+                var c = centers[i];
+                var e = extents[i];
+                var absE = new NumericsVector3(MathF.Abs(e.X), MathF.Abs(e.Y), MathF.Abs(e.Z));
+                minsOut[i] = (c - absE) - padVec;
+                maxsOut[i] = (c + absE) + padVec;
+            }
+        }
+
+        internal static void ComputeConservativeAabbBatchSimd(
+            ReadOnlySpan<NumericsVector3> centers,
+            ReadOnlySpan<NumericsVector3> extents,
+            float pad,
+            Span<NumericsVector3> minsOut,
+            Span<NumericsVector3> maxsOut)
+        {
+            int count = centers.Length;
+            if (count == 0) return;
+
+            ReadOnlySpan<float> cFloats = MemoryMarshal.Cast<NumericsVector3, float>(centers);
+            ReadOnlySpan<float> eFloats = MemoryMarshal.Cast<NumericsVector3, float>(extents[..count]);
+            Span<float> minFloats = MemoryMarshal.Cast<NumericsVector3, float>(minsOut[..count]);
+            Span<float> maxFloats = MemoryMarshal.Cast<NumericsVector3, float>(maxsOut[..count]);
+
+            int totalFloats = cFloats.Length;
+            int idx = 0;
+            ref float cRef = ref MemoryMarshal.GetReference(cFloats);
+            ref float eRef = ref MemoryMarshal.GetReference(eFloats);
+            ref float minRef = ref MemoryMarshal.GetReference(minFloats);
+            ref float maxRef = ref MemoryMarshal.GetReference(maxFloats);
+
+            if (Vector256.IsHardwareAccelerated && totalFloats >= Vector256<float>.Count)
+            {
+                var vPad256 = Vector256.Create(pad);
+                int limit256 = totalFloats - Vector256<float>.Count;
+                for (; idx <= limit256; idx += Vector256<float>.Count)
+                {
+                    nuint offset = (nuint)idx;
+                    var vc = Vector256.LoadUnsafe(ref cRef, offset);
+                    var ve = Vector256.Abs(Vector256.LoadUnsafe(ref eRef, offset));
+                    ((vc - ve) - vPad256).StoreUnsafe(ref minRef, offset);
+                    ((vc + ve) + vPad256).StoreUnsafe(ref maxRef, offset);
+                }
+            }
+
+            if (Vector128.IsHardwareAccelerated && totalFloats - idx >= Vector128<float>.Count)
+            {
+                var vPad128 = Vector128.Create(pad);
+                int limit128 = totalFloats - Vector128<float>.Count;
+                for (; idx <= limit128; idx += Vector128<float>.Count)
+                {
+                    nuint offset = (nuint)idx;
+                    var vc = Vector128.LoadUnsafe(ref cRef, offset);
+                    var ve = Vector128.Abs(Vector128.LoadUnsafe(ref eRef, offset));
+                    ((vc - ve) - vPad128).StoreUnsafe(ref minRef, offset);
+                    ((vc + ve) + vPad128).StoreUnsafe(ref maxRef, offset);
+                }
+            }
+
+            for (; idx < totalFloats; idx++)
+            {
+                float c = cFloats[idx];
+                float absE = MathF.Abs(eFloats[idx]);
+                minFloats[idx] = (c - absE) - pad;
+                maxFloats[idx] = (c + absE) + pad;
+            }
+        }
+
+        internal static void CullAabbBatchAgainstFrustum6Scalar(
+            ReadOnlySpan<NumericsVector3> mins,
+            ReadOnlySpan<NumericsVector3> maxs,
+            ReadOnlySpan<NumericsVector4> planes,
+            Span<byte> visibleOut)
+        {
+            for (int i = 0; i < mins.Length; i++)
+            {
+                var lo = mins[i];
+                var hi = maxs[i];
+                byte visible = 1;
+                for (int p = 0; p < 6; p++)
+                {
+                    var pl = planes[p];
+                    float px = pl.X >= 0f ? hi.X : lo.X;
+                    float py = pl.Y >= 0f ? hi.Y : lo.Y;
+                    float pz = pl.Z >= 0f ? hi.Z : lo.Z;
+                    if (pl.X * px + pl.Y * py + pl.Z * pz + pl.W < 0f)
+                    {
+                        visible = 0;
+                        break;
+                    }
+                }
+                visibleOut[i] = visible;
+            }
+        }
+
+        internal static void CullAabbBatchAgainstFrustum6Simd(
+            ReadOnlySpan<NumericsVector3> mins,
+            ReadOnlySpan<NumericsVector3> maxs,
+            ReadOnlySpan<NumericsVector4> planes,
+            Span<byte> visibleOut)
+        {
+            int count = mins.Length;
+            if (count == 0) return;
+
+            int i = 0;
+            if (Vector256.IsHardwareAccelerated && count >= 8)
+            {
+                var zero256 = Vector256<float>.Zero;
+                for (; i <= count - 8; i += 8)
+                {
+                    var minX = Vector256.Create(mins[i].X, mins[i + 1].X, mins[i + 2].X, mins[i + 3].X, mins[i + 4].X, mins[i + 5].X, mins[i + 6].X, mins[i + 7].X);
+                    var minY = Vector256.Create(mins[i].Y, mins[i + 1].Y, mins[i + 2].Y, mins[i + 3].Y, mins[i + 4].Y, mins[i + 5].Y, mins[i + 6].Y, mins[i + 7].Y);
+                    var minZ = Vector256.Create(mins[i].Z, mins[i + 1].Z, mins[i + 2].Z, mins[i + 3].Z, mins[i + 4].Z, mins[i + 5].Z, mins[i + 6].Z, mins[i + 7].Z);
+                    var maxX = Vector256.Create(maxs[i].X, maxs[i + 1].X, maxs[i + 2].X, maxs[i + 3].X, maxs[i + 4].X, maxs[i + 5].X, maxs[i + 6].X, maxs[i + 7].X);
+                    var maxY = Vector256.Create(maxs[i].Y, maxs[i + 1].Y, maxs[i + 2].Y, maxs[i + 3].Y, maxs[i + 4].Y, maxs[i + 5].Y, maxs[i + 6].Y, maxs[i + 7].Y);
+                    var maxZ = Vector256.Create(maxs[i].Z, maxs[i + 1].Z, maxs[i + 2].Z, maxs[i + 3].Z, maxs[i + 4].Z, maxs[i + 5].Z, maxs[i + 6].Z, maxs[i + 7].Z);
+
+                    var outside = zero256;
+                    for (int p = 0; p < 6; p++)
+                    {
+                        var pl = planes[p];
+                        var px = pl.X >= 0f ? maxX : minX;
+                        var py = pl.Y >= 0f ? maxY : minY;
+                        var pz = pl.Z >= 0f ? maxZ : minZ;
+                        var dist = Vector256.Create(pl.X) * px + Vector256.Create(pl.Y) * py + Vector256.Create(pl.Z) * pz + Vector256.Create(pl.W);
+                        outside |= Vector256.LessThan(dist, zero256);
+                    }
+                    uint outsideBits = Vector256.ExtractMostSignificantBits(outside);
+                    for (int lane = 0; lane < 8; lane++)
+                    {
+                        visibleOut[i + lane] = (byte)(((outsideBits >> lane) & 1u) ^ 1u);
+                    }
+                }
+            }
+
+            if (Vector128.IsHardwareAccelerated && count - i >= 4)
+            {
+                var zero128 = Vector128<float>.Zero;
+                for (; i <= count - 4; i += 4)
+                {
+                    var minX = Vector128.Create(mins[i].X, mins[i + 1].X, mins[i + 2].X, mins[i + 3].X);
+                    var minY = Vector128.Create(mins[i].Y, mins[i + 1].Y, mins[i + 2].Y, mins[i + 3].Y);
+                    var minZ = Vector128.Create(mins[i].Z, mins[i + 1].Z, mins[i + 2].Z, mins[i + 3].Z);
+                    var maxX = Vector128.Create(maxs[i].X, maxs[i + 1].X, maxs[i + 2].X, maxs[i + 3].X);
+                    var maxY = Vector128.Create(maxs[i].Y, maxs[i + 1].Y, maxs[i + 2].Y, maxs[i + 3].Y);
+                    var maxZ = Vector128.Create(maxs[i].Z, maxs[i + 1].Z, maxs[i + 2].Z, maxs[i + 3].Z);
+
+                    var outside = zero128;
+                    for (int p = 0; p < 6; p++)
+                    {
+                        var pl = planes[p];
+                        var px = pl.X >= 0f ? maxX : minX;
+                        var py = pl.Y >= 0f ? maxY : minY;
+                        var pz = pl.Z >= 0f ? maxZ : minZ;
+                        var dist = Vector128.Create(pl.X) * px + Vector128.Create(pl.Y) * py + Vector128.Create(pl.Z) * pz + Vector128.Create(pl.W);
+                        outside |= Vector128.LessThan(dist, zero128);
+                    }
+                    uint outsideBits = Vector128.ExtractMostSignificantBits(outside);
+                    for (int lane = 0; lane < 4; lane++)
+                    {
+                        visibleOut[i + lane] = (byte)(((outsideBits >> lane) & 1u) ^ 1u);
+                    }
+                }
+            }
+
+            if (i < count)
+            {
+                CullAabbBatchAgainstFrustum6Scalar(mins[i..], maxs[i..], planes, visibleOut[i..]);
+            }
+        }
+
         internal static int CompareTransparentDraws(
             in Scene3DShaderDraw a,
             int queueA,
@@ -155,19 +336,33 @@ internal sealed partial class ShaderPreviewRenderer
             }
         }
 
-        internal bool UsesVulkanMdi =>
-            _device.BackendKind == ShaderPreviewBackendKind.Vulkan
-            && _device.Capabilities.SupportsMultiDrawIndirect
-            && _device.Capabilities.SupportsDrawIndirectFirstInstance;
+        internal bool UsesMultiDrawIndirect =>
+            _device.Capabilities.SupportsMultiDrawIndirect
+            && _device.Capabilities.SupportsDrawIndirectFirstInstance
+            && (_device.BackendKind == ShaderPreviewBackendKind.Vulkan
+                || (_device is D3D12PreviewDevice d3d12 && d3d12.MultiDrawIndirectEnabled));
 
-        internal bool UsesVulkanBindlessMdi =>
-            UsesVulkanMdi
+        internal bool UsesFallbackMdi =>
+            UsesMultiDrawIndirect
+            && (_device.BackendKind == ShaderPreviewBackendKind.Vulkan
+                || (_device is D3D12PreviewDevice d3d12 && d3d12.CanCompileGpuDrivenShaders));
+
+        internal bool UsesBindlessMdi =>
+            UsesFallbackMdi
             && _device.Capabilities.SupportsBindlessTextures
-            && _device.Capabilities.MaxBindlessTextures >= 8;
+            && _device.Capabilities.MaxBindlessTextures >= 8
+            && (_device.BackendKind == ShaderPreviewBackendKind.Vulkan
+                || (_device is D3D12PreviewDevice d3d12 && d3d12.CanCompileBindlessShaders));
 
-        internal bool UsesVulkanIndirectCount =>
-            UsesVulkanMdi
-            && _device.Capabilities.SupportsIndirectCount;
+        internal bool UsesIndirectCount =>
+            UsesFallbackMdi
+            && _device.Capabilities.SupportsIndirectCount
+            && (_device.BackendKind == ShaderPreviewBackendKind.Vulkan
+                || (_device is D3D12PreviewDevice d3d12 && d3d12.GpuDrivenEnabled));
+
+        internal bool UsesVulkanMdi => UsesMultiDrawIndirect;
+        internal bool UsesVulkanBindlessMdi => UsesBindlessMdi;
+        internal bool UsesVulkanIndirectCount => UsesIndirectCount;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool SameSharedGeometryBuffers(
@@ -444,7 +639,7 @@ internal sealed partial class ShaderPreviewRenderer
                     ? (draw.CastShadows == Renderer.ShadowCastingModeTwoSided || fb.DoubleSided)
                     : fb.DoubleSided;
 
-                if (!isShadowPass && !instanceByMaterial && UsesVulkanBindlessMdi)
+                if (!isShadowPass && !instanceByMaterial && UsesBindlessMdi)
                 {
                     bool hasMesh = TryGetMesh(draw.MeshKey, out var sortMesh);
                     var layout = hasMesh
@@ -491,7 +686,7 @@ internal sealed partial class ShaderPreviewRenderer
 
                 int fbPipeId = (fb.Transparent ? 2 : 0) | (twoSided ? 1 : 0);
                 int fbMeshSlotPlusOne;
-                if (!isShadowPass && UsesVulkanMdi && !instanceByMaterial && TryGetMesh(draw.MeshKey, out var mdiSortMesh))
+                if (!isShadowPass && UsesFallbackMdi && !instanceByMaterial && TryGetMesh(draw.MeshKey, out var mdiSortMesh))
                 {
                     var layout = ResolveMeshVertexLayout(in mdiSortMesh, depthOrShadowPass: false, canUseSplitDepth20: false);
                     uint primaryVbId = layout == PreviewVertexLayoutKind.Monolithic240
@@ -562,7 +757,7 @@ internal sealed partial class ShaderPreviewRenderer
                 bool twoB = isShadowPass ? (b.CastShadows == Renderer.ShadowCastingModeTwoSided || fbB.DoubleSided) : fbB.DoubleSided;
                 cmp = twoA.CompareTo(twoB);
                 if (cmp != 0) return cmp;
-                if (!isShadowPass && UsesVulkanBindlessMdi && !instanceByMaterial)
+                if (!isShadowPass && UsesBindlessMdi && !instanceByMaterial)
                 {
                     cmp = a.ReflectionProbeIndex.CompareTo(b.ReflectionProbeIndex);
                     if (cmp != 0) return cmp;
@@ -610,7 +805,7 @@ internal sealed partial class ShaderPreviewRenderer
             {
                 return true;
             }
-            if ((keyHigh & (1UL << 63)) != 0 && !isShadowPass && !instanceByMaterial && UsesVulkanBindlessMdi)
+            if ((keyHigh & (1UL << 63)) != 0 && !isShadowPass && !instanceByMaterial && UsesBindlessMdi)
             {
                 return (keyLow >> 32) == 0xFFFFFFFFUL;
             }

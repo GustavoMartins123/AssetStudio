@@ -3453,6 +3453,11 @@ internal sealed partial class ShaderPreviewRenderer : IShaderPreviewRenderer
         for (int i = 0; i < attributes.Count; i++)
         {
             var original = attributes[i];
+            if (original.InstanceStepRate > 0)
+            {
+                resolved[i] = original;
+                continue;
+            }
             var mapped = MapAttributeForSplitLayout(original, layout);
             if (original.Location.HasValue)
             {

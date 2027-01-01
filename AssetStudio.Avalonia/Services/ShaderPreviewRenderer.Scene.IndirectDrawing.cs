@@ -41,7 +41,7 @@ internal sealed partial class ShaderPreviewRenderer
             bindState.LastFallbackMaterialKey = int.MinValue;
             bool fallbackIndirectSrvsBound = false;
             bool vkBindlessBound = false;
-            bool useIndirectCount = UsesVulkanIndirectCount;
+            bool useIndirectCount = UsesIndirectCount;
 
             for (int b = 0; b < batchCount; b++)
             {

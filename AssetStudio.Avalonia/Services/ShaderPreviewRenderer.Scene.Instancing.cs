@@ -746,13 +746,14 @@ internal sealed partial class ShaderPreviewRenderer
             return false;
         }
 
-        private static bool CanUseMdiForInstancedRealPass(CompiledPass instPass, bool includeFragment) =>
+        private bool CanUseMdiForInstancedRealPass(CompiledPass instPass, bool includeFragment) =>
             !instPass.HasTessellation
             && instPass.Geometry == null
             && !StageHasInstanceCountSlot(instPass.Vertex)
-            && (!includeFragment || !StageHasInstanceCountSlot(instPass.Fragment));
+            && (!includeFragment || !StageHasInstanceCountSlot(instPass.Fragment))
+            && (!UsesD3D12RootConstantMdi || TryGetD3D12MdiPatchedVertexStage(instPass.Operation.Pass.Vertex, out _));
 
-        private static bool CanUseMdiForInstancedRealMaterial(SceneMaterial material)
+        private bool CanUseMdiForInstancedRealMaterial(SceneMaterial material)
         {
             for (int i = 0; i < material.Passes.Length; i++)
             {
@@ -791,6 +792,7 @@ internal sealed partial class ShaderPreviewRenderer
             var pass = instPass.Operation.Pass;
             bool frontCounterClockwise = !isMirrored;
             var layout = ResolveMeshVertexLayout(in firstMesh, depthOrShadowPass: depthOnly, instPass.Gpu.CanUseSplitDepth20);
+            bool useD3D12InstIdStream = UsesD3D12RootConstantMdi && !depthOnly;
             GpuGraphicsPipelineHandle pipeline;
             bool bindFragment;
             if (depthOnly)
@@ -801,12 +803,16 @@ internal sealed partial class ShaderPreviewRenderer
                 && material.CanUseSinglePassHdrpGBuffer
                 && pass.State.ZTest == ShaderPreviewDepth.Equal)
             {
-                pipeline = GetSinglePassHdrpGBufferPipeline(pass, instPass.Gpu, frontCounterClockwise, layout);
+                pipeline = useD3D12InstIdStream
+                    ? GetD3D12MdiSinglePassHdrpGBufferPipeline(pass, instPass.Gpu, frontCounterClockwise, layout)
+                    : GetSinglePassHdrpGBufferPipeline(pass, instPass.Gpu, frontCounterClockwise, layout);
                 bindFragment = true;
             }
             else
             {
-                pipeline = GetOpaquePipeline(pass, instPass.Gpu, frontCounterClockwise, layout);
+                pipeline = useD3D12InstIdStream
+                    ? GetD3D12MdiOpaquePipeline(pass, instPass.Gpu, frontCounterClockwise, layout)
+                    : GetOpaquePipeline(pass, instPass.Gpu, frontCounterClockwise, layout);
                 bindFragment = true;
             }
             byte stencilRef = pass.State.Stencil?.Reference ?? 0;
@@ -830,7 +836,11 @@ internal sealed partial class ShaderPreviewRenderer
                 bindState.LastStencilRef = stencilRef;
             }
 
-            BindMeshGeometryZeroIndexOffset(in firstMesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState);
+            if (useD3D12InstIdStream)
+            {
+                EnsureD3D12InstanceIdBuffer(totalInstances);
+            }
+            BindMeshGeometryZeroIndexOffset(in firstMesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState, bindInstanceIdStream: useD3D12InstIdStream);
 
             int effectiveLmIdx = firstDrawCtx.Lightmap?.Index ?? -1;
             if (!ReferenceEquals(bindState.LastMaterialPass, instPass))
@@ -903,7 +913,7 @@ internal sealed partial class ShaderPreviewRenderer
             LastFrameDrawCallCount++;
             LastFrameInstancedDrawCallCount++;
             LastFrameInstancedInstanceCount += totalInstances;
-            RecordVulkanMdiTelemetry(indirectCmdCount, bindlessActive: false, indirectCountActive: false);
+            RecordVulkanMdiTelemetry(totalInstances, bindlessActive: false, indirectCountActive: false, commandCount: indirectCmdCount);
         }
 
         private void DrawInstancedRealBatchCore(

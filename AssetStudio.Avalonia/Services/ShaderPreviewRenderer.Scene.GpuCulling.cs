@@ -103,6 +103,7 @@ internal sealed partial class ShaderPreviewRenderer
         private bool _prevHiZReversedZ;
         private bool _prevHiZOrtho;
         private long _prevHiZUnifiedCacheVersion = -1;
+        private long _prevHiZTransformUpdateSeq = -1;
         private bool _prevHiZHasAnimatedOpaque;
         private float _prevHiZTime;
         private int _prevHiZWidth;
@@ -183,6 +184,7 @@ internal sealed partial class ShaderPreviewRenderer
             _prevHiZValid = false;
             _prevHiZRenderSeq = -1;
             _prevHiZUnifiedCacheVersion = -1;
+            _prevHiZTransformUpdateSeq = -1;
             _prevHiZHasAnimatedOpaque = false;
             _prevHiZFrameProducerSig = default;
             _currHiZFrameProducerSig = default;
@@ -213,10 +215,16 @@ internal sealed partial class ShaderPreviewRenderer
             if (_prevHiZValid)
             {
                 bool consecutive = _prevHiZRenderSeq == _renderCallSeq - 1;
+                float tolM11 = currOrtho
+                    ? MathF.Max(1e-4f, MathF.Abs(_prevHiZProjection.M11) * 0.35f)
+                    : MathF.Max(0.15f, MathF.Abs(_prevHiZProjection.M11) * 0.35f);
+                float tolM22 = currOrtho
+                    ? MathF.Max(1e-4f, MathF.Abs(_prevHiZProjection.M22) * 0.35f)
+                    : MathF.Max(0.15f, MathF.Abs(_prevHiZProjection.M22) * 0.35f);
                 bool projCompatible = _prevHiZReversedZ == currReversedZ
                     && _prevHiZOrtho == currOrtho
-                    && MathF.Abs(_prevHiZProjection.M11 - frameCtx.RenderProjection.M11) <= MathF.Max(0.15f, MathF.Abs(_prevHiZProjection.M11) * 0.35f)
-                    && MathF.Abs(_prevHiZProjection.M22 - frameCtx.RenderProjection.M22) <= MathF.Max(0.15f, MathF.Abs(_prevHiZProjection.M22) * 0.35f);
+                    && MathF.Abs(_prevHiZProjection.M11 - frameCtx.RenderProjection.M11) <= tolM11
+                    && MathF.Abs(_prevHiZProjection.M22 - frameCtx.RenderProjection.M22) <= tolM22;
                 bool rotationOk = NumericsVector3.Dot(_prevHiZForward, currForward) >= 0.25f;
                 float teleportLimit = MathF.Max(250f, frameCtx.Far * 0.25f);
                 bool translationOk = NumericsVector3.DistanceSquared(_prevHiZEye, frameCtx.Eye) <= teleportLimit * teleportLimit;
@@ -261,6 +269,7 @@ internal sealed partial class ShaderPreviewRenderer
                 && _prevHiZViewportW == vpW
                 && _prevHiZViewportH == vpH
                 && _prevHiZUnifiedCacheVersion == _unifiedCacheVersion
+                && _prevHiZTransformUpdateSeq == _unifiedTransformUpdateSeq
                 && _prevHiZFrameProducerSig == producerSig
                 && timeMatches;
         }
@@ -320,6 +329,7 @@ internal sealed partial class ShaderPreviewRenderer
             _prevHiZReversedZ = currReversedZ;
             _prevHiZOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
             _prevHiZUnifiedCacheVersion = _unifiedCacheVersion;
+            _prevHiZTransformUpdateSeq = _unifiedTransformUpdateSeq;
             _prevHiZHasAnimatedOpaque = _currHiZHasAnimatedUnseparatedOpaque;
             _prevHiZTime = frameCtx.Time;
             _prevHiZWidth = frameCtx.Width;
@@ -429,8 +439,11 @@ internal sealed partial class ShaderPreviewRenderer
             int totalCount = span.Length;
             int cursor = 0;
             bool allowInstancing = UsesInstancedDrawing;
-            bool useVulkanMdi = UsesVulkanMdi && !depthOnly && !isBuiltInDepthPrePass;
-            bool useVulkanBindless = useVulkanMdi && UsesVulkanBindlessMdi;
+            bool hasFallbackDraws = !_unifiedCacheValid || _unifiedCacheAnyFallbackDraw;
+            bool useVulkanMdi = hasFallbackDraws && UsesFallbackMdi && !depthOnly && !isBuiltInDepthPrePass;
+            bool useVulkanBindless = useVulkanMdi && UsesBindlessMdi;
+            bool useD3D12FallbackMdi = useVulkanMdi && UsesD3D12RootConstantMdi;
+            int mdiCmdUIntStride = FallbackMdiCmdUIntStride;
             int staticCullListKind = 0;
             if (!depthOnly && !isBuiltInDepthPrePass && rangeStart == 0)
             {
@@ -440,10 +453,7 @@ internal sealed partial class ShaderPreviewRenderer
             }
             bool hasHdrpDynamicProbes = frameCtx.HasHdrpLitDraws && _reflectionProbes.Count > 0;
             bool useStaticCullMdiCache = useVulkanMdi && staticCullListKind != 0 && !hasHdrpDynamicProbes;
-            if (useVulkanBindless)
-            {
-                SeedVulkanBindlessDefaultTextures();
-            }
+            bool bindlessSeeded = false;
             int fbObjAlignedBytes = AlignCbRingSize(Unsafe.SizeOf<FallbackObjectCb>());
             int fbBatchAlignedBytes = AlignCbRingSize(FallbackIndirectBatchCb.SizeInBytes);
             bool hasBuiltInAddLights = frameCtx.ActiveAdditionalLights.Count > 0;
@@ -466,7 +476,10 @@ internal sealed partial class ShaderPreviewRenderer
             if (useStaticCullMdiCache && totalCount > 0)
             {
                 staticCullKey = BuildStaticVulkanMdiCacheKey(frameCtx, totalCount, useVulkanBindless, allowInstancing, staticCullListKind);
-                staticCullMdiHit = _vkStaticCullMdiValid && _vkStaticCullMdiKey == staticCullKey;
+                if (_vkStaticCullMdiValid && _vkStaticCullMdiKey == staticCullKey)
+                {
+                    staticCullMdiHit = TrySyncPersistentMdiSceneBuffers(span, frameCtx, isCullCache: true);
+                }
             }
 
             while (cursor < totalCount)
@@ -486,7 +499,42 @@ internal sealed partial class ShaderPreviewRenderer
                 int chunkMdiExtDrawCount = 0;
                 int chunkMdiGroupCount = 0;
                 int chunkMdiOutCmds = 0;
+                int cachedComputeRingBytes = useComputeCbRing
+                    ? checked(baseComputeBytes + _persistentCullMdiGroupCount * dispatchPassCount * mdiCbAligned)
+                    : 0;
+                bool useStaticCullFastPath = staticCullMdiHit
+                    && _vkStaticCullInstancesValid
+                    && _vkStaticCullInstancesBuffer.IsValid
+                    && _vkStaticCullBatchesBuffer.IsValid
+                    && chunkIndex == 0
+                    && cursor == 0
+                    && _persistentCullInstanceCount == totalCount
+                    && _persistentCullBatchCount == _vkStaticCullBatchRecords.Count
+                    && _persistentCullBatchCount > 0
+                    && (long)_persistentCullRingNeededBytes + cachedComputeRingBytes <= _cbRingCapacity;
 
+                if (useStaticCullFastPath)
+                {
+                    batchCount = _persistentCullBatchCount;
+                    instanceCount = _persistentCullInstanceCount;
+                    chunkMdiGroupCount = _persistentCullMdiGroupCount;
+                    chunkMdiOutCmds = _persistentCullMdiOutCmds;
+                    ringNeededBytes = _persistentCullRingNeededBytes;
+                    EnsureArrayCapacity(ref _cpuBatchRecords, batchCount, GpuCullInitialBatchCapacity);
+                    for (int b = 0; b < batchCount; b++)
+                    {
+                        var cachedRec = _vkStaticCullBatchRecords[b];
+                        if (cachedRec.Kind == GpuCullBatchKind.VulkanFallbackMdiGroup && cachedRec.MdiBindless && !bindlessSeeded)
+                        {
+                            SeedVulkanBindlessDefaultTextures();
+                            bindlessSeeded = true;
+                        }
+                        _cpuBatchRecords[b] = cachedRec;
+                    }
+                    nextStaticCullRun = _vkStaticCullMdiRuns.Count;
+                    cursor = totalCount;
+                }
+                else
                 // Collect all batches fitting inside the CB ring buffer without a fixed per-chunk draw ceiling.
                 while (cursor < totalCount)
                 {
@@ -538,6 +586,11 @@ internal sealed partial class ShaderPreviewRenderer
 
                     if (item.IsFallbackPbr)
                     {
+                        if (useVulkanBindless && !bindlessSeeded)
+                        {
+                            SeedVulkanBindlessDefaultTextures();
+                            bindlessSeeded = true;
+                        }
                         bool formedVulkanMdi = false;
                         if (staticCullMdiHit
                             && nextStaticCullRun < _vkStaticCullMdiRuns.Count
@@ -555,6 +608,8 @@ internal sealed partial class ShaderPreviewRenderer
                         else if (useVulkanMdi)
                         {
                             var firstFbMat = GetFallbackMaterialByKey(item.MaterialKey);
+                            if (CanUseFallbackMdiForMaterial(frameCtx, firstFbMat))
+                            {
                             var firstLayout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
                             var firstSpecImg = drawCtx.SpecCube.Image.IsValid ? drawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
                             int firstLmIdx = drawCtx.Lightmap?.Index ?? -1;
@@ -584,13 +639,26 @@ internal sealed partial class ShaderPreviewRenderer
                             }
                             if (builtFirst)
                             {
-                                EnsureArrayCapacity(ref _cpuGpuCullMdiTemplates, (instanceCount + 1) * 5, GpuCullInitialInstanceCapacity * 5);
-                                int tw0 = instanceCount * 5;
-                                _cpuGpuCullMdiTemplates[tw0] = checked((uint)mesh.Count);
-                                _cpuGpuCullMdiTemplates[tw0 + 1] = 1u;
-                                _cpuGpuCullMdiTemplates[tw0 + 2] = checked((uint)mesh.StartIndex);
-                                _cpuGpuCullMdiTemplates[tw0 + 3] = 0u;
-                                _cpuGpuCullMdiTemplates[tw0 + 4] = checked((uint)(firstIsExtended ? chunkMdiExtDrawCount : chunkMdiDrawCount));
+                                EnsureArrayCapacity(ref _cpuGpuCullMdiTemplates, (instanceCount + 1) * mdiCmdUIntStride, GpuCullInitialInstanceCapacity * mdiCmdUIntStride);
+                                int tw0 = instanceCount * mdiCmdUIntStride;
+                                uint firstDrawSlot = checked((uint)(firstIsExtended ? chunkMdiExtDrawCount : chunkMdiDrawCount));
+                                if (useD3D12FallbackMdi)
+                                {
+                                    _cpuGpuCullMdiTemplates[tw0] = firstDrawSlot;
+                                    _cpuGpuCullMdiTemplates[tw0 + 1] = checked((uint)mesh.Count);
+                                    _cpuGpuCullMdiTemplates[tw0 + 2] = 1u;
+                                    _cpuGpuCullMdiTemplates[tw0 + 3] = checked((uint)mesh.StartIndex);
+                                    _cpuGpuCullMdiTemplates[tw0 + 4] = 0u;
+                                    _cpuGpuCullMdiTemplates[tw0 + 5] = 0u;
+                                }
+                                else
+                                {
+                                    _cpuGpuCullMdiTemplates[tw0] = checked((uint)mesh.Count);
+                                    _cpuGpuCullMdiTemplates[tw0 + 1] = 1u;
+                                    _cpuGpuCullMdiTemplates[tw0 + 2] = checked((uint)mesh.StartIndex);
+                                    _cpuGpuCullMdiTemplates[tw0 + 3] = 0u;
+                                    _cpuGpuCullMdiTemplates[tw0 + 4] = firstDrawSlot;
+                                }
                                 if (firstIsExtended) chunkMdiExtDrawCount++;
                                 else chunkMdiDrawCount++;
 
@@ -624,13 +692,25 @@ internal sealed partial class ShaderPreviewRenderer
                                         currentDrawSlot = chunkMdiDrawCount;
                                     }
                                     ref readonly var candMesh = ref GetMeshByKey(cand.MeshKey);
-                                    EnsureArrayCapacity(ref _cpuGpuCullMdiTemplates, (instanceCount + runCount + 1) * 5, GpuCullInitialInstanceCapacity * 5);
-                                    int tw = (instanceCount + runCount) * 5;
-                                    _cpuGpuCullMdiTemplates[tw] = checked((uint)candMesh.Count);
-                                    _cpuGpuCullMdiTemplates[tw + 1] = 1u;
-                                    _cpuGpuCullMdiTemplates[tw + 2] = checked((uint)candMesh.StartIndex);
-                                    _cpuGpuCullMdiTemplates[tw + 3] = 0u;
-                                    _cpuGpuCullMdiTemplates[tw + 4] = checked((uint)currentDrawSlot);
+                                    EnsureArrayCapacity(ref _cpuGpuCullMdiTemplates, (instanceCount + runCount + 1) * mdiCmdUIntStride, GpuCullInitialInstanceCapacity * mdiCmdUIntStride);
+                                    int tw = (instanceCount + runCount) * mdiCmdUIntStride;
+                                    if (useD3D12FallbackMdi)
+                                    {
+                                        _cpuGpuCullMdiTemplates[tw] = checked((uint)currentDrawSlot);
+                                        _cpuGpuCullMdiTemplates[tw + 1] = checked((uint)candMesh.Count);
+                                        _cpuGpuCullMdiTemplates[tw + 2] = 1u;
+                                        _cpuGpuCullMdiTemplates[tw + 3] = checked((uint)candMesh.StartIndex);
+                                        _cpuGpuCullMdiTemplates[tw + 4] = 0u;
+                                        _cpuGpuCullMdiTemplates[tw + 5] = 0u;
+                                    }
+                                    else
+                                    {
+                                        _cpuGpuCullMdiTemplates[tw] = checked((uint)candMesh.Count);
+                                        _cpuGpuCullMdiTemplates[tw + 1] = 1u;
+                                        _cpuGpuCullMdiTemplates[tw + 2] = checked((uint)candMesh.StartIndex);
+                                        _cpuGpuCullMdiTemplates[tw + 3] = 0u;
+                                        _cpuGpuCullMdiTemplates[tw + 4] = checked((uint)currentDrawSlot);
+                                    }
                                     if (firstIsExtended) chunkMdiExtDrawCount++;
                                     else chunkMdiDrawCount++;
                                     runCount++;
@@ -648,6 +728,7 @@ internal sealed partial class ShaderPreviewRenderer
                                     else chunkMdiDrawCount = savedMdiDraws;
                                     runCount = 1;
                                 }
+                            }
                             }
                         }
 
@@ -845,23 +926,10 @@ internal sealed partial class ShaderPreviewRenderer
                         if (kind == GpuCullBatchKind.FallbackInstanced)
                         {
                             EnsureArrayCapacity(ref _cpuFallbackInstances, fallbackInstanceCount + runCount, GpuCullInitialBatchCapacity);
-                            bool hasLm = drawCtx.Lightmap != null;
-                            var identitySt = new NumericsVector4(1f, 1f, 0f, 0f);
-                            for (int b = 0; b < runCount; b++)
-                            {
-                                ref readonly var d = ref span[cursor + b];
-                                if (!NumericsMatrix4x4.Invert(d.WorldUnity, out var invWorld))
-                                {
-                                    invWorld = NumericsMatrix4x4.Identity;
-                                }
-                                var st = d.LightmapScaleOffset;
-                                _cpuFallbackInstances[fallbackInstanceCount + b] = new FallbackInstanceData
-                                {
-                                    ObjectToWorld = d.WorldUnity,
-                                    WorldToObject = invWorld,
-                                    LightmapST = hasLm && !(st.X == 0f && st.Y == 0f) ? st : identitySt
-                                };
-                            }
+                            PackFallbackInstancesSimd(
+                                span.Slice(cursor, runCount),
+                                drawCtx.Lightmap != null,
+                                _cpuFallbackInstances.AsSpan(fallbackInstanceCount, runCount));
                         }
                         else if (kind == GpuCullBatchKind.RealInstanced)
                         {
@@ -1101,7 +1169,7 @@ internal sealed partial class ShaderPreviewRenderer
                                     expectedVisState: 1u,
                                     outCmdBaseOffset: 0,
                                     counterBaseWord: 0,
-                                    compactWithCount: UsesVulkanIndirectCount);
+                                    compactWithCount: UsesIndirectCount);
                             }
                             if (hasPass1Rescue)
                             {
@@ -1140,7 +1208,7 @@ internal sealed partial class ShaderPreviewRenderer
                                         expectedVisState: 3u,
                                         outCmdBaseOffset: chunkMdiOutCmds,
                                         counterBaseWord: chunkMdiGroupCount,
-                                        compactWithCount: UsesVulkanIndirectCount);
+                                        compactWithCount: UsesIndirectCount);
                                 }
                             }
                         }
@@ -1169,8 +1237,11 @@ internal sealed partial class ShaderPreviewRenderer
                     unityTaskCount,
                     unityArrayTaskCount);
 
-                _device.UpdateBuffer(_cullInstancesBuffer, MemoryMarshal.AsBytes(_cpuCullInstances.AsSpan(0, instanceCount)));
-                _device.UpdateBuffer(_cullBatchesBuffer, MemoryMarshal.AsBytes(_cpuCullBatches.AsSpan(0, batchCount)));
+                if (!useStaticCullFastPath)
+                {
+                    _device.UpdateBuffer(_cullInstancesBuffer, MemoryMarshal.AsBytes(_cpuCullInstances.AsSpan(0, instanceCount)));
+                    _device.UpdateBuffer(_cullBatchesBuffer, MemoryMarshal.AsBytes(_cpuCullBatches.AsSpan(0, batchCount)));
+                }
                 if (fallbackInstanceCount > 0)
                 {
                     _device.UpdateBuffer(_cullFallbackInstancesBuffer, MemoryMarshal.AsBytes(_cpuFallbackInstances.AsSpan(0, fallbackInstanceCount)));
@@ -1230,15 +1301,18 @@ internal sealed partial class ShaderPreviewRenderer
                     {
                         CommitStaticVulkanCullMdiSnapshot(
                             in staticCullKey,
+                            span,
                             chunkMdiDrawCount,
                             chunkMdiExtDrawCount,
                             instanceCount,
-                            batchCount);
+                            batchCount,
+                            ringNeededBytes);
                         useStaticCullMdiBuffers = _vkStaticCullMdiValid;
                     }
 
                     if (!useStaticCullMdiBuffers)
                     {
+                        int drawSlotWordOffset = useD3D12FallbackMdi ? 0 : 4;
                         if (chunkMdiDrawCount > 0)
                         {
                             int drawArenaBase = UploadVulkanMdiDrawDataArena(_cpuFallbackMdiDraws.AsSpan(0, chunkMdiDrawCount));
@@ -1251,7 +1325,7 @@ internal sealed partial class ShaderPreviewRenderer
                                     {
                                         for (int i = 0; i < rec.BatchCount; i++)
                                         {
-                                            _cpuGpuCullMdiTemplates[(rec.MdiInstanceStart + i) * 5 + 4] += checked((uint)drawArenaBase);
+                                            _cpuGpuCullMdiTemplates[(rec.MdiInstanceStart + i) * mdiCmdUIntStride + drawSlotWordOffset] += checked((uint)drawArenaBase);
                                         }
                                     }
                                 }
@@ -1269,14 +1343,14 @@ internal sealed partial class ShaderPreviewRenderer
                                     {
                                         for (int i = 0; i < rec.BatchCount; i++)
                                         {
-                                            _cpuGpuCullMdiTemplates[(rec.MdiInstanceStart + i) * 5 + 4] += checked((uint)extDrawArenaBase);
+                                            _cpuGpuCullMdiTemplates[(rec.MdiInstanceStart + i) * mdiCmdUIntStride + drawSlotWordOffset] += checked((uint)extDrawArenaBase);
                                         }
                                     }
                                 }
                             }
                         }
-                        EnsureArrayCapacity(ref _cpuGpuCullMdiTemplates, instanceCount * 5, GpuCullInitialInstanceCapacity * 5);
-                        _device.UpdateBuffer(_vkGpuCullMdiTemplateBuffer, MemoryMarshal.AsBytes(_cpuGpuCullMdiTemplates.AsSpan(0, instanceCount * 5)));
+                        EnsureArrayCapacity(ref _cpuGpuCullMdiTemplates, instanceCount * mdiCmdUIntStride, GpuCullInitialInstanceCapacity * mdiCmdUIntStride);
+                        _device.UpdateBuffer(_vkGpuCullMdiTemplateBuffer, MemoryMarshal.AsBytes(_cpuGpuCullMdiTemplates.AsSpan(0, instanceCount * mdiCmdUIntStride)));
                     }
                     _device.ClearComputeOutput(_vkGpuCullMdiCountsBuffer);
                 }
@@ -1286,6 +1360,8 @@ internal sealed partial class ShaderPreviewRenderer
                 var activeMdiTemplateBuffer = useStaticCullMdiBuffers ? _vkStaticCullTemplateBuffer : default;
                 var activeMdiStdBuffer = useStaticCullMdiBuffers ? _vkStaticCullStdBuffer : default;
                 var activeMdiExtBuffer = useStaticCullMdiBuffers ? _vkStaticCullExtBuffer : default;
+                var activeCullInstancesBuffer = useStaticCullFastPath ? _vkStaticCullInstancesBuffer : default;
+                var activeCullBatchesBuffer = useStaticCullFastPath ? _vkStaticCullBatchesBuffer : default;
 
                 DispatchGpuCullAndCompact(
                     frameCtx,
@@ -1300,7 +1376,9 @@ internal sealed partial class ShaderPreviewRenderer
                     unityCbByteCursor,
                     unityCbDstByteOffset: 0,
                     pass0CullSlice,
-                    pass0CompactSlice);
+                    pass0CompactSlice,
+                    activeCullInstancesBuffer,
+                    activeCullBatchesBuffer);
 
                 if (chunkMdiGroupCount > 0)
                 {
@@ -1356,7 +1434,9 @@ internal sealed partial class ShaderPreviewRenderer
                         unityCbByteCursor,
                         unityCbDstByteOffset: pass1UnityCbByteBase,
                         pass1CullSlice,
-                        pass1CompactSlice);
+                        pass1CompactSlice,
+                        activeCullInstancesBuffer,
+                        activeCullBatchesBuffer);
                     LastGpuPhase2RescueDispatched = true;
 
                     if (chunkMdiGroupCount > 0)
