@@ -1,17 +1,60 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
 using AssetStudio.Avalonia.Services.Dxbc;
 
 namespace AssetStudio.Avalonia.Services;
 
 internal sealed unsafe partial class D3D12PreviewDevice
 {
+    private const int StageCount = 6;
+    private const int KindCount = 4;
+    private const int BucketCount = StageCount * KindCount;
+
     private readonly record struct RegisterKey(ShaderPreviewProgramKind Stage, RangeKind Kind, int Slot);
     private readonly record struct Binding(int Id, int Mip = -1, int Offset = 0, int Size = 0, bool Counter = false);
-    private readonly Dictionary<RegisterKey, Binding> _bindings = [];
+
+    private readonly Binding[][] _slotBindings = CreateBindingBuckets();
+    private readonly int[] _slotMaxUsed = CreateMaxUsedArray();
+    private readonly ulong[] _bindingVersions = new ulong[BucketCount];
+    private Dictionary<RegisterKey, Binding>? _spacedBindings;
+    private int _spacedBindingCount;
     private readonly Dictionary<int, SamplerRecord> _samplerHandles = [];
     private readonly Dictionary<PreviewSamplerDesc, SamplerRecord> _samplerStates = [];
+    private readonly uint[] _pushConstantData = new uint[64];
+    private ulong _pushConstantVersion;
+
+    private static Binding[][] CreateBindingBuckets()
+    {
+        var buckets = new Binding[BucketCount][];
+        for (int i = 0; i < buckets.Length; i++) buckets[i] = [];
+        return buckets;
+    }
+
+    private static int[] CreateMaxUsedArray()
+    {
+        var maxUsed = new int[BucketCount];
+        Array.Fill(maxUsed, -1);
+        return maxUsed;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int BucketIndex(ShaderPreviewProgramKind stage, RangeKind kind) =>
+        (int)stage * KindCount + (int)kind;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Binding GetBinding(ShaderPreviewProgramKind stage, RangeKind kind, int slot)
+    {
+        if ((uint)slot < 65536u)
+        {
+            var bucket = _slotBindings[BucketIndex(stage, kind)];
+            return (uint)slot < (uint)bucket.Length ? bucket[slot] : default;
+        }
+        return _spacedBindings != null && _spacedBindings.TryGetValue(new(stage, kind, slot), out var binding)
+            ? binding
+            : default;
+    }
 
     private sealed class SamplerRecord(PreviewSamplerDesc desc, SamplerState state)
     {
@@ -35,8 +78,31 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
     public void DestroySampler(GpuSamplerHandle sampler)
     {
-        if (_samplerHandles.Remove(sampler.Id, out var record) && --record.References == 0)
-            _samplerStates.Remove(record.Description);
+        if (_samplerHandles.Remove(sampler.Id, out var record))
+        {
+            ReleaseSamplerBindlessSlot(sampler.Id);
+            if (--record.References == 0) _samplerStates.Remove(record.Description);
+            for (int s = 0; s < StageCount; s++)
+                _bindingVersions[s * KindCount + (int)RangeKind.Sampler]++;
+        }
+    }
+
+    public void SetPushConstants(ReadOnlySpan<byte> data, int byteOffset = 0)
+    {
+        if (byteOffset < 0 || (byteOffset & 3) != 0)
+            throw new ArgumentOutOfRangeException(nameof(byteOffset), "Push constant byte offset must be non-negative and 4-byte aligned.");
+        if ((data.Length & 3) != 0)
+            throw new ArgumentException("Push constant payload length must be a multiple of 4 bytes.", nameof(data));
+        const int maxPushConstantBytes = 64 * sizeof(uint);
+        if (byteOffset > maxPushConstantBytes - data.Length)
+            throw new ArgumentOutOfRangeException(nameof(data), $"Push constant range [{byteOffset}..{byteOffset + data.Length}) exceeds the 64-DWORD D3D12 root signature limit.");
+        if (data.IsEmpty) return;
+        var dst = System.Runtime.InteropServices.MemoryMarshal.AsBytes(_pushConstantData.AsSpan()).Slice(byteOffset, data.Length);
+        if (!dst.SequenceEqual(data))
+        {
+            data.CopyTo(dst);
+            _pushConstantVersion++;
+        }
     }
 
     private static SamplerState MakeSampler(PreviewSamplerDesc desc)
@@ -71,16 +137,77 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
     public void ClearBindings()
     {
-        _bindings.Clear();
+        for (int i = 0; i < BucketCount; i++)
+        {
+            int max = _slotMaxUsed[i];
+            if (max < 0) continue;
+            Array.Clear(_slotBindings[i], 0, max + 1);
+            _slotMaxUsed[i] = -1;
+            _bindingVersions[i]++;
+        }
+        if (_spacedBindingCount > 0 && _spacedBindings != null)
+        {
+            foreach (var key in _spacedBindings.Keys)
+                _bindingVersions[BucketIndex(key.Stage, key.Kind)]++;
+            _spacedBindings.Clear();
+            _spacedBindingCount = 0;
+        }
         _computeProgram = 0;
+        _lastComputeProgramId = 0;
+        _lastComputeEntry = default;
+        Array.Clear(_pushConstantData);
+        _pushConstantVersion++;
     }
 
     private void Bind(ShaderPreviewProgramKind stage, RangeKind type, int slot, Binding binding)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(slot);
+        int bucketIndex = BucketIndex(stage, type);
+        if ((uint)slot < 65536u)
+        {
+            ref var bucket = ref _slotBindings[bucketIndex];
+            if (binding.Id == 0)
+            {
+                if ((uint)slot >= (uint)bucket.Length || bucket[slot].Id == 0) return;
+                bucket[slot] = default;
+                if (slot == _slotMaxUsed[bucketIndex])
+                {
+                    int cursor = slot - 1;
+                    while (cursor >= 0 && bucket[cursor].Id == 0) cursor--;
+                    _slotMaxUsed[bucketIndex] = cursor;
+                }
+            }
+            else
+            {
+                if (slot >= bucket.Length)
+                {
+                    int next = bucket.Length == 0 ? 16 : bucket.Length;
+                    while (next <= slot) next = checked(next * 2);
+                    Array.Resize(ref bucket, next);
+                }
+                if (bucket[slot] == binding) return;
+                bucket[slot] = binding;
+                if (slot > _slotMaxUsed[bucketIndex]) _slotMaxUsed[bucketIndex] = slot;
+            }
+            _bindingVersions[bucketIndex]++;
+            return;
+        }
+
+        _spacedBindings ??= [];
         var key = new RegisterKey(stage, type, slot);
-        if (binding.Id == 0) _bindings.Remove(key);
-        else _bindings[key] = binding;
+        if (binding.Id == 0)
+        {
+            if (!_spacedBindings.Remove(key)) return;
+            _spacedBindingCount--;
+        }
+        else
+        {
+            if (_spacedBindings.TryGetValue(key, out var existing) && existing == binding) return;
+            bool added = !_spacedBindings.ContainsKey(key);
+            _spacedBindings[key] = binding;
+            if (added) _spacedBindingCount++;
+        }
+        _bindingVersions[bucketIndex]++;
     }
 
     public void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler) =>
@@ -100,7 +227,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
     public void SetConstantBufferRange(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer, int byteOffset, int byteSize)
     {
-        if (buffer.IsValid) ValidateConstantRange(Get(buffer.Id).Size, byteOffset, byteSize);
+        if (buffer.IsValid) ValidateConstantRange(GetConstantBufferSizeFast(buffer.Id), byteOffset, byteSize);
         Bind(stage, RangeKind.Cbv, slot, new(buffer.Id, Offset: byteOffset, Size: byteSize));
     }
 
@@ -153,17 +280,18 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
     private void ValidateReadAccess(PipelineLayout layout, Binding read)
     {
-        if (layout.Tables[0].Stage == ShaderPreviewProgramKind.Compute)
+        if (layout.IsCompute)
         {
+            if (!layout.HasUavs) return;
             foreach (var table in layout.Tables)
             {
+                if (table.Kind != TableKind.Uav) continue;
                 foreach (var range in table.Ranges)
                 {
-                    if (range.Kind != RangeKind.Uav) continue;
                     for (int element = 0; element < range.Count; element++)
                     {
-                        if (_bindings.TryGetValue(new(range.Stage, RangeKind.Uav, range.Slot + element), out var write))
-                            RejectOverlap(read, write.Id, write.Mip);
+                        var write = GetBinding(range.Stage, RangeKind.Uav, range.Slot + element);
+                        if (write.Id != 0) RejectOverlap(read, write.Id, write.Mip);
                     }
                 }
             }
@@ -185,13 +313,102 @@ internal sealed unsafe partial class D3D12PreviewDevice
         }
     }
 
-    private void WriteBinding(PipelineLayout layout, BindingRange range, int slot, nuint cpu)
+    private static int SrvStateForStage(ShaderPreviewProgramKind stage) =>
+        stage == ShaderPreviewProgramKind.Pixel ? 0x80 : 0x40;
+
+    private Binding ResolveEffectiveBinding(in BindingRange range, int slot)
     {
-        _bindings.TryGetValue(new(range.Stage, range.Kind, slot), out var binding);
-        if (range.Kind == RangeKind.Srv && binding.Id != 0) ValidateReadAccess(layout, binding);
         if (range.Kind == RangeKind.Uav && range.Stage == ShaderPreviewProgramKind.Pixel && _pass.AppendTarget.IsValid)
-            binding = new(_pass.AppendTarget.Id, Counter: true);
-        Resource? resource = binding.Id == 0 ? null : Get(binding.Id);
+            return new(_pass.AppendTarget.Id, Counter: true);
+        return GetBinding(range.Stage, range.Kind, slot);
+    }
+
+    private void TransitionAndValidateBinding(PipelineLayout layout, in BindingRange range, Binding binding, Resource? resource)
+    {
+        if (range.Kind == RangeKind.Srv && binding.Id != 0) ValidateReadAccess(layout, binding);
+        if (resource == null) return;
+        if (range.Kind == RangeKind.Cbv)
+        {
+            if (!resource.IsBuffer || resource.Kind != PreviewBufferKind.Constant)
+                throw new InvalidDataException("A non-constant buffer was assigned to a CBV.");
+            EnsureArenaResourceValidForCurrentFrame(resource);
+            _ = ValidateConstantRange(resource.Size, binding.Offset,
+                binding.Size == 0 ? checked((int)resource.Size) : binding.Size);
+            Transition(resource, 1, allowImplicitPromotion: true);
+            return;
+        }
+        bool uav = range.Kind == RangeKind.Uav;
+        bool counter = range.Counter || binding.Counter;
+        if (range.Dimension is DxbcResourceDimension.RawBuffer or DxbcResourceDimension.StructuredBuffer or DxbcResourceDimension.Buffer)
+        {
+            if (!resource.IsBuffer) throw new InvalidDataException("Expected a buffer view.");
+            Transition(resource, uav ? 8 : SrvStateForStage(range.Stage), allowImplicitPromotion: !uav);
+            if (counter)
+            {
+                if (range.Dimension != DxbcResourceDimension.StructuredBuffer && resource.Stride <= 0)
+                    throw new InvalidDataException("A UAV counter needs a structured buffer.");
+                EnsureCounter(resource);
+            }
+            return;
+        }
+        if (resource.IsBuffer) throw new InvalidDataException("Expected a texture view.");
+        int state = uav ? 8 : SrvStateForStage(range.Stage);
+        var texture = resource.Texture;
+        if (binding.Mip < 0) Transition(resource, state);
+        else
+        {
+            int slices = range.Dimension == DxbcResourceDimension.Texture3D ? 1 : texture.ArraySize;
+            for (int slice = 0; slice < slices; ++slice)
+                Transition(resource, state, checked(slice * texture.MipLevels + binding.Mip));
+        }
+    }
+
+    private void MarkActiveComputeUavsDirty()
+    {
+        if (_lastComputeProgramId == 0 && _computeProgram == 0) return;
+        var layout = CurrentCompute().Layout;
+        MarkLayoutUavsDirty(layout, ShaderPreviewProgramKind.Compute);
+    }
+
+    private void MarkActiveGraphicsUavsDirty()
+    {
+        if (_pass.AppendTarget.IsValid)
+        {
+            var append = Get(_pass.AppendTarget.Id);
+            MarkResourceUavDirty(append);
+            append.CounterUavDirty = true;
+            _stateEpoch++;
+        }
+        if (_lastGraphicsProgram != null && _lastGraphicsProgramId == _pass.Pipeline.Id && _lastGraphicsProgram.Layout.Tables.Length > 0)
+            MarkLayoutUavsDirty(_lastGraphicsProgram.Layout, ShaderPreviewProgramKind.Pixel);
+    }
+
+    private void MarkLayoutUavsDirty(PipelineLayout layout, ShaderPreviewProgramKind stageFilter)
+    {
+        if (!layout.HasUavs) return;
+        bool any = false;
+        foreach (var table in layout.Tables)
+        {
+            if (table.Kind != TableKind.Uav || table.Stage != stageFilter) continue;
+            foreach (var range in table.Ranges)
+            {
+                for (int element = 0; element < range.Count; element++)
+                {
+                    var binding = ResolveEffectiveBinding(range, range.Slot + element);
+                    if (binding.Id == 0) continue;
+                    var r = Get(binding.Id);
+                    MarkResourceUavDirty(r, r.IsBuffer ? -1 : binding.Mip);
+                    if (range.Counter || binding.Counter) r.CounterUavDirty = true;
+                    any = true;
+                }
+            }
+        }
+        if (any) _stateEpoch++;
+    }
+
+    private void WriteBinding(PipelineLayout layout, BindingRange range, Binding binding, Resource? resource, nuint cpu)
+    {
+        if (range.Kind == RangeKind.Srv && binding.Id != 0) ValidateReadAccess(layout, binding);
         if (range.Kind == RangeKind.Cbv)
         {
             ConstantView cbv = default;
@@ -199,14 +416,19 @@ internal sealed unsafe partial class D3D12PreviewDevice
             {
                 if (!resource.IsBuffer || resource.Kind != PreviewBufferKind.Constant)
                     throw new InvalidDataException("A non-constant buffer was assigned to a CBV.");
+                EnsureArenaResourceValidForCurrentFrame(resource);
                 cbv.Size = ValidateConstantRange(resource.Size, binding.Offset,
                     binding.Size == 0 ? checked((int)resource.Size) : binding.Size);
                 cbv.Address = resource.Address + (uint)binding.Offset;
-                Transition(resource, 1);
+                Transition(resource, 1, allowImplicitPromotion: true);
             }
             if (cpu != 0)
+            {
+                if (resource == null)
+                    cbv = new ConstantView { Address = EnsureNullConstantBuffer(), Size = 65536u };
                 ((delegate* unmanaged[Stdcall]<nint, ConstantView*, nuint, void>)V(_device)[17])
-                    (_device, resource == null ? null : &cbv, cpu);
+                    (_device, &cbv, cpu);
+            }
             return;
         }
         bool uav = range.Kind == RangeKind.Uav;
@@ -218,7 +440,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
             PopulateBufferView(range, resource, ref read, ref write);
             if (resource != null)
             {
-                Transition(resource, uav ? 8 : 0xc0);
+                Transition(resource, uav ? 8 : SrvStateForStage(range.Stage), allowImplicitPromotion: !uav);
                 if (counter)
                 {
                     if (write.Stride == 0) throw new InvalidDataException("A UAV counter needs a structured buffer.");
@@ -317,7 +539,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 throw new InvalidDataException($"Incompatible {range.Dimension} at {range.Stage} register {range.Register}, mip {mip}.");
             if (uav && (texture.Usage & PreviewTextureUsage.UnorderedAccess) == 0)
                 throw new InvalidDataException("Texture was not created for UAV access.");
-            int state = uav ? 8 : 0xc0;
+            int state = uav ? 8 : SrvStateForStage(range.Stage);
             if (mip < 0) Transition(resource, state);
             else
                 for (int slice = 0; slice < (dim == 8 ? 1 : texture.ArraySize); ++slice)

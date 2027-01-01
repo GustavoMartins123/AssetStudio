@@ -108,18 +108,42 @@ internal sealed unsafe partial class D3D12PreviewDevice
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct RootParameter
-    {
-        public int Type;
-        public RootTable Table;
-        public int Visibility;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     private struct RootTable
     {
         public int Count;
         public void* Ranges;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RootConstants
+    {
+        public int Register, Space, Num32BitValues;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RootDescriptor
+    {
+        public int Register, Space, Flags;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 32)]
+    private struct RootParameter
+    {
+        [FieldOffset(0)] public int Type;
+        [FieldOffset(8)] public RootTable Table;
+        [FieldOffset(8)] public RootConstants Constants;
+        [FieldOffset(8)] public RootDescriptor Descriptor;
+        [FieldOffset(24)] public int Visibility;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StaticSamplerDesc
+    {
+        public int Filter, U, V, W;
+        public float Bias;
+        public int Anisotropy, Comparison, BorderColor;
+        public float MinLod, MaxLod;
+        public int Register, Space, Visibility;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -128,7 +152,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
         public int Count;
         public RootParameter* Parameters;
         public int Samplers;
-        public nint StaticSamplers;
+        public StaticSamplerDesc* StaticSamplers;
         public int Flags;
     }
 

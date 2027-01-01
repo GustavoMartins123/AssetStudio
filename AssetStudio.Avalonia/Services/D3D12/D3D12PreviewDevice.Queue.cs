@@ -9,21 +9,33 @@ internal sealed unsafe partial class D3D12PreviewDevice
 {
     private sealed class Frame
     {
+        internal int SlotIndex;
         internal nint Allocator, Commands;
         internal ulong Fence;
+        internal ulong ComputeFence;
         internal readonly List<nint> Retired = [];
+        internal readonly List<CpuView> FreedRtvs = [];
+        internal readonly List<CpuView> FreedDsvs = [];
         internal readonly List<Placement> Intervals = [];
         internal readonly List<UploadPage> Uploads = [];
+        internal readonly List<Resource> ArenaResidents = [];
+        internal readonly List<ParallelWorkerLane> ParallelLanes = [];
+        internal ulong ArenaEpoch;
+        internal Resource? CbPadBuffer;
+        internal long CbPadOffset;
+        internal Dictionary<PaddedCbvKey, ulong>? CbPadCache;
         internal DynamicPages? Dynamic;
         internal int Page;
         internal DescriptorPages? Pages;
-        internal nint Readback;
+        internal nint Readback, ReadbackMap;
         internal long ReadbackSize;
         internal long RetiredBytes;
     }
 
     private readonly Frame[] _frames = [];
     private Frame? _recording;
+    private Frame? _protectedArenaFrame;
+    private bool _trimmingMemory;
     private int _cursor;
     private ulong _submitted;
     private bool _unsignaled;
@@ -60,8 +72,14 @@ internal sealed unsafe partial class D3D12PreviewDevice
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_lost) throw Invalidated();
-        var frame = _frames[_cursor] ??= new Frame();
+        var frame = _frames[_cursor] ??= new Frame { SlotIndex = _cursor };
+        frame.SlotIndex = _cursor;
         Wait(frame.Fence);
+        if (frame.ComputeFence != 0)
+        {
+            WaitComputeFenceOnCpu(frame.ComputeFence);
+            frame.ComputeFence = 0;
+        }
         Reclaim(frame);
         if (_submitted != 0) RespondToPressure();
         try
@@ -86,7 +104,13 @@ internal sealed unsafe partial class D3D12PreviewDevice
                     (frame.Commands, frame.Allocator, 0), "CommandList.Reset");
             }
             frame.Page = 0;
-            _boundTargetCount = -1;
+            frame.CbPadOffset = 0;
+            frame.CbPadCache?.Clear();
+            if (frame.Readback == 0) frame.ReadbackMap = 0;
+            ClearPendingBarriers();
+            InvalidateStateCache();
+            PromoteArenaResidents(frame, allowPoolReuse: true);
+            frame.ArenaEpoch++;
             foreach (var page in frame.Uploads) page.Offset = 0;
             return _recording = frame;
         }
@@ -170,10 +194,13 @@ internal sealed unsafe partial class D3D12PreviewDevice
         try
         {
             ulong next = checked(_submitted + 1);
+            FlushBarriers(commitPromotions: false);
             OnSubmittedDescriptors();
             ValidateMessages();
             _beforeOperation?.Invoke(Operation.Close);
             Check(((delegate* unmanaged[Stdcall]<nint, int>)V(commands)[9])(commands), "CommandList.Close");
+            SyncCopyQueueToDirect();
+            SyncAsyncComputeToDirectBeforeExecute();
             _beforeOperation?.Invoke(Operation.Execute);
             ((delegate* unmanaged[Stdcall]<nint, int, nint*, void>)V(_queue)[10])(_queue, 1, &commands);
             _unsignaled = true;
@@ -182,6 +209,55 @@ internal sealed unsafe partial class D3D12PreviewDevice
             _unsignaled = false;
             _submitted = frame.Fence = next;
             if (PoolDynamicBuffers || TrimUploadPages) CompleteUploadRecording(frame);
+            if (TrimUploadPages) ReturnedUploadBytes += TrimCopyStagingPages().ReclaimedBytes;
+            _recording = null;
+            _cursor = (_cursor + 1) % _frames.Length;
+            return next;
+        }
+        catch (Exception error) { InvalidateQueue(error); throw; }
+    }
+
+    private ulong SubmitWithParallelWorkerLanes(Frame frame, int workerCount)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_lost) throw Invalidated();
+        nint primary = frame.Commands;
+        try
+        {
+            ulong next = checked(_submitted + 1);
+            FlushBarriers(commitPromotions: false);
+            OnSubmittedDescriptors();
+            ValidateMessages();
+            _beforeOperation?.Invoke(Operation.Close);
+            Check(((delegate* unmanaged[Stdcall]<nint, int>)V(primary)[9])(primary), "CommandList.Close");
+            SyncCopyQueueToDirect();
+            SyncAsyncComputeToDirectBeforeExecute();
+            int totalLists = checked(1 + workerCount);
+            nint[]? rented = totalLists > 64 ? System.Buffers.ArrayPool<nint>.Shared.Rent(totalLists) : null;
+            try
+            {
+                nint* stackLists = stackalloc nint[totalLists <= 64 ? totalLists : 1];
+                fixed (nint* rentedPtr = rented)
+                {
+                    nint* execLists = rented != null ? rentedPtr : stackLists;
+                    execLists[0] = primary;
+                    for (int i = 0; i < workerCount; i++)
+                        execLists[i + 1] = frame.ParallelLanes[i].Commands;
+                    _beforeOperation?.Invoke(Operation.Execute);
+                    ((delegate* unmanaged[Stdcall]<nint, int, nint*, void>)V(_queue)[10])(_queue, totalLists, execLists);
+                }
+            }
+            finally
+            {
+                if (rented != null) System.Buffers.ArrayPool<nint>.Shared.Return(rented);
+            }
+            _unsignaled = true;
+            _beforeOperation?.Invoke(Operation.Signal);
+            Check(Signal(next), "DIRECT.Signal(Parallel)");
+            _unsignaled = false;
+            _submitted = frame.Fence = next;
+            if (PoolDynamicBuffers || TrimUploadPages) CompleteUploadRecording(frame);
+            if (TrimUploadPages) ReturnedUploadBytes += TrimCopyStagingPages().ReclaimedBytes;
             _recording = null;
             _cursor = (_cursor + 1) % _frames.Length;
             return next;
@@ -195,15 +271,45 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private void Retire(nint obj)
     {
         if (obj == 0) return;
-        if (_disposed || (_recording == null && _submitted == 0)) { Release(obj); return; }
-        var target = _recording ?? _frames[(_cursor + _frames.Length - 1) % _frames.Length];
+        bool computeInFlight = !_disposed && _computeQueue != 0 && _computeSubmitted > ComputeCompletedValue();
+        if (_disposed || (!computeInFlight && _recording == null && _submitted == 0))
+        {
+            Release(obj);
+            return;
+        }
+        Frame target;
+        if (_recording != null)
+        {
+            target = _recording;
+        }
+        else if (_submitted != 0)
+        {
+            int prev = (_cursor + _frames.Length - 1) % _frames.Length;
+            target = _frames[prev] ??= new Frame { SlotIndex = prev };
+        }
+        else
+        {
+            target = _frames[_cursor] ??= new Frame { SlotIndex = _cursor };
+        }
+        if (computeInFlight && _computeSubmitted > target.ComputeFence)
+            target.ComputeFence = _computeSubmitted;
         target.Retired.Add(obj);
     }
 
-    private static void Reclaim(Frame frame)
+    private void Reclaim(Frame frame)
     {
         foreach (nint item in frame.Retired) Release(item);
         frame.Retired.Clear();
+        if (frame.FreedRtvs.Count > 0)
+        {
+            foreach (var view in frame.FreedRtvs) _rtvPool.Return(view);
+            frame.FreedRtvs.Clear();
+        }
+        if (frame.FreedDsvs.Count > 0)
+        {
+            foreach (var view in frame.FreedDsvs) _dsvPool.Return(view);
+            frame.FreedDsvs.Clear();
+        }
         foreach (var placement in frame.Intervals) placement.Return();
         frame.Intervals.Clear();
         frame.RetiredBytes = 0;
@@ -214,8 +320,39 @@ internal sealed unsafe partial class D3D12PreviewDevice
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_lost) throw Invalidated();
         ulong completed = CompletedValue();
+        ulong computeCompleted = _computeFence != 0 ? ComputeCompletedValue() : ulong.MaxValue;
         foreach (var frame in _frames)
-            if (frame != null && frame != _recording && frame.Fence <= completed) Reclaim(frame);
+        {
+            if (frame != null && frame != _recording && frame.Fence <= completed && frame.ComputeFence <= computeCompleted)
+            {
+                frame.ComputeFence = 0;
+                Reclaim(frame);
+            }
+        }
+        if (_trimmingMemory)
+        {
+            // Ensure TrimUnusedMemory never releases CbPadBuffer or Upload pages still referenced by COMPUTE.
+            ulong pendingTrimCompute = 0;
+            foreach (var frame in _frames)
+            {
+                if (frame != null && frame != _recording && frame.Fence <= completed && frame.ComputeFence > computeCompleted)
+                    pendingTrimCompute = Math.Max(pendingTrimCompute, frame.ComputeFence);
+            }
+            if (pendingTrimCompute > 0)
+            {
+                WaitComputeFenceOnCpu(pendingTrimCompute);
+                computeCompleted = ComputeCompletedValue();
+                foreach (var frame in _frames)
+                {
+                    if (frame != null && frame != _recording && frame.Fence <= completed && frame.ComputeFence <= computeCompleted)
+                    {
+                        frame.ComputeFence = 0;
+                        Reclaim(frame);
+                    }
+                }
+            }
+            TrimCopyStagingPages();
+        }
     }
 
     private void DrainDirectQueue()
@@ -246,6 +383,8 @@ internal sealed unsafe partial class D3D12PreviewDevice
             Exception? diagnostic = null;
             try
             {
+                DrainCopyQueue();
+                DrainAsyncComputeQueue();
                 DrainDirectQueue();
                 DrainBridge();
                 if (_messages != 0 && !_lost)
@@ -265,6 +404,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
             _disposed = true;
             _evict = null;
             _recording = null;
+            ClearPendingBarriers();
             try { ClosePipelineLibrary(save: !_lost && diagnostic == null); }
             catch (Exception error) { diagnostic ??= error; }
             DisposePipelines();
@@ -272,9 +412,23 @@ internal sealed unsafe partial class D3D12PreviewDevice
             catch (Exception error) { diagnostic ??= error; }
             ReleaseViewport();
             ReleaseEnhancedLists();
+            if (_appendPointsArgs.IsValid)
+            {
+                DestroyIndirectArgumentsBuffer(_appendPointsArgs);
+                _appendPointsArgs = default;
+            }
             foreach (var frame in _frames)
             {
                 if (frame == null) continue;
+                frame.ArenaResidents.Clear();
+                frame.CbPadCache?.Clear();
+                if (frame.CbPadBuffer != null)
+                {
+                    Release(frame.CbPadBuffer.Ptr);
+                    frame.CbPadBuffer = null;
+                    frame.CbPadOffset = 0;
+                }
+                ReleaseParallelLanes(frame);
                 Release(frame.Commands);
                 Release(frame.Allocator);
                 DestroyPages(frame.Pages);
@@ -285,12 +439,25 @@ internal sealed unsafe partial class D3D12PreviewDevice
                     ReleaseMappedBuffers(pool.Available);
                     ReleaseMappedBuffers(pool.Pending);
                 }
-                Release(frame.Readback);
+                if (frame.Readback != 0)
+                {
+                    UnmapRead(frame.Readback);
+                    Release(frame.Readback);
+                    frame.Readback = 0;
+                }
+                frame.ReadbackMap = 0;
             }
             foreach (var resource in _resources.Values) Destroy(resource);
             _resources.Clear();
+            ClearResourceFastTable();
+            DisposeCopyQueue();
+            DisposeAsyncComputeQueue();
+            DisposeBindlessHeaps();
+            ReleaseNullConstantBuffer();
+            ReleaseTargetPools();
             foreach (var page in _heaps) Release(page.Ptr);
             _heaps.Clear();
+            ReleaseConstantDrawSignatures();
             Release(_drawSignature);
             Release(_dispatchSignature);
             Release(_pointsSignature);

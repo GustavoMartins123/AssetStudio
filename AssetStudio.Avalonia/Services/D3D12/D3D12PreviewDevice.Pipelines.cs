@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
 
@@ -20,6 +21,8 @@ internal sealed unsafe partial class D3D12PreviewDevice
         public readonly PipelineLayout Layout = layout;
         public readonly int Streams = streams;
         public readonly Dictionary<AttachmentKey, NativePso> Variants = [];
+        public AttachmentKey MruKey;
+        public NativePso? MruState;
     }
 
     private sealed class NativePso(ShaderContentDigest key, nint pointer)
@@ -33,34 +36,45 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private readonly Dictionary<int, (PipelineLayout Layout, NativePso State)> _computePrograms = [];
     private readonly Dictionary<ShaderContentDigest, NativePso> _pipelineStates = [];
     private int _computeProgram;
+    private int _lastGraphicsProgramId;
+    private GraphicsProgram? _lastGraphicsProgram;
+    private int _lastComputeProgramId;
+    private (PipelineLayout Layout, NativePso State) _lastComputeEntry;
     internal long PipelineCreations { get; private set; }
     internal long PipelineHits { get; private set; }
     internal double PipelineCreationMilliseconds { get; private set; }
     internal double PipelineLibraryMilliseconds { get; private set; }
 
-    private GpuGraphicsPipelineHandle CreateNativeGraphics(PreviewGraphicsPipelineDesc desc)
+    private GpuGraphicsPipelineHandle CreateNativeGraphics(PreviewGraphicsPipelineDesc desc,
+        ReadOnlySpan<StaticSamplerDesc> staticSamplers = default)
     {
         if (desc.VertexLayout != PreviewVertexLayoutKind.Monolithic240)
             desc = desc with { VertexAttributes = ShaderPreviewRenderer.ResolveVertexAttributesForLayout(desc.VertexAttributes, desc.VertexLayout) };
         int id = NextId();
         if ((desc.Hull == null) != (desc.Domain == null))
             throw new InvalidDataException("Tessellation requires both hull and domain shaders.");
-        List<Table> tables = [];
-        AddStage(tables, ShaderPreviewProgramKind.Vertex, desc.NativeVertex?.Bytecode ?? desc.Vertex.Bytecode);
-        AddStage(tables, ShaderPreviewProgramKind.Hull, desc.NativeHull?.Bytecode ?? desc.Hull?.Bytecode);
-        AddStage(tables, ShaderPreviewProgramKind.Domain, desc.NativeDomain?.Bytecode ?? desc.Domain?.Bytecode);
-        AddStage(tables, ShaderPreviewProgramKind.Geometry, desc.NativeGeometry?.Bytecode ?? desc.Geometry?.Bytecode);
-        AddStage(tables, ShaderPreviewProgramKind.Pixel, desc.NativeFragment?.Bytecode ?? desc.Fragment?.Bytecode);
+        List<ReflectedStageInput> stages = [];
+        AddStage(stages, ShaderPreviewProgramKind.Vertex, desc.NativeVertex?.Bytecode ?? desc.Vertex.Bytecode,
+            isEngineInternal: desc.NativeVertex?.IsEngineInternal == true);
+        AddStage(stages, ShaderPreviewProgramKind.Hull, desc.NativeHull?.Bytecode ?? desc.Hull?.Bytecode,
+            isEngineInternal: desc.NativeHull?.IsEngineInternal == true);
+        AddStage(stages, ShaderPreviewProgramKind.Domain, desc.NativeDomain?.Bytecode ?? desc.Domain?.Bytecode,
+            isEngineInternal: desc.NativeDomain?.IsEngineInternal == true);
+        AddStage(stages, ShaderPreviewProgramKind.Geometry, desc.NativeGeometry?.Bytecode ?? desc.Geometry?.Bytecode,
+            isEngineInternal: desc.NativeGeometry?.IsEngineInternal == true);
+        AddStage(stages, ShaderPreviewProgramKind.Pixel, desc.NativeFragment?.Bytecode ?? desc.Fragment?.Bytecode,
+            isEngineInternal: desc.NativeFragment?.IsEngineInternal == true);
         int streams = 0;
         foreach (var attribute in desc.VertexAttributes)
         {
             if ((uint)attribute.InputSlot >= 32 || attribute.ByteOffset < 0 || attribute.SemanticIndex < 0 ||
+                attribute.InstanceStepRate < 0 ||
                 string.IsNullOrWhiteSpace(attribute.SemanticName) || attribute.SemanticName.Contains('\0'))
                 throw new InvalidDataException("Invalid input assembler element.");
             _ = AttributeFormat(attribute);
             streams |= 1 << attribute.InputSlot;
         }
-        var layout = CreateLayout(tables, graphics: true);
+        var layout = CreateLayout(stages, graphics: true, staticSamplers);
         try
         {
             _graphicsPrograms.Add(id, new(desc, layout, streams));
@@ -72,6 +86,13 @@ internal sealed unsafe partial class D3D12PreviewDevice
     public void DestroyGraphicsPipeline(GpuGraphicsPipelineHandle pipeline)
     {
         if (!_graphicsPrograms.Remove(pipeline.Id, out var program)) return;
+        if (_lastGraphicsProgramId == pipeline.Id)
+        {
+            _lastGraphicsProgramId = 0;
+            _lastGraphicsProgram = null;
+        }
+        EvictLayoutFromCaches(program.Layout);
+        program.MruState = null;
         foreach (var state in program.Variants.Values) DropState(state);
         DestroyLayout(program.Layout);
     }
@@ -80,9 +101,9 @@ internal sealed unsafe partial class D3D12PreviewDevice
     {
         int id = NextId();
         var code = desc.NativeCompute?.Bytecode ?? desc.Kernel.Stage.Bytecode;
-        List<Table> tables = [];
-        AddStage(tables, ShaderPreviewProgramKind.Compute, code, desc.Kernel);
-        var layout = CreateLayout(tables, graphics: false);
+        List<ReflectedStageInput> stages = [];
+        AddStage(stages, ShaderPreviewProgramKind.Compute, code, desc.Kernel);
+        var layout = CreateLayout(stages, graphics: false);
         NativePso? state = null;
         try
         {
@@ -111,6 +132,12 @@ internal sealed unsafe partial class D3D12PreviewDevice
     {
         if (!_computePrograms.Remove(pipeline.Id, out var program)) return;
         if (_computeProgram == pipeline.Id) _computeProgram = 0;
+        if (_lastComputeProgramId == pipeline.Id)
+        {
+            _lastComputeProgramId = 0;
+            _lastComputeEntry = default;
+        }
+        EvictLayoutFromCaches(program.Layout);
         DropState(program.State);
         DestroyLayout(program.Layout);
     }
@@ -120,33 +147,93 @@ internal sealed unsafe partial class D3D12PreviewDevice
         if (pipeline.IsValid && !_computePrograms.ContainsKey(pipeline.Id))
             throw new InvalidOperationException("Stale Direct3D 12 compute pipeline.");
         _computeProgram = pipeline.Id;
+        if (_lastComputeProgramId != pipeline.Id)
+        {
+            _lastComputeProgramId = 0;
+            _lastComputeEntry = default;
+        }
+    }
+
+    private (PipelineLayout Layout, NativePso State) CurrentCompute()
+    {
+        int id = _computeProgram;
+        if (id != 0 && _lastComputeProgramId == id) return _lastComputeEntry;
+        if (!_computePrograms.TryGetValue(id, out var program))
+            throw new InvalidOperationException("No Direct3D 12 compute pipeline is bound.");
+        _lastComputeProgramId = id;
+        _lastComputeEntry = program;
+        return program;
     }
 
     private void PrepareCompute()
     {
-        if (!_computePrograms.TryGetValue(_computeProgram, out var program))
-            throw new InvalidOperationException("No Direct3D 12 compute pipeline is bound.");
-        BindTables(program.Layout, program.State.Pointer, compute: true);
+        try
+        {
+            var program = CurrentCompute();
+            BindTables(program.Layout, program.State.Pointer, compute: true);
+        }
+        catch
+        {
+            DiscardPendingPromotions();
+            throw;
+        }
     }
 
-    private GraphicsProgram CurrentGraphics() => _graphicsPrograms.TryGetValue(_pass.Pipeline.Id, out var program)
-        ? program : throw new InvalidOperationException("No Direct3D 12 graphics pipeline is bound.");
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private GraphicsProgram CurrentGraphics()
+    {
+        int id = _pass.Pipeline.Id;
+        if (id != 0 && _lastGraphicsProgramId == id && _lastGraphicsProgram != null)
+            return _lastGraphicsProgram;
+        if (!_graphicsPrograms.TryGetValue(id, out var program))
+            throw new InvalidOperationException("No Direct3D 12 graphics pipeline is bound.");
+        _lastGraphicsProgramId = id;
+        _lastGraphicsProgram = program;
+        return program;
+    }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int RequiredStreamMask() => CurrentGraphics().Streams;
+
+    private NativePso ResolveGraphicsPso(GraphicsProgram program, AttachmentKey attachments)
+    {
+        if (program.MruState != null && program.MruKey == attachments)
+        {
+            PipelineHits++;
+            return program.MruState;
+        }
+        if (program.Variants.TryGetValue(attachments, out var state))
+        {
+            program.MruKey = attachments;
+            program.MruState = state;
+            PipelineHits++;
+            return state;
+        }
+        var key = GraphicsKey(program.Description, program.Layout.SignatureDigest, attachments);
+        if (TryAdoptCompletedAsyncPsoLocked(program, attachments, key) && program.Variants.TryGetValue(attachments, out state))
+        {
+            program.MruKey = attachments;
+            program.MruState = state;
+            return state;
+        }
+        if (!TryReferenceState(key, out state))
+            state = CreateGraphicsState(key, program, attachments);
+        try
+        {
+            program.Variants.Add(attachments, state);
+            program.MruKey = attachments;
+            program.MruState = state;
+            return state;
+        }
+        catch { DropState(state); throw; }
+    }
 
     private void PrepareGraphics()
     {
         var program = CurrentGraphics();
-        var attachments = ResolveAttachments();
-        if (!program.Variants.TryGetValue(attachments, out var state))
-        {
-            var key = GraphicsKey(program.Description, program.Layout.SignatureDigest, attachments);
-            if (!TryReferenceState(key, out state))
-                state = CreateGraphicsState(key, program, attachments);
-            try { program.Variants.Add(attachments, state); }
-            catch { DropState(state); throw; }
-        }
-        else PipelineHits++;
+        var attachments = _passAttachmentValid ? _passAttachmentKey : (_passAttachmentKey = ResolveAttachments());
+        _passAttachmentValid = true;
+        var state = ResolveGraphicsPso(program, attachments);
         BindTables(program.Layout, state.Pointer, compute: false);
     }
 
@@ -257,6 +344,8 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 {
                     Index = attr.SemanticIndex, Format = AttributeFormat(attr),
                     Stream = attr.InputSlot, Offset = attr.ByteOffset,
+                    Classification = attr.InstanceStepRate > 0 ? 1 : 0,
+                    StepRate = attr.InstanceStepRate,
                     Semantic = Marshal.StringToCoTaskMemUTF8(attr.SemanticName)
                 };
             }
@@ -288,6 +377,13 @@ internal sealed unsafe partial class D3D12PreviewDevice
         _computePrograms.Clear();
         _samplerHandles.Clear();
         _samplerStates.Clear();
-        _bindings.Clear();
+        _lastGraphicsProgramId = 0;
+        _lastGraphicsProgram = null;
+        _lastComputeProgramId = 0;
+        _lastComputeEntry = default;
+        _mip2dPipeline = default;
+        _mip2dArrayPipeline = default;
+        _mip3dPipeline = default;
+        ClearBindings();
     }
 }

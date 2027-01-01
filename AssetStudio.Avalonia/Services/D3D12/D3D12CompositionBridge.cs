@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -20,6 +21,25 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
 internal sealed unsafe partial class D3D12PreviewDevice
 {
+    internal enum PresentTransportMode
+    {
+        Auto = 0,
+        Readback = 1,
+        Dxgi = 2
+    }
+
+    internal readonly record struct D3D12PresentationStats(
+        PresentTransportMode Mode,
+        bool UsesCompositionBridge,
+        double LastComposeMilliseconds,
+        double AverageComposeMilliseconds,
+        long AcceleratedPresentCount,
+        long ReadbackFallbackCount,
+        long QueuedReadbackCopies,
+        long RecycledTransferSlots,
+        long DiscardedTransferSlots,
+        string? FallbackReason);
+
     internal sealed class CompositionPacket
     {
         internal readonly ViewportTransferId Id;
@@ -77,16 +97,123 @@ internal sealed unsafe partial class D3D12PreviewDevice
     private nint _device5, _context4;
     private BridgeSlot?[]? _bridgeSlots;
     private int _nextBridge;
-    internal bool UsesCompositionBridge { get; }
+    private PresentTransportMode _presentMode = PresentTransportMode.Auto;
+    private int _compositionBridgeFallback;
+    private int _recordedFallbackForSession;
+    private long _readbackFallbackCount;
+    private string? _compositionFallbackReason;
+
+    internal PresentTransportMode PresentMode => _presentMode;
+    internal string? CompositionFallbackReason
+    {
+        get
+        {
+            string? recorded = Volatile.Read(ref _compositionFallbackReason);
+            if (recorded != null) return recorded;
+            return _presentMode == PresentTransportMode.Auto && IsSoftware
+                ? "Software WARP adapter uses CPU readback transport."
+                : null;
+        }
+    }
+    internal double LastComposeMilliseconds { get; private set; }
+    internal double TotalComposeMilliseconds { get; private set; }
+    internal long AcceleratedPresentCount { get; private set; }
+    internal long ReadbackFallbackCount => Interlocked.Read(ref _readbackFallbackCount);
+
+    internal bool UsesCompositionBridge => ResolveUsesCompositionBridge();
+
     internal enum BridgeOperation { SignalCopy, ObserveCompletion }
     internal Action<BridgeOperation>? BeforeBridgeOperation { get; set; }
 
-    private static bool ReadCompositionMode() => Environment.GetEnvironmentVariable("ASSETSTUDIO_D3D12_PRESENT") switch
+    private void ApplyCompositionPolicy(PresentTransportMode mode, string? fallbackReason)
     {
-        "dxgi" => true,
-        null or "readback" => false,
-        _ => throw new ArgumentException("ASSETSTUDIO_D3D12_PRESENT must be readback or dxgi.")
-    };
+        _presentMode = mode;
+        if (mode == PresentTransportMode.Readback && fallbackReason != null)
+            Volatile.Write(ref _compositionFallbackReason, fallbackReason);
+    }
+
+    private bool ResolveUsesCompositionBridge()
+    {
+        if (_presentMode == PresentTransportMode.Readback) return false;
+        if (Volatile.Read(ref _compositionBridgeFallback) != 0) return false;
+        if (_presentMode == PresentTransportMode.Auto && IsSoftware) return false;
+        return true;
+    }
+
+    private void RecordReadbackFallback(string reason)
+    {
+        Volatile.Write(ref _compositionFallbackReason, reason);
+        if (Interlocked.Exchange(ref _recordedFallbackForSession, 1) == 0)
+            Interlocked.Increment(ref _readbackFallbackCount);
+    }
+
+    internal bool TryEnsureCompositionBridgeAvailable(out string? fallbackReason)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_lost) throw Invalidated();
+        if (_presentMode == PresentTransportMode.Readback)
+        {
+            fallbackReason = CompositionFallbackReason;
+            return false;
+        }
+        if (IsSoftware)
+        {
+            if (_presentMode == PresentTransportMode.Auto)
+            {
+                Volatile.Write(ref _compositionBridgeFallback, 1);
+                RecordReadbackFallback("Software WARP adapter uses CPU readback transport.");
+                fallbackReason = CompositionFallbackReason;
+                return false;
+            }
+            throw new NotSupportedException("Composition requires a hardware adapter.");
+        }
+        if (_compositor != null)
+        {
+            fallbackReason = null;
+            return true;
+        }
+        if (Volatile.Read(ref _compositionBridgeFallback) != 0)
+        {
+            fallbackReason = CompositionFallbackReason;
+            return false;
+        }
+        try
+        {
+            OpenBridge();
+            fallbackReason = null;
+            return true;
+        }
+        catch (Exception ex) when (_presentMode == PresentTransportMode.Auto &&
+            ex is NotSupportedException or InvalidOperationException or ExternalException)
+        {
+            Volatile.Write(ref _compositionBridgeFallback, 1);
+            string reason = $"DXGI composition unavailable on this adapter; falling back to CPU readback: {ex.Message}";
+            RecordReadbackFallback(reason);
+            OptimizationPolicy = D3D12OptimizationPolicy.WithUpdatedDecision(
+                OptimizationPolicy,
+                new D3D12OptimizationDecision(
+                    "AcceleratedPresentation",
+                    D3D12OptimizationPolicy.EnvPresent,
+                    D3D12OptimizationStatus.Unavailable,
+                    false,
+                    reason));
+            Logger.Warning(CompositionFallbackReason!);
+            fallbackReason = CompositionFallbackReason;
+            return false;
+        }
+    }
+
+    internal D3D12PresentationStats CapturePresentationStats() => new(
+        Mode: _presentMode,
+        UsesCompositionBridge: UsesCompositionBridge,
+        LastComposeMilliseconds: LastComposeMilliseconds,
+        AverageComposeMilliseconds: AcceleratedPresentCount > 0 ? TotalComposeMilliseconds / AcceleratedPresentCount : 0.0,
+        AcceleratedPresentCount: AcceleratedPresentCount,
+        ReadbackFallbackCount: ReadbackFallbackCount,
+        QueuedReadbackCopies: QueuedCopies,
+        RecycledTransferSlots: RecycledTransferSlots,
+        DiscardedTransferSlots: DiscardedTransferSlots,
+        FallbackReason: CompositionFallbackReason);
 
     private static nint Interface(nint instance, Guid iid)
     {
@@ -138,8 +265,11 @@ internal sealed unsafe partial class D3D12PreviewDevice
         var slot = new BridgeSlot { Width = width, Height = height };
         try
         {
-            ResourceDesc desc = new() { Dimension = 3, Format = 28, Width = (uint)width, Height = (uint)height,
-                DepthOrArray = 1, Mips = 1, Samples = 1, Flags = 1 };
+            ResourceDesc desc = new()
+            {
+                Dimension = 3, Format = 28, Width = (uint)width, Height = (uint)height,
+                DepthOrArray = 1, Mips = 1, Samples = 1, Flags = 1
+            };
             int* properties = stackalloc int[] { 1, 0, 0, 1, 1 };
             Guid texture = new("696442be-a72e-4059-bc79-5b5c98040fad");
             nint ptr = 0;
@@ -249,7 +379,9 @@ internal sealed unsafe partial class D3D12PreviewDevice
         }
         Release(_context4);
         Release(_device5);
+        _context4 = _device5 = 0;
         _compositor?.Dispose();
+        _compositor = null;
         if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
     }
 
@@ -257,6 +389,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_lost) throw Invalidated();
+        long startTimestamp = Stopwatch.GetTimestamp();
         var r = Get(source.Id);
         if (r.Texture.Width != id.Width || r.Texture.Height != id.Height || r.TargetFormat != 28 ||
             r.Desc.Samples != 1 || r.Desc.DepthOrArray != 1 || r.Desc.Mips != 1)
@@ -297,7 +430,9 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 ulong done = checked(ready + 1);
                 Check(((delegate* unmanaged[Stdcall]<nint, nint, ulong, int>)V(_queue)[14])
                     (_queue, slot.Fence, ready), "Signal composition producer");
-                // The producer signal is after the fence recorded by Submit.
+                // The producer signal on slot.Fence is queued after Submit()'s internal fence signal;
+                // keep _unsignaled true so DrainDirectQueue guarantees completion even if D3D11 is lost.
+                // Subsequent Submit() calls clear _unsignaled normally with zero steady-state drift.
                 _unsignaled = true;
                 Check(((delegate* unmanaged[Stdcall]<nint, nint, ulong, int>)V(_context4)[148])
                     (_context4, slot.Receiver, ready), "Wait for D3D12 producer");
@@ -321,6 +456,10 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 InvalidateQueue(failure);
                 throw failure;
             }
+            double elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+            LastComposeMilliseconds = elapsedMs;
+            TotalComposeMilliseconds += elapsedMs;
+            AcceleratedPresentCount++;
             return slot.Loan;
         }
         throw new D3D11SharedPresentBusyException("D3D12 composition outputs are in use.");

@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,6 +25,9 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
     private Half[]? _hdrReadbackScratch;
     private Half[]? _legacySrpHdrScratch;
     private float[]? _legacySrpDepthScratch;
+
+    internal double LastPresentationMilliseconds { get; private set; }
+    internal string? PresentationFallbackReason => (_device as D3D12PreviewDevice)?.CompositionFallbackReason;
 
     internal long ManagedBytes
     {
@@ -126,7 +130,7 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
     internal BitsetReadOnlySet? AcquireViewportIndices()
     {
         if (_request is not { } id) return null;
-        if (_device is D3D12PreviewDevice { UsesCompositionBridge: true })
+        if (_device is D3D12PreviewDevice dx && dx.UsesCompositionBridge && dx.TryEnsureCompositionBridgeAvailable(out _))
         {
             _bridgeIndices ??= new (BitsetReadOnlySet?, D3D12PreviewDevice.CompositionPacket?)[TransferCapacity];
             for (int i = 0; i < _bridgeIndices.Length; i++)
@@ -195,20 +199,30 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
             frame.Width != request.Width || frame.Height != request.Height || frame.SharedPresentHandle != 0 ||
             frame.RgbaPixels.Length != 0 || frame.D3D12Composition != null)
             throw new InvalidOperationException("Invalid D3D12 composition request.");
+        long start = Stopwatch.GetTimestamp();
         using var scope = EnterTransferScope();
         frame.D3D12Composition = dx.ComposeViewport(_bridgeSource, request);
+        LastPresentationMilliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         if (_bridgeIndex >= 0) _bridgeIndices![_bridgeIndex].Owner = frame.D3D12Composition;
     }
 
     internal byte[] CompletePresentation(GpuTextureHandle target, int width, int height,
         bool readback, bool reuse)
     {
-        if (readback && reuse && _request is { } bridge && _device is D3D12PreviewDevice { UsesCompositionBridge: true })
+        long start = Stopwatch.GetTimestamp();
+        if (readback && reuse && _request is { } bridge && _device is D3D12PreviewDevice dxBridge && dxBridge.UsesCompositionBridge)
         {
-            if (_bridgeSource.IsValid || bridge.Width != width || bridge.Height != height)
-                throw new InvalidOperationException("Ambiguous D3D12 composition target.");
-            _bridgeSource = target;
-            readback = false;
+            if (dxBridge.TryEnsureCompositionBridgeAvailable(out _))
+            {
+                if (_bridgeSource.IsValid || bridge.Width != width || bridge.Height != height)
+                    throw new InvalidOperationException("Ambiguous D3D12 composition target.");
+                _bridgeSource = target;
+                readback = false;
+            }
+            else
+            {
+                _bridgeIndex = -1;
+            }
         }
         // Exact captures and exports keep their synchronous contract. Only the
         // scene worker may defer publication until the matching fence has signaled.
@@ -221,6 +235,7 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
                 dx.QueueViewport(target, requestId);
             else if (!OpenGl!.TryQueuePresentationReadback(target, new(requestId.Generation, requestId.Sequence, width, height)))
                 throw new OpenGlPreviewDevice.OpenGlPresentBusyException();
+            LastPresentationMilliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
             return _queuedPixels = destination;
         }
         byte[] pixels = readback ? ReadPresentPixels(target, width, height, reuse) : [];
@@ -238,6 +253,7 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
                 throw;
             }
         }
+        LastPresentationMilliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         return pixels;
     }
 

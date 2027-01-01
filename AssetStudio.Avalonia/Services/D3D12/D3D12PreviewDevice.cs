@@ -27,6 +27,8 @@ internal sealed unsafe partial class D3D12PreviewDevice : IShaderPreviewDevice
     private AdapterDescription _description;
     private readonly Lock _gate = new();
     private readonly EventWaitHandle _completed = new(false, EventResetMode.AutoReset);
+    private readonly RecordingScope _reusableScope;
+    private bool _reusableScopeActive;
     private bool _disposed, _lost;
     private static long s_lastHandle;
     internal enum Operation { CreateQueue, CreateTexture, Upload, Close, Execute, Signal, Wait, Readback, Present, CheckTargetBudget }
@@ -40,6 +42,12 @@ internal sealed unsafe partial class D3D12PreviewDevice : IShaderPreviewDevice
     internal bool IsSoftware => (_description.Flags & 2) != 0;
     internal int ShaderModel { get; }
     internal int RootSignatureVersion { get; }
+    internal bool MultiDrawIndirectEnabled { get; }
+    internal bool GpuDrivenEnabled { get; }
+    internal bool AsyncComputeCullingEnabled { get; }
+    internal bool CanCompileGpuDrivenShaders { get; }
+    internal bool CanCompileBindlessShaders { get; }
+    internal D3D12OptimizationPolicyReport OptimizationPolicy { get; private set; } = null!;
     internal string Diagnostics => $"{AdapterName} · SM {ShaderModel >> 4}.{ShaderModel & 15} · {DriverVersion} · LUID {AdapterLuid}";
     internal string DriverVersion { get; }
     internal HardwareInfo Hardware { get; }
@@ -47,6 +55,110 @@ internal sealed unsafe partial class D3D12PreviewDevice : IShaderPreviewDevice
         int HeapTier, int BindingTier, int TiledTier, bool? WaveOps, int? DxrTier, int? VrsTier,
         int? MeshTier, int? SamplerFeedbackTier, bool? EnhancedBarriers, bool? GpuUpload,
         int? WorkGraphsTier, ulong TimestampFrequency);
+
+    internal readonly record struct D3D12TelemetrySnapshot(
+        long RootCbvCalls,
+        long RootCbvReuses,
+        long RootConstantCalls,
+        long RootSignatureCacheHits,
+        long RootSignatureCacheMisses,
+        long LegacyBarrierCount,
+        long LegacyBarrierGroups,
+        long EnhancedBarrierCount,
+        long EnhancedBarrierGroups,
+        long BarriersCoalesced,
+        long BarrierPromotionsSkipped,
+        long UavBarriersSkipped,
+        long TableCacheHits,
+        long TableCacheMisses,
+        long DescriptorWrites,
+        long DescriptorReuses,
+        long DescriptorHeapSwitches,
+        long TablesBound,
+        long RootChanges,
+        long PassStateCalls,
+        long PassStateReuses,
+        long VertexBufferCalls,
+        long VertexBufferReuses,
+        long IndexBufferCalls,
+        long IndexBufferReuses,
+        long PsoCalls,
+        long PsoReuses,
+        long DirectDrawCalls,
+        long SingleIndirectDrawCalls,
+        long MultiDrawIndirectCalls,
+        long MultiDrawIndirectCountCalls,
+        long IndirectCommandsExecuted,
+        long ComputeDispatches,
+        int BindlessActiveViewSlots,
+        int BindlessActiveSamplerSlots,
+        long BindlessDescriptorsWritten,
+        long BindlessSlotReuses,
+        long BindlessHeapGrows,
+        long PipelineCreations,
+        long PipelineHits,
+        long PipelineLibraryHits,
+        long DynamicUploadCreations,
+        long DynamicUploadReuses,
+        long CopyQueueSubmissions = 0,
+        long CopyQueueBytesUploaded = 0,
+        long AsyncComputeSubmissions = 0,
+        long AsyncComputeDispatches = 0,
+        long CrossQueueFenceWaits = 0,
+        long ParallelRecordPasses = 0,
+        long ParallelCommandListsSubmitted = 0);
+
+    internal D3D12TelemetrySnapshot CaptureTelemetrySnapshot() => new(
+        RootCbvCalls: RootCbvCalls,
+        RootCbvReuses: RootCbvReuses,
+        RootConstantCalls: RootConstantCalls,
+        RootSignatureCacheHits: RootSignatureCacheHits,
+        RootSignatureCacheMisses: RootSignatureCacheMisses,
+        LegacyBarrierCount: LegacyBarrierCount,
+        LegacyBarrierGroups: LegacyBarrierGroups,
+        EnhancedBarrierCount: EnhancedBarrierCount,
+        EnhancedBarrierGroups: EnhancedBarrierGroups,
+        BarriersCoalesced: BarriersCoalesced,
+        BarrierPromotionsSkipped: BarrierPromotionsSkipped,
+        UavBarriersSkipped: UavBarriersSkipped,
+        TableCacheHits: TableCacheHits,
+        TableCacheMisses: TableCacheMisses,
+        DescriptorWrites: DescriptorWrites,
+        DescriptorReuses: DescriptorReuses,
+        DescriptorHeapSwitches: DescriptorHeapSwitches,
+        TablesBound: TablesBound,
+        RootChanges: RootChanges,
+        PassStateCalls: PassStateCalls,
+        PassStateReuses: PassStateReuses,
+        VertexBufferCalls: VertexBufferCalls,
+        VertexBufferReuses: VertexBufferReuses,
+        IndexBufferCalls: IndexBufferCalls,
+        IndexBufferReuses: IndexBufferReuses,
+        PsoCalls: PsoCalls,
+        PsoReuses: PsoReuses,
+        DirectDrawCalls: DirectDrawCalls,
+        SingleIndirectDrawCalls: SingleIndirectDrawCalls,
+        MultiDrawIndirectCalls: MultiDrawIndirectCalls,
+        MultiDrawIndirectCountCalls: MultiDrawIndirectCountCalls,
+        IndirectCommandsExecuted: IndirectCommandsExecuted,
+        ComputeDispatches: ComputeDispatches,
+        BindlessActiveViewSlots: BindlessActiveViewSlots,
+        BindlessActiveSamplerSlots: BindlessActiveSamplerSlots,
+        BindlessDescriptorsWritten: BindlessDescriptorsWritten,
+        BindlessSlotReuses: BindlessSlotReuses,
+        BindlessHeapGrows: BindlessHeapGrows,
+        PipelineCreations: PipelineCreations,
+        PipelineHits: PipelineHits,
+        PipelineLibraryHits: PipelineLibraryHits,
+        DynamicUploadCreations: DynamicUploadCreations,
+        DynamicUploadReuses: DynamicUploadReuses,
+        CopyQueueSubmissions: CopyQueueSubmissions,
+        CopyQueueBytesUploaded: CopyQueueBytesUploaded,
+        AsyncComputeSubmissions: AsyncComputeSubmissions,
+        AsyncComputeDispatches: AsyncComputeDispatches,
+        CrossQueueFenceWaits: CrossQueueFenceWaits,
+        ParallelRecordPasses: ParallelRecordPasses,
+        ParallelCommandListsSubmitted: ParallelCommandListsSubmitted);
 
     internal static ShaderPreviewBackendSupport Probe()
     {
@@ -75,13 +187,9 @@ internal sealed unsafe partial class D3D12PreviewDevice : IShaderPreviewDevice
             if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
                 throw new PlatformNotSupportedException("Direct3D 12 requires 64-bit Windows.");
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frameCount);
+            var rawOverrides = D3D12OptimizationPolicy.ReadRawOverrides();
             _beforeOperation = beforeOperation;
-            _pageSize = ReadPageSize();
-            _cachePassState = ReadSwitch("ASSETSTUDIO_D3D12_STATE_CACHE");
-            PoolDynamicBuffers = ReadSwitch("ASSETSTUDIO_D3D12_POOL_DYNAMIC");
-            TrimUploadPages = ReadSwitch("ASSETSTUDIO_D3D12_TRIM_UPLOADS");
-            UseGpuBufferClear = ReadSwitch("ASSETSTUDIO_D3D12_GPU_CLEAR");
-            UsesCompositionBridge = ReadCompositionMode();
+            _reusableScope = new RecordingScope(this, reusable: true);
             _frames = new Frame[frameCount];
             EnableDiagnostics();
             SelectAdapter(adapterLuid, forceSoftware);
@@ -109,7 +217,48 @@ internal sealed unsafe partial class D3D12PreviewDevice : IShaderPreviewDevice
             Hardware = new(level.Max, ShaderModel, RootSignatureVersion, arch[2] != 0, options[14], options[4], options[3],
                 Flag(8, 6, 0), Optional(27, 3, 2), Optional(30, 5, 2), Optional(32, 2, 0),
                 Optional(32, 2, 1), Flag(41, 3, 1), Flag(45, 2, 1), Optional(53, 4, 0), frequency);
-            ConfigureEnhancedBarriers();
+            EnsureTightAlignmentProbed();
+            bool supportsPipelineLibrary = SupportsPipelineLibrary;
+            bool dxcAvailable = D3D12ShaderCompiler.IsAvailable;
+            var policy = D3D12OptimizationPolicy.Resolve(
+                new D3D12OptimizationPolicy.HardwareProfile(
+                    AdapterName: AdapterName,
+                    DriverVersion: DriverVersion,
+                    IsSoftware: IsSoftware,
+                    Hardware: Hardware,
+                    TightAlignmentSupported: _tightAlignmentSupported,
+                    TightAlignmentTier: _tightAlignmentTier,
+                    SupportsPipelineLibrary: supportsPipelineLibrary,
+                    DxcAvailable: dxcAvailable),
+                in rawOverrides);
+            OptimizationPolicy = policy.Report;
+            _pageSize = policy.PlacedHeapPageSizeBytes;
+            _cachePassState = policy.StateCache;
+            _batchBarriers = policy.BarrierBatching;
+            PoolDynamicBuffers = policy.DynamicBufferPooling;
+            TrimUploadPages = policy.TrimUploadPages;
+            UseGpuBufferClear = policy.GpuUavClear;
+            UseGpuUploadHeap = policy.GpuUploadHeapsPreference;
+            UseRootCbvs = policy.RootConstantBufferViews;
+            MultiDrawIndirectEnabled = policy.MultiDrawIndirect;
+            GpuDrivenEnabled = policy.GpuDrivenCulling;
+            CopyQueueEnabled = policy.DedicatedCopyQueue;
+            AsyncComputeEnabled = policy.AsyncComputeQueue;
+            AsyncComputeCullingEnabled = policy.AsyncComputeCulling;
+            ParallelRecordingEnabled = policy.ParallelCommandRecording;
+            ApplyAliasingPolicy(policy.TightAlignmentPreference, policy.RenderGraphAliasing);
+            ApplyPipelineLibraryPolicy(
+                policy.PipelineLibraryDirectory,
+                policy.PipelineLibraryExplicitlyDisabled,
+                policy.PipelineLibraryIsDefault);
+            ApplyCompositionPolicy(policy.PresentMode, policy.PresentFallbackReason);
+            ApplyEnhancedBarriersPolicy(policy.EnhancedBarriers);
+            InitializeBindlessCapabilities(policy.ShaderModel66Bindless);
+            CanCompileGpuDrivenShaders = ShaderModel >= 0x60 && dxcAvailable;
+            CanCompileBindlessShaders = BindlessEnabled && ShaderModel >= 0x66 && dxcAvailable;
+            CreateCopyQueue();
+            CreateAsyncComputeQueue();
+            Logger.Verbose($"D3D12 optimization policy: {OptimizationPolicy.FormatDiagnosticSummary()}");
             int maximum = 1;
             for (int n = 2; n <= 32; n *= 2)
                 if (SupportsSamples(28, n) && SupportsSamples(40, n)) maximum = n;
@@ -117,8 +266,21 @@ internal sealed unsafe partial class D3D12PreviewDevice : IShaderPreviewDevice
                 maximum, IsSoftware, SupportsNativeDxil: ShaderModel >= 0x60, SupportsSeparateSamplers: true,
                 SupportsConstantBufferRange: true, SupportsMapNoOverwriteCb: true, SupportsInstancedDrawing: true,
                 SupportsIndirectDrawing: true, SupportsIndex16: true, SupportsIndexBufferOffset: true,
-                MaxMultiDrawIndirectCount: uint.MaxValue, SupportsIndirectCount: true, MaxTexture2DDimension: 16384)
-                { SupportsDrawIndirectFirstInstance = true };
+                MaxMultiDrawIndirectCount: MultiDrawIndirectEnabled ? uint.MaxValue : 0u,
+                MaxBindlessTextures: BindlessEnabled ? MaxBindlessTextureCapacity : 0,
+                SupportsIndirectCount: MultiDrawIndirectEnabled && GpuDrivenEnabled,
+                SupportsAsyncCompute: AsyncComputeEnabled,
+                SupportsParallelRecording: ParallelRecordingEnabled,
+                SupportsPartiallyBoundDescriptors: BindlessEnabled,
+                SupportsUpdateAfterBindDescriptors: BindlessEnabled, MaxTexture2DDimension: 16384)
+                {
+                    SupportsDrawIndirectFirstInstance = MultiDrawIndirectEnabled,
+                    SupportsPushConstants = true,
+                    SupportsGlobalBindlessHeap = BindlessEnabled,
+                    SupportsDedicatedAsyncCompute = AsyncComputeEnabled,
+                    SupportsDedicatedTransferQueue = CopyQueueEnabled,
+                    SupportsBufferRangeUpdate = true
+                };
         }
         catch
         {
@@ -300,16 +462,38 @@ internal sealed unsafe partial class D3D12PreviewDevice : IShaderPreviewDevice
     public IDisposable EnterContextScope()
     {
         _gate.Enter();
-        if (!_disposed && (!_lost || _releasingScene)) return new RecordingScope(_gate);
+        if (!_disposed && (!_lost || _releasingScene))
+        {
+            if (!_reusableScopeActive)
+            {
+                _reusableScopeActive = true;
+                return _reusableScope;
+            }
+            return new RecordingScope(this, reusable: false);
+        }
         _gate.Exit();
         ObjectDisposedException.ThrowIf(_disposed, this);
         throw Invalidated();
     }
 
-    private sealed class RecordingScope(Lock gate) : IDisposable
+    private sealed class RecordingScope(D3D12PreviewDevice device, bool reusable) : IDisposable
     {
-        private Lock? _owner = gate;
-        public void Dispose() => Interlocked.Exchange(ref _owner, null)?.Exit();
+        private D3D12PreviewDevice? _owner = device;
+        private readonly bool _reusable = reusable;
+
+        public void Dispose()
+        {
+            if (_reusable)
+            {
+                if (_owner is { } owner && owner._gate.IsHeldByCurrentThread && owner._reusableScopeActive)
+                {
+                    owner._reusableScopeActive = false;
+                    owner._gate.Exit();
+                }
+                return;
+            }
+            Interlocked.Exchange(ref _owner, null)?._gate.Exit();
+        }
     }
 
     private sealed class SceneReleaseScope(D3D12PreviewDevice device) : IDisposable

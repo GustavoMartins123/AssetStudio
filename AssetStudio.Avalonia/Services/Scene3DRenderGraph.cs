@@ -364,6 +364,13 @@ internal sealed class Scene3DRenderGraph : IDisposable
     private readonly List<TrackedResourceState> _textureSubresourceStates = new(64);
     private readonly List<TrackedResourceState> _bufferStates = new(32);
     private readonly List<GpuBarrierTransition> _barrierDispatchScratch = new(16);
+    private readonly List<D3D12PreviewDevice.D3D12TransientAliasingPlacement> _d3d12AliasingPlacements = [];
+    private readonly Dictionary<int, int> _d3d12AliasedTextureHandles = [];
+    private readonly Dictionary<int, int> _d3d12AliasedBufferHandles = [];
+    private readonly Dictionary<int, int> _d3d12TexturePlacementIndex = [];
+    private readonly Dictionary<int, int> _d3d12BufferPlacementIndex = [];
+    private readonly List<(int Index, int SavedEffectiveLastPass)> _maskedTexturesScratch = [];
+    private readonly List<(int Index, int SavedEffectiveLastPass)> _maskedBuffersScratch = [];
     private VulkanComputeQueueTopology _vulkanQueueTopology;
     private bool _hasExplicitVulkanTopology;
     private readonly RenderGraphResourcePool _pool;
@@ -405,6 +412,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
     public RenderGraphFrameMetrics LastFrameMetrics { get; private set; }
     public IReadOnlyList<Scene3DGraphBarrier> CompiledBarriers => _compiledBarriers;
     public IReadOnlyList<Scene3DGraphQueueSyncPoint> CompiledSyncPoints => _compiledSyncPoints;
+    internal IReadOnlyList<D3D12PreviewDevice.D3D12TransientAliasingPlacement> D3D12AliasingPlacements => _d3d12AliasingPlacements;
     public VulkanComputeQueueTopology ActiveVulkanQueueTopology => _vulkanQueueTopology;
     public int PassCount => _passes.Count;
     public bool AutoApplyD3D11HazardUnbinds { get; set; } = true;
@@ -432,6 +440,11 @@ internal sealed class Scene3DRenderGraph : IDisposable
         _compiledSyncPoints.Clear();
         _textureSubresourceStates.Clear();
         _bufferStates.Clear();
+        _d3d12AliasingPlacements.Clear();
+        _d3d12AliasedTextureHandles.Clear();
+        _d3d12AliasedBufferHandles.Clear();
+        _d3d12TexturePlacementIndex.Clear();
+        _d3d12BufferPlacementIndex.Clear();
         _eliminatedCopiesThisFrame = 0;
         _compiled = false;
     }
@@ -812,11 +825,16 @@ internal sealed class Scene3DRenderGraph : IDisposable
         _compiledSyncPoints.Clear();
         _textureSubresourceStates.Clear();
         _bufferStates.Clear();
+        _d3d12AliasingPlacements.Clear();
+        _d3d12AliasedTextureHandles.Clear();
+        _d3d12AliasedBufferHandles.Clear();
+        _d3d12TexturePlacementIndex.Clear();
+        _d3d12BufferPlacementIndex.Clear();
 
-        // Step 1: Dead-pass culling (backward liveness propagation from pinned passes and external/persistent outputs).
+        // Dead-pass culling via backward liveness propagation from pinned passes and external/persistent outputs.
         _analysis.RunDeadPassCulling(out int culledPassCount);
 
-        // Step 2: Resolve queue assignments (async compute vs graphics) and initial lifetimes across live passes.
+        // Resolve queue assignments (async compute vs graphics) and initial lifetimes across live passes.
         bool canUseAsyncCompute = _hasExplicitVulkanTopology
             ? _vulkanQueueTopology.CanUseAsyncComputeSubmission
             : _device.Capabilities.SupportsAsyncCompute;
@@ -916,7 +934,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
             }
         }
 
-        // Step 3: Build exact barrier schedule (D3D11 UAV/SRV unbinds + Vulkan stage/access/layout/QFOT + cross-queue syncs).
+        // Build exact barrier schedule (D3D11 UAV/SRV unbinds + Vulkan stage/access/layout/QFOT + cross-queue syncs).
         int nextSemaphoreId = 1;
         int d3d11UavUnbinds = 0;
         int d3d11SrvUnbinds = 0;
@@ -970,24 +988,107 @@ internal sealed class Scene3DRenderGraph : IDisposable
             _passes[p] = pass;
         }
 
-        // Step 4: Extend transient lifetimes across async compute intervals so no concurrent graphics pass aliases a live async resource.
+        // Extend transient lifetimes across async compute intervals so no concurrent graphics pass aliases a live async resource.
         int asyncLifetimeExtensions = _analysis.ExtendAsyncComputeTransientLifetimes();
 
-        // Step 5: Interval-based transient pooling & aliasing for textures and buffers using effective lifetimes.
-        _pool.AllocateTransientTextures(
-            out int logicalTransientCount,
-            out int aliasedReuses,
-            out long naiveTransientBytes,
-            out int activePhysicalCount,
-            out int totalPhysicalPool,
-            out long activeVramBytes);
+        // Interval-based transient pooling and physical offset aliasing using effective lifetimes.
+        int aliasedD3D12Textures = 0;
+        int aliasedD3D12TextureReuses = 0;
+        long aliasedD3D12TextureVirtualBytes = 0;
+        long aliasedD3D12TexturePhysicalBytes = 0;
+        int aliasedD3D12Buffers = 0;
+        int aliasedD3D12BufferReuses = 0;
+        long aliasedD3D12BufferVirtualBytes = 0;
+        long aliasedD3D12BufferPhysicalBytes = 0;
+        int aliasedD3D12HeapCount = 0;
 
-        _pool.AllocateTransientBuffers(
-            out int logicalTransientBufferCount,
-            out int aliasedBufferReuses,
-            out long naiveBufferBytes,
-            out int activePhysicalBuffers,
-            out long activeBufferBytes);
+        bool useD3D12Aliasing = _device is D3D12PreviewDevice dx12 && dx12.TransientAliasingEnabled;
+        _maskedTexturesScratch.Clear();
+        _maskedBuffersScratch.Clear();
+        if (useD3D12Aliasing)
+        {
+            CompileD3D12TransientAliasing(
+                (D3D12PreviewDevice)_device,
+                out aliasedD3D12Textures,
+                out aliasedD3D12TextureReuses,
+                out aliasedD3D12TextureVirtualBytes,
+                out aliasedD3D12TexturePhysicalBytes,
+                out aliasedD3D12Buffers,
+                out aliasedD3D12BufferReuses,
+                out aliasedD3D12BufferVirtualBytes,
+                out aliasedD3D12BufferPhysicalBytes,
+                out aliasedD3D12HeapCount);
+        }
+
+        int logicalTransientCount;
+        int aliasedReuses;
+        long naiveTransientBytes;
+        int activePhysicalCount;
+        int totalPhysicalPool;
+        long activeVramBytes;
+        int logicalTransientBufferCount;
+        int aliasedBufferReuses;
+        long naiveBufferBytes;
+        int activePhysicalBuffers;
+        long activeBufferBytes;
+
+        try
+        {
+            _pool.AllocateTransientTextures(
+                out logicalTransientCount,
+                out aliasedReuses,
+                out naiveTransientBytes,
+                out activePhysicalCount,
+                out totalPhysicalPool,
+                out activeVramBytes);
+
+            _pool.AllocateTransientBuffers(
+                out logicalTransientBufferCount,
+                out aliasedBufferReuses,
+                out naiveBufferBytes,
+                out activePhysicalBuffers,
+                out activeBufferBytes);
+        }
+        finally
+        {
+            for (int i = 0; i < _maskedTexturesScratch.Count; i++)
+            {
+                var entry = _maskedTexturesScratch[i];
+                var res = _logicalResources[entry.Index];
+                res.EffectiveLastPass = entry.SavedEffectiveLastPass;
+                _logicalResources[entry.Index] = res;
+            }
+            for (int i = 0; i < _maskedBuffersScratch.Count; i++)
+            {
+                var entry = _maskedBuffersScratch[i];
+                var buf = _logicalBuffers[entry.Index];
+                buf.EffectiveLastPass = entry.SavedEffectiveLastPass;
+                _logicalBuffers[entry.Index] = buf;
+            }
+            _maskedTexturesScratch.Clear();
+            _maskedBuffersScratch.Clear();
+        }
+
+        if (useD3D12Aliasing)
+        {
+            logicalTransientCount += aliasedD3D12Textures;
+            aliasedReuses += aliasedD3D12TextureReuses;
+            naiveTransientBytes += aliasedD3D12TextureVirtualBytes;
+            activeVramBytes += aliasedD3D12TexturePhysicalBytes;
+            if (aliasedD3D12Textures > 0)
+            {
+                activePhysicalCount += aliasedD3D12HeapCount;
+                totalPhysicalPool += aliasedD3D12HeapCount;
+            }
+            logicalTransientBufferCount += aliasedD3D12Buffers;
+            aliasedBufferReuses += aliasedD3D12BufferReuses;
+            naiveBufferBytes += aliasedD3D12BufferVirtualBytes;
+            activeBufferBytes += aliasedD3D12BufferPhysicalBytes;
+            if (aliasedD3D12Buffers > 0)
+            {
+                activePhysicalBuffers += aliasedD3D12HeapCount;
+            }
+        }
 
         var (persistentCount, persistentBytes) = _pool.GetPersistentTextureMetrics();
 
@@ -1041,6 +1142,11 @@ internal sealed class Scene3DRenderGraph : IDisposable
                 if (!pass.IsLive)
                 {
                     continue;
+                }
+
+                if (_device is D3D12PreviewDevice dx12Exec && _d3d12AliasingPlacements.Count > 0)
+                {
+                    EmitD3D12AliasingBarriersForPass(dx12Exec, i);
                 }
 
                 if (pass.BarrierCount > 0)
@@ -1158,20 +1264,407 @@ internal sealed class Scene3DRenderGraph : IDisposable
             _ => Math.Max(1, AutoPruneIdleFrames)
         };
         bool includeInactivePersistent = level == GpuMemoryTrimLevel.EmergencyOom && !_inFrame;
-        return _pool.PruneUnusedPoolEntriesWithMetrics(maxIdle, includeInactivePersistent, isMidFrame: _inFrame);
+        var result = _pool.PruneUnusedPoolEntriesWithMetrics(maxIdle, includeInactivePersistent, isMidFrame: _inFrame);
+        if (_device is D3D12PreviewDevice dx12 && !_inFrame && level >= GpuMemoryTrimLevel.Aggressive)
+        {
+            dx12.ReleaseTransientAliasingCache();
+        }
+        return result;
+    }
+
+    internal bool IsTextureAliasable(RenderGraphResourceHandle handle)
+    {
+        if (!handle.IsValid || (uint)handle.Index >= (uint)_logicalResources.Count) return false;
+        return IsTextureAliasableCore(_logicalResources[handle.Index]);
+    }
+
+    internal bool IsBufferAliasable(Scene3DGraphBufferHandle handle)
+    {
+        if (!handle.IsValid || (uint)handle.Index >= (uint)_logicalBuffers.Count) return false;
+        return IsBufferAliasableCore(_logicalBuffers[handle.Index]);
+    }
+
+    private static bool IsTextureAliasableCore(in LogicalResource res) =>
+        res.Kind == ResourceKind.Transient
+        && res.Category != GpuMemoryCategory.TemporalHistoryBuffers
+        && res.Desc.SampleCount <= 1;
+
+    private static bool IsBufferAliasableCore(in LogicalBufferResource buf) =>
+        buf.Kind == ResourceKind.Transient
+        && buf.Desc.Kind != Scene3DGraphBufferKind.AppendConsume;
+
+    internal bool TryGetD3D12AliasingPlacement(
+        RenderGraphResourceHandle handle,
+        out D3D12PreviewDevice.D3D12TransientAliasingPlacement placement)
+    {
+        if (handle.IsValid && _d3d12TexturePlacementIndex.TryGetValue(handle.Index, out int idx))
+        {
+            placement = _d3d12AliasingPlacements[idx];
+            return true;
+        }
+        placement = default;
+        return false;
+    }
+
+    internal bool TryGetD3D12AliasingPlacement(
+        Scene3DGraphBufferHandle handle,
+        out D3D12PreviewDevice.D3D12TransientAliasingPlacement placement)
+    {
+        if (handle.IsValid && _d3d12BufferPlacementIndex.TryGetValue(handle.Index, out int idx))
+        {
+            placement = _d3d12AliasingPlacements[idx];
+            return true;
+        }
+        placement = default;
+        return false;
+    }
+
+    private struct AliasingCandidate
+    {
+        public bool IsBuffer;
+        public int LogicalIndex;
+        public int FirstPass;
+        public int LastPass;
+        public int HeapFlags;
+        public long SizeBytes;
+        public int Alignment;
+        public long OffsetBytes;
+        public int PhysicalResourceId;
+        public int PredecessorResourceId;
+        public bool RequiresActivationBarrier;
+        public D3D12PreviewDevice.ResourceDesc NativeDesc;
+        public PreviewTextureDesc EffectiveTextureDesc;
+        public int TargetFormat;
+        public int SrvFormat;
+        public long LogicalBufferBytes;
+        public int BufferStride;
+        public PreviewBufferKind BufferKind;
+        public GpuMemoryCategory Category;
+    }
+
+    private void CompileD3D12TransientAliasing(
+        D3D12PreviewDevice dx12,
+        out int aliasedTextures,
+        out int aliasedTextureReuses,
+        out long textureVirtualBytes,
+        out long texturePhysicalBytes,
+        out int aliasedBuffers,
+        out int aliasedBufferReuses,
+        out long bufferVirtualBytes,
+        out long bufferPhysicalBytes,
+        out int heapCount)
+    {
+        aliasedTextures = 0;
+        aliasedTextureReuses = 0;
+        textureVirtualBytes = 0;
+        texturePhysicalBytes = 0;
+        aliasedBuffers = 0;
+        aliasedBufferReuses = 0;
+        bufferVirtualBytes = 0;
+        bufferPhysicalBytes = 0;
+        heapCount = 0;
+
+        List<AliasingCandidate>? candidates = null;
+
+        for (int i = 0; i < _logicalResources.Count; i++)
+        {
+            var res = _logicalResources[i];
+            if (!IsTextureAliasableCore(in res) || res.EffectiveLastPass < res.EffectiveFirstPass)
+                continue;
+
+            var layout = dx12.QueryTransientTextureLayout(in res.Desc);
+            if (layout.Alignment > D3D12PreviewDevice.DefaultHeapAlignmentBytes)
+                continue;
+            (candidates ??= []).Add(new AliasingCandidate
+            {
+                IsBuffer = false,
+                LogicalIndex = i,
+                FirstPass = res.EffectiveFirstPass,
+                LastPass = res.EffectiveLastPass,
+                HeapFlags = layout.HeapFlags,
+                SizeBytes = layout.SizeBytes,
+                Alignment = layout.Alignment,
+                NativeDesc = layout.Desc,
+                EffectiveTextureDesc = layout.EffectiveDesc,
+                TargetFormat = layout.TargetFormat,
+                SrvFormat = layout.SrvFormat,
+                Category = res.Category
+            });
+            _maskedTexturesScratch.Add((i, res.EffectiveLastPass));
+            res.EffectiveLastPass = -1;
+            _logicalResources[i] = res;
+        }
+
+        for (int i = 0; i < _logicalBuffers.Count; i++)
+        {
+            var buf = _logicalBuffers[i];
+            if (!IsBufferAliasableCore(in buf) || buf.EffectiveLastPass < buf.EffectiveFirstPass)
+                continue;
+
+            var layout = dx12.QueryTransientBufferLayout(in buf.Desc);
+            if (layout.Alignment > D3D12PreviewDevice.DefaultHeapAlignmentBytes)
+                continue;
+            (candidates ??= []).Add(new AliasingCandidate
+            {
+                IsBuffer = true,
+                LogicalIndex = i,
+                FirstPass = buf.EffectiveFirstPass,
+                LastPass = buf.EffectiveLastPass,
+                HeapFlags = layout.HeapFlags,
+                SizeBytes = layout.SizeBytes,
+                Alignment = layout.Alignment,
+                NativeDesc = layout.Desc,
+                LogicalBufferBytes = layout.LogicalBytes,
+                BufferStride = layout.Stride,
+                BufferKind = layout.Kind,
+                Category = buf.Category
+            });
+            _maskedBuffersScratch.Add((i, buf.EffectiveLastPass));
+            buf.EffectiveLastPass = -1;
+            _logicalBuffers[i] = buf;
+        }
+
+        if (candidates == null || candidates.Count == 0) return;
+
+        // Sort largest-first, breaking ties by earliest first-pass for tight interval-graph packing.
+        candidates.Sort(static (a, b) =>
+        {
+            int byHeap = a.HeapFlags.CompareTo(b.HeapFlags);
+            if (byHeap != 0) return byHeap;
+            int bySize = b.SizeBytes.CompareTo(a.SizeBytes);
+            if (bySize != 0) return bySize;
+            int byStart = a.FirstPass.CompareTo(b.FirstPass);
+            if (byStart != 0) return byStart;
+            return a.LastPass.CompareTo(b.LastPass);
+        });
+
+        List<(long Start, long End)> overlaps = [];
+        long totalVirtualBytes = 0;
+        long totalPhysicalBytes = 0;
+        int cursor = 0;
+
+        while (cursor < candidates.Count)
+        {
+            int bucketFlags = candidates[cursor].HeapFlags;
+            int bucketStart = cursor;
+            while (cursor < candidates.Count && candidates[cursor].HeapFlags == bucketFlags)
+                cursor++;
+            int bucketEnd = cursor;
+            heapCount++;
+
+            long bucketPeakPhysical = 0;
+            long bucketTexVirtual = 0;
+            long bucketBufVirtual = 0;
+
+            for (int i = bucketStart; i < bucketEnd; i++)
+            {
+                var item = candidates[i];
+                overlaps.Clear();
+                for (int j = bucketStart; j < i; j++)
+                {
+                    var placed = candidates[j];
+                    if (placed.FirstPass <= item.LastPass && item.FirstPass <= placed.LastPass)
+                    {
+                        overlaps.Add((placed.OffsetBytes, placed.OffsetBytes + placed.SizeBytes));
+                    }
+                }
+                overlaps.Sort(static (x, y) => x.Start.CompareTo(y.Start));
+
+                long offset = 0;
+                for (int k = 0; k < overlaps.Count; k++)
+                {
+                    var occ = overlaps[k];
+                    if (offset + item.SizeBytes <= occ.Start) break;
+                    if (occ.End > offset) offset = D3D12PreviewDevice.Align(occ.End, item.Alignment);
+                }
+
+                item.OffsetBytes = offset;
+                candidates[i] = item;
+                bucketPeakPhysical = Math.Max(bucketPeakPhysical, offset + item.SizeBytes);
+                if (item.IsBuffer)
+                {
+                    aliasedBuffers++;
+                    bucketBufVirtual += item.SizeBytes;
+                }
+                else
+                {
+                    aliasedTextures++;
+                    bucketTexVirtual += item.SizeBytes;
+                }
+            }
+
+            totalVirtualBytes += bucketTexVirtual + bucketBufVirtual;
+            totalPhysicalBytes += bucketPeakPhysical;
+            textureVirtualBytes += bucketTexVirtual;
+            bufferVirtualBytes += bucketBufVirtual;
+            if (bucketTexVirtual + bucketBufVirtual > 0)
+            {
+                if (bucketBufVirtual == 0) texturePhysicalBytes += bucketPeakPhysical;
+                else if (bucketTexVirtual == 0) bufferPhysicalBytes += bucketPeakPhysical;
+                else
+                {
+                    long texShare = (long)Math.Round(bucketPeakPhysical * ((double)bucketTexVirtual / (bucketTexVirtual + bucketBufVirtual)));
+                    texturePhysicalBytes += texShare;
+                    bufferPhysicalBytes += Math.Max(0L, bucketPeakPhysical - texShare);
+                }
+            }
+
+            // Materialize placed resources inside the bucket's shared transient heap.
+            for (int i = bucketStart; i < bucketEnd; i++)
+            {
+                var item = candidates[i];
+                int physId = item.IsBuffer
+                    ? dx12.AcquireAliasedTransientBuffer(
+                        bucketFlags,
+                        bucketPeakPhysical,
+                        item.OffsetBytes,
+                        in item.NativeDesc,
+                        item.LogicalBufferBytes,
+                        item.BufferStride,
+                        item.BufferKind,
+                        item.Category)
+                    : dx12.AcquireAliasedTransientTexture(
+                        bucketFlags,
+                        bucketPeakPhysical,
+                        item.OffsetBytes,
+                        in item.NativeDesc,
+                        in item.EffectiveTextureDesc,
+                        item.TargetFormat,
+                        item.SrvFormat,
+                        item.Category);
+                item.PhysicalResourceId = physId;
+                candidates[i] = item;
+            }
+
+            // Simulate exact interval occupancy in ascending FirstPass order starting from the
+            // bucket's live occupancy map so intra-frame, cross-frame, partial-range, and
+            // topology-change transitions all emit exact aliasing barriers.
+            List<int> executionOrder = new(bucketEnd - bucketStart);
+            for (int i = bucketStart; i < bucketEnd; i++) executionOrder.Add(i);
+            executionOrder.Sort((aIdx, bIdx) =>
+            {
+                int byFirst = candidates[aIdx].FirstPass.CompareTo(candidates[bIdx].FirstPass);
+                if (byFirst != 0) return byFirst;
+                return candidates[aIdx].OffsetBytes.CompareTo(candidates[bIdx].OffsetBytes);
+            });
+
+            List<(long Start, long End, int PhysicalResourceId)> simulatedOccupancy = [];
+            dx12.CopyTransientBucketOccupants(bucketFlags, simulatedOccupancy);
+
+            for (int orderIdx = 0; orderIdx < executionOrder.Count; orderIdx++)
+            {
+                int i = executionOrder[orderIdx];
+                var item = candidates[i];
+                long itemStart = item.OffsetBytes;
+                long itemEnd = itemStart + item.SizeBytes;
+                bool hadIntraFrameOverlap = false;
+
+                for (int j = bucketStart; j < bucketEnd; j++)
+                {
+                    if (i == j) continue;
+                    var other = candidates[j];
+                    if (other.LastPass >= item.FirstPass) continue;
+                    long otherStart = other.OffsetBytes;
+                    long otherEnd = otherStart + other.SizeBytes;
+                    if (itemStart < otherEnd && otherStart < itemEnd)
+                    {
+                        hadIntraFrameOverlap = true;
+                        break;
+                    }
+                }
+
+                if (D3D12PreviewDevice.QueryOverlappingDifferentOccupants(
+                    simulatedOccupancy, itemStart, itemEnd, item.PhysicalResourceId, out int predResourceId))
+                {
+                    item.PredecessorResourceId = predResourceId;
+                    item.RequiresActivationBarrier = true;
+                }
+                else
+                {
+                    item.PredecessorResourceId = 0;
+                    item.RequiresActivationBarrier = false;
+                }
+
+                D3D12PreviewDevice.UpdateOccupancyIntervals(
+                    simulatedOccupancy, itemStart, itemEnd, item.PhysicalResourceId);
+
+                if (hadIntraFrameOverlap)
+                {
+                    if (item.IsBuffer) aliasedBufferReuses++;
+                    else aliasedTextureReuses++;
+                }
+
+                int placementIndex = _d3d12AliasingPlacements.Count;
+                _d3d12AliasingPlacements.Add(new D3D12PreviewDevice.D3D12TransientAliasingPlacement(
+                    IsBuffer: item.IsBuffer,
+                    LogicalIndex: item.LogicalIndex,
+                    HeapFlags: bucketFlags,
+                    HeapOffsetBytes: item.OffsetBytes,
+                    SizeBytes: item.SizeBytes,
+                    AlignmentBytes: item.Alignment,
+                    FirstPass: item.FirstPass,
+                    LastPass: item.LastPass,
+                    PhysicalResourceId: item.PhysicalResourceId,
+                    PredecessorResourceId: item.PredecessorResourceId,
+                    RequiresActivationBarrier: item.RequiresActivationBarrier));
+
+                if (item.IsBuffer)
+                {
+                    _d3d12AliasedBufferHandles[item.LogicalIndex] = item.PhysicalResourceId;
+                    _d3d12BufferPlacementIndex[item.LogicalIndex] = placementIndex;
+                }
+                else
+                {
+                    _d3d12AliasedTextureHandles[item.LogicalIndex] = item.PhysicalResourceId;
+                    _d3d12TexturePlacementIndex[item.LogicalIndex] = placementIndex;
+                }
+            }
+        }
+
+        dx12.RecordTransientAliasingFrameMetrics(
+            totalVirtualBytes,
+            totalPhysicalBytes,
+            aliasedTextures + aliasedBuffers);
+    }
+
+    private void EmitD3D12AliasingBarriersForPass(D3D12PreviewDevice dx12, int passIndex)
+    {
+        for (int i = 0; i < _d3d12AliasingPlacements.Count; i++)
+        {
+            var placement = _d3d12AliasingPlacements[i];
+            if (placement.FirstPass != passIndex)
+                continue;
+            if (placement.RequiresActivationBarrier)
+                dx12.EmitTransientAliasingActivation(placement.PredecessorResourceId, placement.PhysicalResourceId);
+            else if (!placement.IsBuffer)
+                dx12.InitializeTransientTextureIfNeeded(placement.PhysicalResourceId);
+            dx12.RecordTransientBucketOccupant(
+                placement.HeapFlags,
+                placement.HeapOffsetBytes,
+                placement.HeapOffsetBytes + placement.SizeBytes,
+                placement.PhysicalResourceId);
+        }
     }
 
     internal GpuTextureHandle ResolveTexture(RenderGraphResourceHandle handle) =>
-        _pool.ResolveTexture(handle);
+        handle.IsValid && _d3d12AliasedTextureHandles.TryGetValue(handle.Index, out int physId)
+            ? new GpuTextureHandle(physId)
+            : _pool.ResolveTexture(handle);
 
     internal GpuComputeBufferHandle ResolveComputeBuffer(Scene3DGraphBufferHandle handle) =>
-        _pool.ResolveComputeBuffer(handle);
+        handle.IsValid && _d3d12AliasedBufferHandles.TryGetValue(handle.Index, out int physId)
+            ? new GpuComputeBufferHandle(physId)
+            : _pool.ResolveComputeBuffer(handle);
 
     internal GpuIndirectBufferHandle ResolveIndirectBuffer(Scene3DGraphBufferHandle handle) =>
-        _pool.ResolveIndirectBuffer(handle);
+        handle.IsValid && _d3d12AliasedBufferHandles.TryGetValue(handle.Index, out int physId)
+            ? new GpuIndirectBufferHandle(physId)
+            : _pool.ResolveIndirectBuffer(handle);
 
     internal GpuBufferHandle ResolveGpuBuffer(Scene3DGraphBufferHandle handle) =>
-        _pool.ResolveGpuBuffer(handle);
+        handle.IsValid && _d3d12AliasedBufferHandles.TryGetValue(handle.Index, out int physId)
+            ? new GpuBufferHandle(physId)
+            : _pool.ResolveGpuBuffer(handle);
 
     internal GpuAppendBufferHandle ResolveAppendBuffer(Scene3DGraphBufferHandle handle) =>
         _pool.ResolveAppendBuffer(handle);
@@ -1182,6 +1675,10 @@ internal sealed class Scene3DRenderGraph : IDisposable
         {
             return -1;
         }
+        if (_d3d12TexturePlacementIndex.TryGetValue(handle.Index, out int placementIndex))
+        {
+            return placementIndex;
+        }
         return _logicalResources[handle.Index].PhysicalPoolIndex;
     }
 
@@ -1190,6 +1687,10 @@ internal sealed class Scene3DRenderGraph : IDisposable
         if (!handle.IsValid || (uint)handle.Index >= (uint)_logicalBuffers.Count)
         {
             return -1;
+        }
+        if (_d3d12BufferPlacementIndex.TryGetValue(handle.Index, out int placementIndex))
+        {
+            return placementIndex;
         }
         return _logicalBuffers[handle.Index].PhysicalPoolIndex;
     }
@@ -1280,7 +1781,16 @@ internal sealed class Scene3DRenderGraph : IDisposable
             return;
         }
 
+        if (_device is D3D12PreviewDevice dx12Dispose)
+        {
+            dx12Dispose.ReleaseTransientAliasingCache();
+        }
         _pool.Dispose();
+        _d3d12AliasingPlacements.Clear();
+        _d3d12AliasedTextureHandles.Clear();
+        _d3d12AliasedBufferHandles.Clear();
+        _d3d12TexturePlacementIndex.Clear();
+        _d3d12BufferPlacementIndex.Clear();
         _logicalResources.Clear();
         _logicalBuffers.Clear();
         _passes.Clear();

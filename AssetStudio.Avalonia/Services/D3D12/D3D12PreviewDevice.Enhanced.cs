@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Runtime.InteropServices;
 
 namespace AssetStudio.Avalonia.Services;
@@ -12,23 +11,38 @@ internal sealed unsafe partial class D3D12PreviewDevice
     internal long EnhancedBarrierCount { get; private set; }
     internal long EnhancedBarrierGroups { get; private set; }
 
-    internal static bool SelectEnhancedBarriers(string? setting, bool? supported) => setting switch
+    internal static bool SelectEnhancedBarriers(string? setting, bool? supported, bool isSoftware = false) =>
+        D3D12OptimizationPolicy.SelectEnhancedBarriers(setting, supported, isSoftware);
+
+    private void ApplyEnhancedBarriersPolicy(bool enabled)
     {
-        null or "0" => false,
-        "1" when supported == true => true,
-        "1" => throw new NotSupportedException("The selected D3D12 device did not report Enhanced Barriers support."),
-        _ => throw new ArgumentException("ASSETSTUDIO_D3D12_ENHANCED_BARRIERS must be 0 or 1.")
-    };
+        ReleaseEnhancedLists();
+        _enhancedLists = enabled ? new nint[_frames.Length] : null;
+    }
 
     internal void ConfigureEnhancedBarriers(bool? enabled = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_recording != null || _submitted != 0 || _resources.Count != 0 || _lost)
             throw new InvalidOperationException("Cannot change the barrier model of an active D3D12 generation.");
-        string? setting = enabled.HasValue ? (enabled.Value ? "1" : "0")
-            : Environment.GetEnvironmentVariable("ASSETSTUDIO_D3D12_ENHANCED_BARRIERS");
-        bool use = SelectEnhancedBarriers(setting, Hardware.EnhancedBarriers);
-        _enhancedLists = use ? new nint[_frames.Length] : null;
+        bool use;
+        if (enabled.HasValue)
+        {
+            use = SelectEnhancedBarriers(enabled.Value ? "1" : "0", Hardware.EnhancedBarriers, IsSoftware);
+            OptimizationPolicy = D3D12OptimizationPolicy.WithUpdatedDecision(
+                OptimizationPolicy,
+                new D3D12OptimizationDecision(
+                    "EnhancedBarriers",
+                    D3D12OptimizationPolicy.EnvEnhancedBarriers,
+                    use ? D3D12OptimizationStatus.ForcedOn : D3D12OptimizationStatus.ForcedOff,
+                    use,
+                    use ? "Configured programmatically for Enhanced Barriers." : "Configured programmatically for legacy resource barriers."));
+        }
+        else
+        {
+            use = OptimizationPolicy.GetDecision("EnhancedBarriers").Active;
+        }
+        ApplyEnhancedBarriersPolicy(use);
     }
 
     private nint EnhancedList()
@@ -156,6 +170,18 @@ internal sealed unsafe partial class D3D12PreviewDevice
 
     private void EmitEnhanced(uint type, void* barriers, int count)
     {
+        if (type == 2)
+        {
+            var span = new ReadOnlySpan<EnhancedBuffer>(barriers, count);
+            for (int i = 0; i < span.Length; i++) QueueEnhancedBuffer(span[i]);
+            return;
+        }
+        if (type == 1)
+        {
+            var span = new ReadOnlySpan<EnhancedTexture>(barriers, count);
+            for (int i = 0; i < span.Length; i++) QueueEnhancedTexture(span[i]);
+            return;
+        }
         var group = new EnhancedGroup { Type = type, Count = checked((uint)count), Barriers = barriers };
         nint commands = EnhancedList();
         ((delegate* unmanaged[Stdcall]<nint, uint, EnhancedGroup*, void>)V(commands)[80])(commands, 1, &group);
@@ -172,45 +198,47 @@ internal sealed unsafe partial class D3D12PreviewDevice
         var target = EnhancedState(after, isBuffer, kind);
         if (isBuffer)
         {
-            var barrier = new EnhancedBuffer { Scope = Scope(source, target), Resource = ptr, Size = ulong.MaxValue };
-            EmitEnhanced(2, &barrier, 1);
+            QueueEnhancedBuffer(new EnhancedBuffer { Scope = Scope(source, target), Resource = ptr, Size = ulong.MaxValue });
         }
         else
         {
-            var barrier = TextureTransition(ptr, source, target, subresource);
-            EmitEnhanced(1, &barrier, 1);
+            QueueEnhancedTexture(TextureTransition(ptr, source, target, subresource));
         }
     }
 
     private void TransitionEnhancedSubresources(Resource resource, int state)
     {
         int[] states = resource.Substates ?? throw new InvalidOperationException("No tracked D3D12 subresources.");
+        bool[] subDirty = resource.SubUavDirty ?? throw new InvalidOperationException("No tracked D3D12 subresource UAV states.");
         var target = EnhancedState(state, false);
-        var storage = ArrayPool<EnhancedTexture>.Shared.Rent(states.Length);
-        try
+        bool changed = false;
+        for (int i = 0; i < states.Length; i++)
         {
-            int count = 0;
-            for (int i = 0; i < states.Length; i++)
+            int current = states[i];
+            int effective = MergeReadSrvState(current, state);
+            if (current == effective && (effective != 8 || !subDirty[i]))
             {
-                if (states[i] == state && state != 8) continue;
-                storage[count++] = TextureTransition(resource.Ptr, EnhancedState(states[i], false), target, i);
+                if (effective == 8) UavBarriersSkipped++;
+                continue;
             }
-            if (count == 0) return;
-            fixed (EnhancedTexture* ptr = storage) EmitEnhanced(1, ptr, count);
-            Array.Fill(states, state);
+            var effectiveTarget = effective == state ? target : EnhancedState(effective, false);
+            QueueEnhancedTexture(TextureTransition(resource.Ptr, EnhancedState(current, false), effectiveTarget, i));
+            states[i] = effective;
+            subDirty[i] = false;
+            changed = true;
         }
-        finally { ArrayPool<EnhancedTexture>.Shared.Return(storage); }
+        if (changed) _stateEpoch++;
     }
 
-    private void ActivateEnhancedPlacement(nint ptr, bool isBuffer)
+    private void ActivateEnhancedPlacement(nint ptr, bool isBuffer, int targetState = 0)
     {
         // Placement ranges only return to FreeRanges after the previous submission's fence.
         // No access from an overlapping owner can remain in flight. Buffers have no layout
         // or compression metadata. A texture must discard the previous occupant's metadata.
         if (isBuffer) return;
         var inactive = new EnhancedUsage(EnhancedSync.None, EnhancedAccess.NoAccess, EnhancedLayout.Undefined);
-        var barrier = TextureTransition(ptr, inactive, EnhancedState(0, false), -1);
+        var barrier = TextureTransition(ptr, inactive, EnhancedState(targetState, false), -1);
         barrier.Flags = 1; // D3D12_TEXTURE_BARRIER_FLAG_DISCARD
-        EmitEnhanced(1, &barrier, 1);
+        QueueEnhancedTexture(barrier);
     }
 }

@@ -16,13 +16,23 @@ internal sealed unsafe partial class D3D12PreviewDevice
     internal readonly record struct BindingRange(
         ShaderPreviewProgramKind Stage, RangeKind Kind, int Register, int Space, int Count,
         DxbcResourceDimension Dimension = default, DxbcReturnType Return = default,
-        int Stride = 0, bool Counter = false, bool Comparison = false)
+        int Stride = 0, bool Counter = false, bool Comparison = false,
+        int ConstantByteSize = 0)
     {
         internal int Slot => (Space << 16) | Register;
     }
 
+    internal readonly record struct StageReflection(
+        BindingRange[] Ranges,
+        bool UsesResourceDescriptorHeap,
+        bool UsesSamplerDescriptorHeap);
+
     internal static BindingRange[] ReflectBindings(byte[] bytes, ShaderPreviewProgramKind stage,
-        ShaderPreviewComputeKernel? kernel = null)
+        ShaderPreviewComputeKernel? kernel = null) =>
+        ReflectStage(bytes, stage, kernel, allowDynamicHeaps: true).Ranges;
+
+    internal static StageReflection ReflectStage(byte[] bytes, ShaderPreviewProgramKind stage,
+        ShaderPreviewComputeKernel? kernel = null, bool allowDynamicHeaps = false)
     {
         ReadOnlySpan<byte> data = bytes;
         if (data.Length < 32 || !data[..4].SequenceEqual("DXBC"u8) ||
@@ -56,11 +66,25 @@ internal sealed unsafe partial class D3D12PreviewDevice
             throw new InvalidDataException($"Expected a {stage} program.");
 
         List<BindingRange> result = [];
+        bool usesResourceHeap = false;
+        bool usesSamplerHeap = false;
         if (dxil)
         {
             var info = DxilProgramParser.Reflect(bytes);
             if (info.UsesDynamicDescriptorHeaps)
-                throw new NotSupportedException("A directly indexed descriptor heap needs an explicit material table.");
+            {
+                if (!allowDynamicHeaps)
+                    throw new NotSupportedException("Directly indexed descriptor heaps require Shader Model 6.6 with Resource Binding Tier 3 and ASSETSTUDIO_D3D12_BINDLESS enabled.");
+                usesResourceHeap = (info.ShaderFlags & DxilShaderFeatureFlags.ResourceDescriptorHeapIndexing) != 0;
+                usesSamplerHeap = (info.ShaderFlags & DxilShaderFeatureFlags.SamplerDescriptorHeapIndexing) != 0;
+                foreach (var access in info.DynamicHeapAccesses)
+                {
+                    if (access.IsSamplerHeap) usesSamplerHeap = true;
+                    else usesResourceHeap = true;
+                }
+                if (!usesResourceHeap && !usesSamplerHeap)
+                    usesResourceHeap = true;
+            }
             VerifyGroup(kernel, info.ThreadsX, info.ThreadsY, info.ThreadsZ);
             Add(info.ConstantBuffers);
             Add(info.ShaderResourceViews);
@@ -95,7 +119,8 @@ internal sealed unsafe partial class D3D12PreviewDevice
                     };
                     result.Add(new(stage, (RangeKind)r.ResourceClass, checked((int)r.LowerBound), checked((int)r.Space),
                         checked((int)r.RangeSize), dim, type, checked((int)r.StrideBytes), r.HasCounter,
-                        r.SamplerKind == DxilSamplerKind.Comparison));
+                        r.SamplerKind == DxilSamplerKind.Comparison,
+                        ConstantByteSize: r.ResourceClass == DxilResourceClass.CBuffer ? checked((int)r.SizeBytes) : 0));
                 }
             }
         }
@@ -104,7 +129,8 @@ internal sealed unsafe partial class D3D12PreviewDevice
             var declarations = ReadDeclarations(MemoryMarshal.Cast<byte, uint>(code));
             VerifyGroup(kernel, declarations.ThreadsX, declarations.ThreadsY, declarations.ThreadsZ);
             foreach (var r in declarations.ConstantBuffers)
-                result.Add(new(stage, RangeKind.Cbv, r.Slot, checked((int)r.Space), Length(r.Slot, r.UpperBound)));
+                result.Add(new(stage, RangeKind.Cbv, r.Slot, checked((int)r.Space), Length(r.Slot, r.UpperBound),
+                    ConstantByteSize: checked(r.Vec4Count * 16)));
             foreach (var r in declarations.Samplers)
                 result.Add(new(stage, RangeKind.Sampler, r.Slot, checked((int)r.Space), Length(r.Slot, r.UpperBound),
                     Comparison: r.IsComparison));
@@ -127,7 +153,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 previous.Space == range.Space && previous.Register + previous.Count > range.Register)
                 throw new InvalidDataException($"Overlapping {stage} bindings at {range}.");
         }
-        return result.ToArray();
+        return new(result.ToArray(), usesResourceHeap, usesSamplerHeap);
 
         static int Length(int first, uint last) => checked((int)last - first + 1);
         static void VerifyGroup(ShaderPreviewComputeKernel? kernel, uint x, uint y, uint z)

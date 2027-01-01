@@ -74,34 +74,143 @@ internal sealed unsafe partial class D3D12PreviewDevice
         };
     }
 
+    private const string MipDownsample2dPs = """
+        Texture2D<float4> srcTex : register(t0);
+        SamplerState linearClamp : register(s0);
+        float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+            return srcTex.SampleLevel(linearClamp, uv, 0);
+        }
+        """;
+
+    private const string MipDownsample2dArrayPs = """
+        Texture2DArray<float4> srcTex : register(t0);
+        SamplerState linearClamp : register(s0);
+        float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+            return srcTex.SampleLevel(linearClamp, float3(uv, 0), 0);
+        }
+        """;
+
+    private const string MipDownsample3dPs = """
+        cbuffer Mip3dSlice : register(b0) { float wCoord; float3 pad; };
+        Texture3D<float4> srcTex : register(t0);
+        SamplerState linearClamp : register(s0);
+        float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+            return srcTex.SampleLevel(linearClamp, float3(uv, wCoord), 0);
+        }
+        """;
+
+    private GpuGraphicsPipelineHandle _mip2dPipeline, _mip2dArrayPipeline, _mip3dPipeline;
+    private nuint[] _mipRtvScratch = [];
+
+    private bool SupportsMipRenderTargetFormat(int targetFormat, bool volume)
+    {
+        int* query = stackalloc int[] { targetFormat, 0, 0 };
+        int hr = Feature(3, query, 12);
+        if (hr == unchecked((int)0x80004005)) return false;
+        Check(hr, "FORMAT_SUPPORT for mip generation");
+        int required = volume ? 0x5240 : 0x5200;
+        return (query[1] & required) == required;
+    }
+
+    private ResourceDesc DescribeNormalizedTexture(in PreviewTextureDesc desc, out PreviewTextureDesc effectiveDesc,
+        out int target, out int srv, out bool expandedMips)
+    {
+        ResourceDesc info = DescribeTexture(desc, out target, out srv);
+        effectiveDesc = desc;
+        expandedMips = false;
+        if (!desc.GenerateMips || desc.SampleCount > 1 ||
+            PreviewTextureFormatInfo.IsBlockCompressed(desc.Format) ||
+            PreviewTextureFormatInfo.IsDepthFormat(desc.Format))
+            return info;
+
+        bool isRenderTarget = (desc.Usage & PreviewTextureUsage.RenderTarget) != 0;
+        if (!isRenderTarget && (desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0)
+            return info;
+
+        bool volume = desc.Dimension == ShaderPreviewTextureDimension.Texture3D;
+        bool hasMultipleTexels = desc.Width > 1 || desc.Height > 1 || (volume && desc.Depth > 1);
+        if (!hasMultipleTexels) return info;
+
+        if (!SupportsMipRenderTargetFormat(target, volume))
+        {
+            if (isRenderTarget)
+                throw new NotSupportedException($"Direct3D 12 cannot filter render target mipmaps for {desc.Format}.");
+            return info;
+        }
+
+        int effectiveMips = desc.MipLevels <= 1
+            ? (volume
+                ? PreviewTextureFormatInfo.ComputeFullMipCount(Math.Max(desc.Width, desc.Depth), desc.Height)
+                : PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height))
+            : desc.MipLevels;
+        expandedMips = effectiveMips != desc.MipLevels;
+        effectiveDesc = expandedMips ? desc with { MipLevels = effectiveMips } : desc;
+        info.Mips = checked((ushort)effectiveMips);
+        info.Flags |= 1; // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET for GPU mip generation
+        return info;
+    }
+
     public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
         ReadOnlySpan<PreviewTextureSubresource> subresources = default)
     {
         if (desc.SampleCount > 1 && !initialData.IsEmpty)
             throw new ArgumentException("Multisampled textures cannot be initialized with an upload.");
-        ResourceDesc info = DescribeTexture(desc, out int target, out int srv);
-        var r = new Resource { Texture = desc, Desc = info, Format = srv, TargetFormat = target, Mutable = desc.Mutable,
-            Size = PreviewMemoryMetrics.EstimateTextureBytes(desc) };
+        ResourceDesc info = DescribeNormalizedTexture(desc, out var effectiveDesc, out int target, out int srv, out bool expandedMips);
+        var r = new Resource { Texture = effectiveDesc, Desc = info, Format = srv, TargetFormat = target, Mutable = effectiveDesc.Mutable,
+            Size = PreviewMemoryMetrics.EstimateTextureBytes(effectiveDesc) };
         _beforeOperation?.Invoke(Operation.CreateTexture);
-        r.Ptr = initialData.IsEmpty ? Committed(info, 1, 0) : Allocate(r);
+        long aliasingBefore = AliasingBarriersIssued;
+        r.Ptr = Allocate(r);
+        bool aliasingQueuedOnDirect = AliasingBarriersIssued != aliasingBefore;
         try
         {
             if (!initialData.IsEmpty)
             {
-                int count = checked((info.Dimension == 4 ? 1 : desc.ArraySize) * desc.MipLevels);
+                int slices = info.Dimension == 4 ? 1 : effectiveDesc.ArraySize;
+                bool canAutoGenerate = effectiveDesc.GenerateMips && r.Desc.Mips > 1 && (r.Desc.Flags & 1) != 0;
+                bool mip0OnlyUpload = expandedMips;
+                if (!mip0OnlyUpload && canAutoGenerate)
+                {
+                    if (!subresources.IsEmpty)
+                        mip0OnlyUpload = subresources.Length == slices;
+                    else
+                    {
+                        long mip0SliceBytes = (long)PreviewTextureFormatInfo.ComputeCompressedSliceBytes(
+                            effectiveDesc.Format, effectiveDesc.Width, effectiveDesc.Height) *
+                            (info.Dimension == 4 ? effectiveDesc.Depth : 1);
+                        mip0OnlyUpload = initialData.Length == checked(slices * mip0SliceBytes);
+                    }
+                }
+                bool willGenerateMips = mip0OnlyUpload && canAutoGenerate;
+                bool useCopyQueue = CanRouteInitialTextureToCopyQueue(r, willGenerateMips, aliasingQueuedOnDirect);
+                int uploadMips = mip0OnlyUpload ? 1 : effectiveDesc.MipLevels;
+                int count = checked(slices * uploadMips);
                 if (subresources.Length > count) throw new ArgumentException("Too many texture subresources.");
                 int offset = 0;
                 int supplied = subresources.IsEmpty ? count : subresources.Length;
                 for (int i = 0; i < supplied; ++i)
                 {
+                    int slice = i / uploadMips;
+                    int mip = i % uploadMips;
+                    int subresourceIndex = Subresource(r, slice, mip);
                     if (subresources.IsEmpty)
-                        offset += UploadTexture(r, i, initialData[offset..], 0, 0);
+                    {
+                        offset += useCopyQueue
+                            ? UploadTextureSubresourceOnCopyQueue(r, subresourceIndex, initialData[offset..], 0, 0)
+                            : UploadTexture(r, subresourceIndex, initialData[offset..], 0, 0);
+                    }
                     else
                     {
                         var data = subresources[i];
-                        UploadTexture(r, i, initialData.Slice(data.Offset, data.Length), data.RowPitch, data.SlicePitch);
+                        var srcSlice = initialData.Slice(data.Offset, data.Length);
+                        if (useCopyQueue)
+                            UploadTextureSubresourceOnCopyQueue(r, subresourceIndex, srcSlice, data.RowPitch, data.SlicePitch);
+                        else
+                            UploadTexture(r, subresourceIndex, srcSlice, data.RowPitch, data.SlicePitch);
                     }
                 }
+                if (willGenerateMips)
+                    GenerateMipsCore(r);
             }
             return new(Register(r));
         }
@@ -119,6 +228,266 @@ internal sealed unsafe partial class D3D12PreviewDevice
     {
         var r = Get(texture.Id);
         UploadTexture(r, Subresource(r, arraySlice, mipLevel), pixels, rowPitch, 0);
+        if (mipLevel == 0 && r.Texture.GenerateMips && r.Desc.Mips > 1 && (r.Desc.Flags & 1) != 0)
+            GenerateMipsCore(r, singleSlice: r.Desc.Dimension == 4 ? -1 : arraySlice);
+    }
+
+    public void GenerateTextureMips(GpuTextureHandle texture)
+    {
+        var r = Get(texture.Id);
+        if (!r.Texture.GenerateMips || r.Desc.Samples > 1 ||
+            PreviewTextureFormatInfo.IsBlockCompressed(r.Texture.Format) ||
+            PreviewTextureFormatInfo.IsDepthFormat(r.Texture.Format) ||
+            (r.Desc.Flags & 1) == 0)
+            throw new InvalidOperationException("The Direct3D 12 texture cannot generate mipmaps.");
+        if (r.Desc.Mips <= 1)
+        {
+            if (r.Texture.Width == 1 && r.Texture.Height == 1 && (r.Desc.Dimension != 4 || r.Texture.Depth == 1))
+                return;
+            throw new InvalidOperationException("The Direct3D 12 render target has no mip chain.");
+        }
+        GenerateMipsCore(r);
+    }
+
+    private static StaticSamplerDesc LinearClampPixelStaticSampler() => new()
+    {
+        Filter = 0x14,
+        U = 3,
+        V = 3,
+        W = 3,
+        Bias = 0f,
+        Anisotropy = 1,
+        Comparison = 1,
+        BorderColor = 0,
+        MinLod = 0f,
+        MaxLod = float.MaxValue,
+        Register = 0,
+        Space = 0,
+        Visibility = 5
+    };
+
+    private GraphicsProgram EnsureMipProgram(ref GpuGraphicsPipelineHandle slot, string psSource)
+    {
+        if (!slot.IsValid)
+        {
+            var desc = new PreviewGraphicsPipelineDesc(
+                new(SceneRendererBuiltinShaders.FullscreenVs, [], []),
+                new(D3D11SourceCompiler.Compile(psSource, "ps_5_0"), [], []),
+                new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = false, ZTest = ShaderPreviewDepth.Off },
+                [], 0);
+            StaticSamplerDesc staticSampler = LinearClampPixelStaticSampler();
+            slot = CreateNativeGraphics(desc, MemoryMarshal.CreateReadOnlySpan(ref staticSampler, 1));
+        }
+        return _graphicsPrograms[slot.Id];
+    }
+
+    private void GenerateMipsCore(Resource r, int singleSlice = -1)
+    {
+        bool volume = r.Desc.Dimension == 4;
+        bool array = !volume && r.Texture.ArraySize > 1;
+        GraphicsProgram program = volume
+            ? EnsureMipProgram(ref _mip3dPipeline, MipDownsample3dPs)
+            : array
+                ? EnsureMipProgram(ref _mip2dArrayPipeline, MipDownsample2dArrayPs)
+                : EnsureMipProgram(ref _mip2dPipeline, MipDownsample2dPs);
+
+        var attachments = new AttachmentKey((ulong)checked((byte)r.TargetFormat), 1, 0, 1, 3);
+        var pso = ResolveGraphicsPso(program, attachments);
+        var layout = program.Layout;
+        var frame = Current;
+        var pages = frame.Pages ??= new();
+        nint list = frame.Commands;
+
+        int srvRootIndex = -1;
+        int cbvTableRootIndex = -1;
+        for (int t = 0; t < layout.Tables.Length; t++)
+        {
+            if (layout.Tables[t].Kind == TableKind.Srv) srvRootIndex = layout.Tables[t].RootIndex;
+            else if (layout.Tables[t].Kind == TableKind.Cbv) cbvTableRootIndex = layout.Tables[t].RootIndex;
+        }
+        int cbvRootIndex = layout.RootCbvs.Length > 0 ? layout.RootCbvs[0].RootIndex : -1;
+        int descriptorsPerDraw = volume && cbvTableRootIndex >= 0 ? 2 : 1;
+        ReserveTransientViews(frame, pages, descriptorsPerDraw);
+
+        EnsureDescriptorHeapsBound(list, pages, needViews: true, needSamplers: false);
+        if (pages.GraphicsRoot != layout.Signature)
+        {
+            ((delegate* unmanaged[Stdcall]<nint, nint, void>)V(list)[30])(list, layout.Signature);
+            pages.GraphicsRoot = layout.Signature;
+            pages.GraphicsRootDirectIndexed = false;
+            RootChanges++;
+        }
+        if (pages.Pipeline != pso.Pointer)
+        {
+            ((delegate* unmanaged[Stdcall]<nint, nint, void>)V(list)[25])(list, pso.Pointer);
+            pages.Pipeline = pso.Pointer;
+            PsoCalls++;
+        }
+        else PsoReuses++;
+        pages.BoundGraphicsRootMask = 0;
+        pages.HasBoundGraphicsPush = false;
+        if (_boundTopology != 4)
+        {
+            ((delegate* unmanaged[Stdcall]<nint, int, void>)V(list)[20])(list, 4);
+            _boundTopology = 4;
+            PassStateCalls++;
+        }
+
+        int firstSlice = singleSlice >= 0 ? singleSlice : 0;
+        int sliceCount = volume ? 1 : (singleSlice >= 0 ? 1 : r.Texture.ArraySize);
+        if (!volume && _mipRtvScratch.Length < sliceCount)
+            _mipRtvScratch = new nuint[sliceCount];
+
+        float* viewport = stackalloc float[] { 0, 0, 0, 0, 0, 1 };
+        int* rect = stackalloc int[] { 0, 0, 0, 0 };
+
+        _boundTargetCount = -1;
+        _boundDepth = 0;
+        _boundViewport = default;
+        _passStateGeneration++;
+
+        try
+        {
+            for (int mip = 1; mip < r.Desc.Mips; mip++)
+            {
+                int dstW = Math.Max(1, r.Texture.Width >> mip);
+                int dstH = Math.Max(1, r.Texture.Height >> mip);
+                viewport[2] = dstW;
+                viewport[3] = dstH;
+                rect[2] = dstW;
+                rect[3] = dstH;
+                ((delegate* unmanaged[Stdcall]<nint, int, float*, void>)V(list)[21])(list, 1, viewport);
+                ((delegate* unmanaged[Stdcall]<nint, int, int*, void>)V(list)[22])(list, 1, rect);
+                PassStateCalls += 2;
+
+                if (volume)
+                {
+                    int dstD = Math.Max(1, r.Texture.Depth >> mip);
+                    Transition(r, 0x80, Subresource(r, 0, mip - 1));
+                    Transition(r, 4, Subresource(r, 0, mip));
+                    FlushBarriers(commitPromotions: false);
+
+                    for (int z = 0; z < dstD; z++)
+                    {
+                        nuint rtv = Target(r, z, mip);
+                        ReserveTransientViews(frame, pages, descriptorsPerDraw);
+                        EnsureDescriptorHeapsBound(list, pages, needViews: true, needSamplers: false);
+                        var cbUpload = Upload(256, 256);
+                        float* cbData = (float*)cbUpload.Map;
+                        cbData[0] = (z + 0.5f) / dstD;
+                        cbData[1] = 0;
+                        cbData[2] = 0;
+                        cbData[3] = 0;
+
+                        int baseSlot = FrameTransientBase(frame) + pages.TransientUsed;
+                        ulong offset = (ulong)baseSlot * _viewIncrement;
+                        ulong srvGpu = _globalViewHeap.Gpu + offset;
+                        nuint srvCpu = _globalViewHeap.Cpu + (nuint)offset;
+
+                        var srvDesc = new ReadView
+                        {
+                            Format = r.Format,
+                            Dimension = 8,
+                            Components = 5768,
+                            Mip = mip - 1,
+                            Levels = 1
+                        };
+                        ((delegate* unmanaged[Stdcall]<nint, nint, ReadView*, nuint, void>)V(_device)[18])
+                            (_device, r.Ptr, &srvDesc, srvCpu);
+
+                        ((delegate* unmanaged[Stdcall]<nint, int, nuint*, int, nuint*, void>)V(list)[46])(list, 1, &rtv, 0, null);
+                        ((delegate* unmanaged[Stdcall]<nint, int, ulong, void>)V(list)[32])(list, srvRootIndex, srvGpu);
+                        TablesBound++;
+
+                        if (cbvRootIndex >= 0)
+                        {
+                            pages.TransientUsed += 1;
+                            DescriptorWrites += 1;
+                            DescriptorsCreated += 1;
+                            ((delegate* unmanaged[Stdcall]<nint, int, ulong, void>)V(list)[38])(list, cbvRootIndex, cbUpload.Address);
+                            RootCbvCalls++;
+                        }
+                        else
+                        {
+                            nuint cbvCpu = srvCpu + _viewIncrement;
+                            ulong cbvGpu = srvGpu + _viewIncrement;
+                            var cbvDesc = new ConstantView { Address = cbUpload.Address, Size = 256 };
+                            ((delegate* unmanaged[Stdcall]<nint, ConstantView*, nuint, void>)V(_device)[17])
+                                (_device, &cbvDesc, cbvCpu);
+                            pages.TransientUsed += 2;
+                            DescriptorWrites += 2;
+                            DescriptorsCreated += 2;
+                            ((delegate* unmanaged[Stdcall]<nint, int, ulong, void>)V(list)[32])(list, cbvTableRootIndex, cbvGpu);
+                            TablesBound++;
+                        }
+                        ((delegate* unmanaged[Stdcall]<nint, int, int, int, int, void>)V(list)[12])(list, 3, 1, 0, 0);
+                    }
+                }
+                else
+                {
+                    for (int s = 0; s < sliceCount; s++)
+                    {
+                        int slice = firstSlice + s;
+                        Transition(r, 0x80, Subresource(r, slice, mip - 1));
+                        _mipRtvScratch[s] = Target(r, slice, mip);
+                    }
+                    FlushBarriers(commitPromotions: false);
+
+                    for (int s = 0; s < sliceCount; s++)
+                    {
+                        int slice = firstSlice + s;
+                        ReserveTransientViews(frame, pages, 1);
+                        EnsureDescriptorHeapsBound(list, pages, needViews: true, needSamplers: false);
+                        int baseSlot = FrameTransientBase(frame) + pages.TransientUsed;
+                        ulong offset = (ulong)baseSlot * _viewIncrement;
+                        ulong tableGpu = _globalViewHeap.Gpu + offset;
+                        nuint srvCpu = _globalViewHeap.Cpu + (nuint)offset;
+
+                        var srvDesc = new ReadView
+                        {
+                            Format = r.Format,
+                            Dimension = array ? 5 : 4,
+                            Components = 5768,
+                            Mip = mip - 1,
+                            Levels = 1,
+                            Elements = array ? (uint)slice : 0u,
+                            SliceCount = array ? 1 : 0
+                        };
+                        ((delegate* unmanaged[Stdcall]<nint, nint, ReadView*, nuint, void>)V(_device)[18])
+                            (_device, r.Ptr, &srvDesc, srvCpu);
+                        pages.TransientUsed++;
+                        DescriptorWrites++;
+                        DescriptorsCreated++;
+
+                        nuint rtv = _mipRtvScratch[s];
+                        ((delegate* unmanaged[Stdcall]<nint, int, nuint*, int, nuint*, void>)V(list)[46])(list, 1, &rtv, 0, null);
+                        ((delegate* unmanaged[Stdcall]<nint, int, ulong, void>)V(list)[32])(list, srvRootIndex, tableGpu);
+                        TablesBound++;
+                        ((delegate* unmanaged[Stdcall]<nint, int, int, int, int, void>)V(list)[12])(list, 3, 1, 0, 0);
+                    }
+                }
+            }
+
+            int finalMip = r.Desc.Mips - 1;
+            if (volume)
+            {
+                Transition(r, 0x80, Subresource(r, 0, finalMip));
+            }
+            else
+            {
+                for (int s = 0; s < sliceCount; s++)
+                    Transition(r, 0x80, Subresource(r, firstSlice + s, finalMip));
+            }
+        }
+        finally
+        {
+            pages.BoundGraphicsRootMask = 0;
+            pages.HasBoundGraphicsPush = false;
+            _boundTargetCount = -1;
+            _boundDepth = 0;
+            _boundViewport = default;
+            _passStateGeneration++;
+        }
     }
 
     private Footprint Layout(Resource r, int index, out int rows, out int rowBytes, out long length)
@@ -159,8 +528,12 @@ internal sealed unsafe partial class D3D12PreviewDevice
         return copied;
     }
 
+    internal long ReadbackDirectCopies { get; private set; }
+    internal long ReadbackRowCopies { get; private set; }
+
     private void CopyTexture(CopyLocation dst, CopyLocation src)
     {
+        FlushBarriers(commitPromotions: false);
         nint list = List;
         ((delegate* unmanaged[Stdcall]<nint, CopyLocation*, uint, uint, uint, CopyLocation*, void*, void>)V(list)[16])
             (list, &dst, 0, 0, 0, &src, null);
@@ -178,6 +551,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
             if (src.Desc.Samples <= 1 || dst.Desc.Samples != 1) throw new ArgumentException("Invalid resolve samples.");
             Transition(src, 0x2000);
             Transition(dst, 0x1000);
+            FlushBarriers(commitPromotions: false);
             nint list = List;
             for (int i = 0; i < src.Desc.DepthOrArray; ++i)
                 ((delegate* unmanaged[Stdcall]<nint, nint, int, nint, int, int, void>)V(list)[19])
@@ -193,6 +567,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
             }
             Transition(src, CopySource);
             Transition(dst, CopyDestination);
+            FlushBarriers(commitPromotions: false);
             nint list = List;
             ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)V(list)[17])(list, dst.Ptr, src.Ptr);
         }
@@ -213,28 +588,38 @@ internal sealed unsafe partial class D3D12PreviewDevice
             throw new ArgumentException("Incompatible D3D12 subresource copy.");
         Transition(src, CopySource, from);
         Transition(dst, CopyDestination, to);
-        CopyTexture(new() { Ptr = dst.Ptr, Subresource = to }, new() { Ptr = src.Ptr, Subresource = from });
-        if (src.Desc.Format is 19 or 44)
+        bool twoPlanes = src.Desc.Format is 19 or 44;
+        int srcPlane2 = from + src.Desc.Mips * src.Desc.DepthOrArray;
+        int dstPlane2 = to + dst.Desc.Mips * dst.Desc.DepthOrArray;
+        if (twoPlanes)
         {
-            from += src.Desc.Mips * src.Desc.DepthOrArray;
-            to += dst.Desc.Mips * dst.Desc.DepthOrArray;
-            Transition(src, CopySource, from);
-            Transition(dst, CopyDestination, to);
-            CopyTexture(new() { Ptr = dst.Ptr, Subresource = to }, new() { Ptr = src.Ptr, Subresource = from });
+            Transition(src, CopySource, srcPlane2);
+            Transition(dst, CopyDestination, dstPlane2);
         }
+        CopyTexture(new() { Ptr = dst.Ptr, Subresource = to }, new() { Ptr = src.Ptr, Subresource = from });
+        if (twoPlanes)
+            CopyTexture(new() { Ptr = dst.Ptr, Subresource = dstPlane2 }, new() { Ptr = src.Ptr, Subresource = srcPlane2 });
     }
 
     private nint Readback(long size)
     {
         _beforeOperation?.Invoke(Operation.Readback);
         Frame frame = Current;
-        if (frame.ReadbackSize < size)
+        if (frame.Readback == 0 || frame.ReadbackSize < size)
         {
             nint ptr = Committed(BufferDesc(size), 3, CopyDestination);
-            Retire(frame.Readback);
+            nint map;
+            try { map = Map(ptr, size); }
+            catch { Release(ptr); throw; }
+            if (frame.Readback != 0)
+            {
+                UnmapRead(frame.Readback);
+                Retire(frame.Readback);
+            }
             _stagingBytes += size - frame.ReadbackSize;
             frame.ReadbackSize = size;
             frame.Readback = ptr;
+            frame.ReadbackMap = map;
         }
         return frame.Readback;
     }
@@ -244,10 +629,12 @@ internal sealed unsafe partial class D3D12PreviewDevice
         foreach (var frame in _frames)
         {
             if (frame == null || frame.Readback == 0) continue;
+            UnmapRead(frame.Readback);
             Retire(frame.Readback);
             _stagingBytes -= frame.ReadbackSize;
             frame.Readback = 0;
             frame.ReadbackSize = 0;
+            frame.ReadbackMap = 0;
         }
     }
 
@@ -272,14 +659,23 @@ internal sealed unsafe partial class D3D12PreviewDevice
             throw new ArgumentException("Readback storage does not match the texture.");
         var profiler = ActiveProfiler is { IsFinalCopy: true } p ? p : null;
         profiler?.BeginTransfer(payload);
+        var readFrame = Current;
         nint buffer = Readback(size);
-        Transition(r, CopySource, 0);
+        nint map = readFrame.ReadbackMap;
+        int copySubresource = r.Desc.Mips == 1 && r.Desc.DepthOrArray == 1 && r.Desc.Format is not (19 or 44) ? -1 : 0;
+        Transition(r, CopySource, copySubresource);
         CopyTexture(new() { Ptr = buffer, Type = 1, Layout = layout }, new() { Ptr = r.Ptr });
         profiler?.EndTransfer();
         Wait(Submit());
         long start = Stopwatch.GetTimestamp();
-        nint map = Map(buffer, size);
-        try
+        bool twoPlaneDepth = r.Desc.Format == 19 && bytes == 8 * width;
+        if (!packed && !bgra && !twoPlaneDepth && layout.Pitch == stride)
+        {
+            fixed (byte* dstPtr = destination)
+                Buffer.MemoryCopy((void*)map, dstPtr, destination.Length, payload);
+            ReadbackDirectCopies++;
+        }
+        else
         {
             for (int y = 0; y < rows; y++)
             {
@@ -290,7 +686,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
                     var values = MemoryMarshal.Cast<byte, float>(dst);
                     for (int x = 0; x < width; ++x) values[x] = (((uint*)row)[x] & 0xffffff) / 16777215f;
                 }
-                else if (r.Desc.Format == 19 && bytes == 8 * width)
+                else if (twoPlaneDepth)
                 {
                     var values = MemoryMarshal.Cast<byte, float>(dst);
                     for (int x = 0; x < width; ++x) values[x] = ((float*)row)[2 * x];
@@ -301,8 +697,8 @@ internal sealed unsafe partial class D3D12PreviewDevice
                     if (bgra) for (int x = 0; x < stride; x += 4) (dst[x], dst[x + 2]) = (dst[x + 2], dst[x]);
                 }
             }
+            ReadbackRowCopies++;
         }
-        finally { UnmapRead(buffer); }
         if (profiler != null) profiler.CpuCopyMilliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
     }
 }

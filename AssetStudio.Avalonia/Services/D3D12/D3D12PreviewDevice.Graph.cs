@@ -45,6 +45,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
                 if (state == 16 && r.Desc.Format is 19 or 44) Transition(r, state, index + count * r.Desc.Mips);
             }
         }
+        FlushBarriers(commitPromotions: false);
     }
 
     public void MarkIndirectArgumentsWritten(GpuIndirectBufferHandle argsBuffer, int commandCount)
@@ -52,6 +53,14 @@ internal sealed unsafe partial class D3D12PreviewDevice
         var r = Get(argsBuffer.Id);
         ValidateIndirect(r.Size, 0, 20, commandCount);
         if (commandCount > 0) Transition(r, 0x200);
+    }
+
+    internal void MarkIndirectArgumentsWrittenBytes(GpuIndirectBufferHandle argsBuffer, int byteSize)
+    {
+        var r = Get(argsBuffer.Id);
+        if (byteSize < 0 || (byteSize & 3) != 0 || byteSize > r.Size)
+            throw new ArgumentOutOfRangeException(nameof(byteSize), "Invalid D3D12 indirect argument byte range.");
+        if (byteSize > 0) Transition(r, 0x200);
     }
 
     public bool AcquireSharedTexture(GpuTextureHandle handle, uint timeoutMs = 100) =>
@@ -64,6 +73,4 @@ internal sealed unsafe partial class D3D12PreviewDevice
         throw new NotSupportedException("D3D12 readback has no external semaphore.");
     public void FlushSharedTextureForFenceConsumer(GpuTextureHandle handle) =>
         throw new NotSupportedException("D3D12 readback has no external fence consumer.");
-    public void SetPushConstants(ReadOnlySpan<byte> data, int byteOffset = 0) =>
-        throw new NotSupportedException("Use a reflected D3D12 constant buffer.");
 }

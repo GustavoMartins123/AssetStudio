@@ -1,10 +1,81 @@
 using System;
+using System.Runtime.CompilerServices;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
 
 namespace AssetStudio.Avalonia.Services;
 
 internal sealed unsafe partial class D3D12PreviewDevice
 {
+    private sealed class CachedBytecodeDigest(ShaderContentDigest digest)
+    {
+        internal readonly ShaderContentDigest Digest = digest;
+    }
+
+    internal readonly record struct StageDigestSet(
+        ShaderContentDigest Vertex,
+        ShaderContentDigest Fragment,
+        ShaderContentDigest Hull,
+        ShaderContentDigest Domain,
+        ShaderContentDigest Geometry);
+
+    private static readonly ConditionalWeakTable<byte[], CachedBytecodeDigest> s_stageDigestCache = new();
+
+    internal static ShaderContentDigest GetStageDigest(byte[]? code) => GetStageDigest(code, out _);
+
+    internal static ShaderContentDigest GetStageDigest(byte[]? code, out bool wasCached)
+    {
+        if (code == null)
+        {
+            wasCached = true;
+            return default;
+        }
+        if (s_stageDigestCache.TryGetValue(code, out var existing))
+        {
+            wasCached = true;
+            return existing.Digest;
+        }
+        wasCached = false;
+        var computed = s_stageDigestCache.GetValue(code, static bytes => new CachedBytecodeDigest(ShaderContentDigest.Compute(bytes)));
+        return computed.Digest;
+    }
+
+    internal static StageDigestSet ComputeStageDigests(PreviewGraphicsPipelineDesc desc) => new(
+        Vertex: GetStageDigest(desc.NativeVertex?.Bytecode ?? desc.Vertex.Bytecode),
+        Fragment: GetStageDigest(desc.NativeFragment?.Bytecode ?? desc.Fragment?.Bytecode),
+        Hull: GetStageDigest(desc.NativeHull?.Bytecode ?? desc.Hull?.Bytecode),
+        Domain: GetStageDigest(desc.NativeDomain?.Bytecode ?? desc.Domain?.Bytecode),
+        Geometry: GetStageDigest(desc.NativeGeometry?.Bytecode ?? desc.Geometry?.Bytecode));
+
+    internal static AttachmentKey MakeAttachmentKey(
+        PreviewTextureFormat? colorFormat,
+        PreviewTextureFormat? depthFormat = null,
+        int sampleCount = 1,
+        PreviewPrimitiveTopology topology = PreviewPrimitiveTopology.TriangleList,
+        bool includeStencil = false,
+        bool srgb = false)
+    {
+        ulong colors = 0;
+        int count = 0;
+        if (colorFormat is { } cf)
+        {
+            colors = (ulong)checked((byte)DxFormat(cf, srgb));
+            count = 1;
+        }
+        int depth = 0;
+        if (depthFormat is { } df)
+        {
+            depth = df == PreviewTextureFormat.Depth32Float && includeStencil ? 20 : DxFormat(df);
+        }
+        int nativeTopology = topology switch
+        {
+            PreviewPrimitiveTopology.TriangleList => 3,
+            PreviewPrimitiveTopology.TrianglePatchList => 4,
+            PreviewPrimitiveTopology.PointList => 1,
+            _ => throw new NotSupportedException($"Unsupported topology {topology}.")
+        };
+        return new AttachmentKey(colors, count, depth, Math.Max(1, sampleCount), nativeTopology);
+    }
+
     private static int AttributeFormat(PreviewVertexAttribute attribute)
     {
         if (attribute.Format == PreviewVertexAttributeFormat.Unorm8)
@@ -108,13 +179,20 @@ internal sealed unsafe partial class D3D12PreviewDevice
     internal static ShaderContentDigest GraphicsKey(PreviewGraphicsPipelineDesc desc, ShaderContentDigest signature,
         AttachmentKey targets)
     {
+        var stages = ComputeStageDigests(desc);
+        return GraphicsKey(desc, signature, targets, in stages);
+    }
+
+    internal static ShaderContentDigest GraphicsKey(PreviewGraphicsPipelineDesc desc, ShaderContentDigest signature,
+        AttachmentKey targets, in StageDigestSet stages)
+    {
         using var key = ShaderDigestBuilder.Create();
         key.AppendDigest(signature);
-        AddProgram(desc.NativeVertex?.Bytecode ?? desc.Vertex.Bytecode);
-        AddProgram(desc.NativeFragment?.Bytecode ?? desc.Fragment?.Bytecode);
-        AddProgram(desc.NativeHull?.Bytecode ?? desc.Hull?.Bytecode);
-        AddProgram(desc.NativeDomain?.Bytecode ?? desc.Domain?.Bytecode);
-        AddProgram(desc.NativeGeometry?.Bytecode ?? desc.Geometry?.Bytecode);
+        key.AppendDigest(stages.Vertex);
+        key.AppendDigest(stages.Fragment);
+        key.AppendDigest(stages.Hull);
+        key.AppendDigest(stages.Domain);
+        key.AppendDigest(stages.Geometry);
         key.AppendInt32(desc.VertexAttributes.Count);
         foreach (var input in desc.VertexAttributes)
         {
@@ -123,6 +201,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
             key.AppendInt32(input.InputSlot);
             key.AppendInt32(input.ByteOffset);
             key.AppendInt32(AttributeFormat(input));
+            key.AppendInt32(input.InstanceStepRate);
         }
         var state = GraphicsState(desc, targets);
         key.AppendInt32(targets.Topology);
@@ -159,7 +238,6 @@ internal sealed unsafe partial class D3D12PreviewDevice
         }
         return key.Finish();
 
-        void AddProgram(byte[]? code) => key.AppendDigest(code == null ? default : ShaderContentDigest.Compute(code));
         void AddStencil(StencilFace face)
         {
             key.AppendInt32(face.Fail);

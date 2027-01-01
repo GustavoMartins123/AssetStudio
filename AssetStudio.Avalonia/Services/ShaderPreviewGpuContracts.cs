@@ -658,6 +658,7 @@ internal sealed record PreviewDeviceCapabilities(
     public bool SupportsDedicatedAsyncCompute { get; init; }
     public bool SupportsDedicatedTransferQueue { get; init; }
     public bool SupportsExtendedDynamicState { get; init; }
+    public bool SupportsBufferRangeUpdate { get; init; }
 }
 
 internal readonly record struct GpuBufferHandle(int Id)
@@ -755,6 +756,7 @@ internal readonly record struct PreviewVertexAttribute(
 {
     internal int? Location { get; init; }
     internal bool Signed { get; init; }
+    internal int InstanceStepRate { get; init; }
 }
 
 internal sealed record PreviewGraphicsPipelineDesc(
@@ -914,9 +916,20 @@ internal interface IShaderPreviewDevice : IDisposable
     IDisposable EnterContextScope();
 
     GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0);
+    GpuBufferHandle CreateDeviceLocalStructuredBuffer(ReadOnlySpan<byte> initialData, int structureStride) =>
+        CreateBuffer(initialData, PreviewBufferKind.StructuredShaderResource, mutable: true, structureStride: structureStride);
     GpuBufferHandle CreateGpuWritableConstantBuffer(int byteSize) =>
         throw new NotSupportedException($"{BackendName} does not support GPU-writable constant buffers.");
     void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data);
+    void UpdateBufferRange(GpuBufferHandle buffer, int byteOffset, ReadOnlySpan<byte> data)
+    {
+        if (byteOffset == 0)
+        {
+            UpdateBuffer(buffer, data);
+            return;
+        }
+        throw new NotSupportedException($"{BackendName} does not support partial buffer range updates.");
+    }
     void DestroyBuffer(GpuBufferHandle buffer) { }
     nint MapDynamicBuffer(GpuBufferHandle buffer, bool noOverwrite = false) =>
         throw new NotSupportedException($"{BackendName} does not support mapping dynamic buffers.");
@@ -1135,6 +1148,15 @@ internal interface IShaderPreviewDevice : IDisposable
         int runtimeTextureCount = 0) =>
         throw new NotSupportedException($"{BackendName} does not support pretranslated SPIR-V pipelines.");
     void SetPushConstants(ReadOnlySpan<byte> data, int byteOffset = 0) { }
+    uint AllocateGlobalBindlessTextureIndex(GpuTextureHandle texture) =>
+        throw new NotSupportedException($"{BackendName} does not support global bindless texture indices.");
+    void FreeGlobalBindlessTextureIndex(GpuTextureHandle texture) { }
+    uint AllocateGlobalBindlessSamplerIndex(GpuSamplerHandle sampler) =>
+        throw new NotSupportedException($"{BackendName} does not support global bindless sampler indices.");
+    void FreeGlobalBindlessSamplerIndex(GpuSamplerHandle sampler) { }
+    uint AllocateGlobalBindlessBufferIndex(GpuBufferHandle buffer) =>
+        throw new NotSupportedException($"{BackendName} does not support global bindless buffer indices.");
+    void FreeGlobalBindlessBufferIndex(GpuBufferHandle buffer) { }
 }
 
 internal interface IZeroCopyPresentDevice

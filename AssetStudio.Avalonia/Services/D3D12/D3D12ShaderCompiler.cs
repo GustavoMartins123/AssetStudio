@@ -51,21 +51,32 @@ internal static class D3D12ShaderCompiler
         }
     }
 
-    internal static string Profile(ShaderPreviewProgramKind stage, int shaderModel)
+    internal static string Profile(ShaderPreviewProgramKind stage, int shaderModel) =>
+        Profile(stage, shaderModel, minimumShaderModel: 0x60);
+
+    internal static string Profile(ShaderPreviewProgramKind stage, int shaderModel, int minimumShaderModel)
     {
-        if (shaderModel < 0x60)
-            throw new NotSupportedException($"The generated {stage} program requires Shader Model 6.0.");
-        return stage switch
+        if (minimumShaderModel < 0x60 || (minimumShaderModel >> 4) != 6 || (minimumShaderModel & 15) > 15)
+            throw new ArgumentOutOfRangeException(nameof(minimumShaderModel), $"Invalid Shader Model 6.x target 0x{minimumShaderModel:X}.");
+        int minor = minimumShaderModel & 15;
+        if (shaderModel < minimumShaderModel)
+            throw new NotSupportedException($"The generated {stage} program requires Shader Model 6.{minor}.");
+        string prefix = stage switch
         {
-            ShaderPreviewProgramKind.Vertex => "vs_6_0",
-            ShaderPreviewProgramKind.Pixel => "ps_6_0",
-            ShaderPreviewProgramKind.Compute => "cs_6_0",
-            ShaderPreviewProgramKind.Geometry => "gs_6_0",
-            ShaderPreviewProgramKind.Hull => "hs_6_0",
-            ShaderPreviewProgramKind.Domain => "ds_6_0",
+            ShaderPreviewProgramKind.Vertex => "vs",
+            ShaderPreviewProgramKind.Pixel => "ps",
+            ShaderPreviewProgramKind.Compute => "cs",
+            ShaderPreviewProgramKind.Geometry => "gs",
+            ShaderPreviewProgramKind.Hull => "hs",
+            ShaderPreviewProgramKind.Domain => "ds",
             _ => throw new NotSupportedException($"No DXC profile for {stage}.")
         };
+        return $"{prefix}_6_{minor}";
     }
+
+    internal static bool UsesDynamicResources(string hlsl) =>
+        hlsl.Contains("ResourceDescriptorHeap", StringComparison.Ordinal) ||
+        hlsl.Contains("SamplerDescriptorHeap", StringComparison.Ordinal);
 
     internal static string BindRegisters(DeviceShaderSource source)
     {
@@ -104,10 +115,16 @@ internal static class D3D12ShaderCompiler
     }
 
     internal static byte[] Compile(string hlsl, string entry, ShaderPreviewProgramKind stage, int shaderModel,
-        CancellationToken token)
+        CancellationToken token) =>
+        Compile(hlsl, entry, stage, shaderModel, minimumShaderModel: null, token);
+
+    internal static byte[] Compile(string hlsl, string entry, ShaderPreviewProgramKind stage, int shaderModel,
+        int? minimumShaderModel, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var profile = Profile(stage, shaderModel);
+        int targetSm = minimumShaderModel ?? (UsesDynamicResources(hlsl) ? 0x66 : 0x60);
+        int expectedMinor = targetSm & 15;
+        var profile = Profile(stage, shaderModel, targetSm);
         if (!OperatingSystem.IsWindows() || Executable is not { } path || !File.Exists(path))
             throw new NotSupportedException($"DXC is unavailable for {profile}. Configure ASSETSTUDIO_DXC_EXE.");
         if (hlsl.Contains('#') || string.IsNullOrWhiteSpace(entry) || entry.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '_'))
@@ -134,12 +151,12 @@ internal static class D3D12ShaderCompiler
             if (cache.TryGet(digest, out var resident)) return resident;
             string name = $"dx12-{digest}";
             byte[] result;
-            if (hub.TryReadNamedDiskBlob(name, digest, out var stored) && Matches(stored, stage))
+            if (hub.TryReadNamedDiskBlob(name, digest, out var stored) && Matches(stored, stage, expectedMinor))
                 result = stored;
             else
             {
                 result = await InvokeAsync(path, profile, entry, hlsl, cancellation).ConfigureAwait(false);
-                if (!Matches(result, stage))
+                if (!Matches(result, stage, expectedMinor))
                     throw new InvalidDataException($"DXC did not return valid {profile} bytecode.");
                 hub.QueueWriteNamedDiskBlob(name, digest, result);
             }
@@ -149,10 +166,10 @@ internal static class D3D12ShaderCompiler
         return bytes;
     }
 
-    private static bool Matches(byte[] bytes, ShaderPreviewProgramKind stage)
+    private static bool Matches(byte[] bytes, ShaderPreviewProgramKind stage, int expectedMinor)
     {
         if (!DxilContainerParser.TryPeekProgramHeader(bytes, out var header) ||
-            header.ShaderModelMajor != 6 || header.ShaderModelMinor != 0 || header.ShaderKind != (DxilShaderKind)stage)
+            header.ShaderModelMajor != 6 || header.ShaderModelMinor != expectedMinor || header.ShaderKind != (DxilShaderKind)stage)
             return false;
         try
         {

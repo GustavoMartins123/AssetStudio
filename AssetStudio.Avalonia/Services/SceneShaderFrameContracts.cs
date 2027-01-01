@@ -180,6 +180,7 @@ internal readonly record struct Scene3DShaderRenderOptions(
     internal bool OverlayClearDepth { get; init; }
     internal bool PreviewAllEffects { get; init; }
     internal bool RetainViewportPixels { get; init; }
+    internal bool EnableAdaptiveOcclusionGating { get; init; }
     internal IReadOnlyDictionary<int, Scene3DHighlightEffectInfo>? Highlights { get; init; }
 
     internal static Scene3DShaderRenderOptions LegacyDefault => new(

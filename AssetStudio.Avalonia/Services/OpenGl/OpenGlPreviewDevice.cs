@@ -1130,6 +1130,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
     }
 
+    public void SubmitOffscreenFrame() => Flush();
+
     private static bool IsDepthStencilTexture(GlTextureResource tex) =>
         tex.Desc.Format == PreviewTextureFormat.Depth24Stencil8
         || (tex.Desc.Format == PreviewTextureFormat.Depth32Float && tex.Desc.IncludeStencil);

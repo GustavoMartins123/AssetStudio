@@ -46,6 +46,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
     }
 
+    public void SubmitOffscreenFrame() => Flush();
+
     private void EmitDeferredFenceIfNeeded()
     {
         if (!_lifetime.HasPendingDeferredForEpoch(_currentFenceEpoch))
