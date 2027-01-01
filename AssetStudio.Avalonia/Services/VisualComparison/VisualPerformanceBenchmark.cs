@@ -97,7 +97,13 @@ public sealed record HighDrawSceneBenchmarkOptions(
     bool EnableGpuOcclusionCulling = false,
     bool ForceSoftware = false,
     int SteadyStateFrames = 24,
-    string? OutputImagePath = null);
+    string? OutputImagePath = null,
+    int GeometryVariants = 1,
+    float TransparentFraction = 0f,
+    float OcclusionFraction = 0f,
+    OffscreenCameraPattern CameraPattern = OffscreenCameraPattern.Static,
+    OffscreenWorkloadPreset? WorkloadPreset = null,
+    bool DynamicUpdates = false);
 
 public sealed record UnitySceneBenchmarkOptions(
     int Width = 1280,
@@ -486,9 +492,15 @@ public static partial class VisualPerformanceBenchmark
         if (opts.Height <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.Height, "Height must be positive.");
         if (opts.DrawCount <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.DrawCount, "Draw count must be positive.");
         if (opts.MaterialVariants <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.MaterialVariants, "Material variant count must be positive.");
+        if (opts.GeometryVariants <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.GeometryVariants, "Geometry variant count must be positive.");
+        if (!float.IsFinite(opts.TransparentFraction) || opts.TransparentFraction < 0f || opts.TransparentFraction > 1f)
+            throw new ArgumentOutOfRangeException(nameof(opts), opts.TransparentFraction, "Transparent fraction must be between 0 and 1.");
+        if (!float.IsFinite(opts.OcclusionFraction) || opts.OcclusionFraction < 0f || opts.OcclusionFraction > 1f)
+            throw new ArgumentOutOfRangeException(nameof(opts), opts.OcclusionFraction, "Occlusion fraction must be between 0 and 1.");
         if (opts.SteadyStateFrames <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.SteadyStateFrames, "Steady-state frame count must be positive.");
 
-        var (meshes, materials, draws, camera, lighting, extendedMaterialKeys) = BuildHighDrawCountScene(opts);
+        var effectiveOpts = ApplyWorkloadPresetDefaults(opts);
+        var (meshes, materials, draws, camera, lighting, extendedMaterialKeys, firstDynamicDrawIndex) = BuildHighDrawCountScene(effectiveOpts);
         if (recording?.CameraPath is { Length: > 0 } path) camera = path[0];
         recording?.SetCamera(camera);
         int extendedDraws = 0;
@@ -500,26 +512,27 @@ public static partial class VisualPerformanceBenchmark
             }
         }
 
-        var (viewRh, projGl, eyeRh) = Scene3DVisualCaptureService.BuildSceneRendererCamera(camera, opts.Width, opts.Height);
+        var (viewRh, projGl, eyeRh) = Scene3DVisualCaptureService.BuildSceneRendererCamera(camera, effectiveOpts.Width, effectiveOpts.Height);
         var (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
         var renderOpts = Scene3DShaderRenderOptions.UnifiedDefault with
         {
-            EnableShadows = opts.EnableShadows,
+            EnableShadows = effectiveOpts.EnableShadows,
             EnableSkybox = recording?.Request.EnableSkybox ?? true,
             EnableFog = recording?.Request.EnableFog ?? false,
-            EnableGpuOcclusionCulling = opts.EnableGpuOcclusionCulling,
-            RequireCpuReadback = true,
+            EnableGpuOcclusionCulling = effectiveOpts.EnableGpuOcclusionCulling,
+            RequireCpuReadback = recording?.EffectiveCapture ?? true,
             UseSharedPresent = false,
-            MeasureGpuTime = true
+            MeasureGpuTime = recording?.GpuTimingEnabled ?? true
         };
 
+        string presetTag = effectiveOpts.WorkloadPreset.HasValue ? $"_{effectiveOpts.WorkloadPreset.Value}" : string.Empty;
         var result = ExecuteExtendedBenchmark(
-            sceneName: $"HighDrawCount_{opts.DrawCount}d_{opts.MaterialVariants}m_{opts.Width}x{opts.Height}",
+            sceneName: $"HighDrawCount_{effectiveOpts.DrawCount}d_{effectiveOpts.MaterialVariants}m_{effectiveOpts.GeometryVariants}g{presetTag}_{effectiveOpts.Width}x{effectiveOpts.Height}",
             backend: backend,
-            forceSoftware: opts.ForceSoftware,
-            width: opts.Width,
-            height: opts.Height,
-            steadyStateFrames: opts.SteadyStateFrames,
+            forceSoftware: effectiveOpts.ForceSoftware,
+            width: effectiveOpts.Width,
+            height: effectiveOpts.Height,
+            steadyStateFrames: effectiveOpts.SteadyStateFrames,
             animationTime: 0f,
             draws: draws,
             viewUnity: viewUnity,
@@ -553,11 +566,16 @@ public static partial class VisualPerformanceBenchmark
                 TotalRenderedDraws: renderedCount),
             captureFinalImage: forceCaptureImage,
             capturedImage: out capturedImage,
-            cancellationToken: cancellationToken, recording: recording);
+            cancellationToken: cancellationToken,
+            recording: recording,
+            cameraPattern: effectiveOpts.CameraPattern,
+            baseCamera: camera,
+            dynamicUpdates: effectiveOpts.DynamicUpdates || effectiveOpts.CameraPattern is OffscreenCameraPattern.AnimatedInstances or OffscreenCameraPattern.StreamingUpdates,
+            firstDynamicDrawIndex: firstDynamicDrawIndex);
 
-        if (!string.IsNullOrWhiteSpace(opts.OutputImagePath) && capturedImage != null)
+        if (!string.IsNullOrWhiteSpace(effectiveOpts.OutputImagePath) && capturedImage != null)
         {
-            VisualPngCodec.SaveRgba8(opts.OutputImagePath, capturedImage);
+            VisualPngCodec.SaveRgba8(effectiveOpts.OutputImagePath, capturedImage);
         }
 
         return result;
@@ -910,7 +928,11 @@ public static partial class VisualPerformanceBenchmark
         bool captureFinalImage,
         out VisualImageBuffer? capturedImage,
         CancellationToken cancellationToken,
-        OffscreenRun? recording = null)
+        OffscreenRun? recording = null,
+        OffscreenCameraPattern cameraPattern = OffscreenCameraPattern.Static,
+        VisualCameraSettings? baseCamera = null,
+        bool dynamicUpdates = false,
+        int firstDynamicDrawIndex = 1)
     {
         capturedImage = null;
         long ramBefore = Process.GetCurrentProcess().WorkingSet64;
@@ -923,6 +945,7 @@ public static partial class VisualPerformanceBenchmark
         using var scope = device.EnterContextScope();
         recording?.Verify(device, ttffStart);
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
+        recording?.ConfigureRenderer(renderer);
 
         long vramBaselineEmpty = PreviewMemoryMetrics.Capture(device).DeviceResourceBytes;
         long prepStart = Stopwatch.GetTimestamp();
@@ -932,13 +955,17 @@ public static partial class VisualPerformanceBenchmark
         recording?.Uploaded(draws, shaderPrepMs, renderOpts);
         var firstFrameOpts = recording == null ? renderOpts : renderOpts with
         {
-            RequireCpuReadback = recording.Request.Capture,
-            MeasureGpuTime = recording.Request.GpuTiming ?? recording.Request.Capture
+            RequireCpuReadback = recording.EffectiveCapture,
+            MeasureGpuTime = recording.GpuTimingEnabled
         };
         bool gpuTimersSupported = firstFrameOpts.MeasureGpuTime;
+        if (recording == null && gpuTimersSupported)
+        {
+            renderer.SetRetainCompletedGpuSamples(true);
+        }
         string? gpuNote = null;
         Scene3DShaderFrame firstFrame;
-        long firstStart = recording?.StartFrame() ?? 0L;
+        long firstStart = recording?.StartFrame(device) ?? 0L;
         try
         {
             firstFrame = renderer.Render(
@@ -952,6 +979,7 @@ public static partial class VisualPerformanceBenchmark
         catch (NotSupportedException ex) when (recording == null)
         {
             gpuTimersSupported = false;
+            renderer.SetRetainCompletedGpuSamples(false);
             gpuNote = ex.Message;
             firstFrameOpts = firstFrameOpts with { MeasureGpuTime = false };
             firstFrame = renderer.Render(
@@ -985,19 +1013,26 @@ public static partial class VisualPerformanceBenchmark
                 cameraFar: cameraFar,
                 drawListRevision: 1);
             zeroReadbackCount = zrFrame.RgbaPixels.Length > 0 ? 1 : 0;
+            if (gpuTimersSupported)
+            {
+                var warmupDiscard = new List<GpuFrameMetrics>();
+                renderer.DrainCompletedGpuSamples(warmupDiscard, waitPending: true);
+                renderer.ClearCompletedGpuSamples();
+            }
         }
         else
         {
             for (int i = 0; i < recording.Request.Warmup; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                long start = recording.StartFrame();
+                long start = recording.StartFrame(device);
                 var warm = renderer.Render(draws, viewUnity, projUnity, eyeUnity, width, height,
                     animationTime, cancellationToken, firstFrameOpts, sceneLighting: lighting,
                     cameraNear: cameraNear, cameraFar: cameraFar, drawListRevision: 1);
                 recording.Frame(device, renderer, warm, "warmup", i, animationTime, start);
             }
             pipelinesAfterWarmup = renderer.CompiledPipelineCount;
+            recording.Snapshot(device, "warmupEnd");
         }
 
         var vkDevice = device as VulkanPreviewDevice;
@@ -1027,16 +1062,40 @@ public static partial class VisualPerformanceBenchmark
             MeasureGpuTime = gpuTimersSupported
         };
 
-        byte[]? finalPixels = null;
+        bool useProceduralCamera = recording?.CameraPath is not { Length: > 1 }
+            && baseCamera != null
+            && cameraPattern is OffscreenCameraPattern.Orbit or OffscreenCameraPattern.WalkMode;
+        IList<Scene3DShaderDraw>? mutableDraws = dynamicUpdates ? draws as IList<Scene3DShaderDraw> : null;
+        if (dynamicUpdates && mutableDraws == null)
+        {
+            var copy = draws.ToArray();
+            draws = copy;
+            mutableDraws = copy;
+        }
+        bool lightRecording = recording != null && recording.Mode == OffscreenInstrumentationMode.Minimal;
+
+        Scene3DShaderFrame? lastRenderedFrame = null;
+        recording?.BeginSampleLoop(renderer);
         for (int i = 0; i < steadyStateFrames; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            long start = recording?.StartFrame() ?? 0L;
+            long start = recording?.StartFrame(device) ?? 0L;
             float time = animationTime + (recording == null ? (i + 2) * 0.016f : i * recording.Request.TimeStepSeconds);
             int revision = 1;
             if (recording != null && recording.CameraPath.Length > 1)
             {
                 recording.MoveCamera(i, draws, ref viewUnity, ref projUnity, ref eyeUnity, ref lighting, ref cameraNear, ref cameraFar);
+                revision = checked(i + 2);
+            }
+            else if (useProceduralCamera)
+            {
+                MoveProceduralCamera(baseCamera!, cameraPattern, i, steadyStateFrames, width, height, draws,
+                    ref viewUnity, ref projUnity, ref eyeUnity, ref lighting, ref cameraNear, ref cameraFar);
+                revision = checked(i + 2);
+            }
+            if (dynamicUpdates && mutableDraws != null)
+            {
+                ApplyDynamicDrawUpdates(mutableDraws, i, cameraPattern, eyeUnity, firstDynamicDrawIndex);
                 revision = checked(i + 2);
             }
             var frame = renderer.Render(
@@ -1049,34 +1108,72 @@ public static partial class VisualPerformanceBenchmark
             recording?.Frame(device, renderer, frame, "sample", i, time, start);
 
             cpuSamples.Add(renderer.LastFrameCpuMilliseconds);
-            if (renderer.LastFrameGpuMetrics is { } gm)
+            if (!lightRecording)
             {
-                if (gm.HasFreshTimestamps) gpuSamples.Add(gm.DrawMilliseconds + gm.PostProcessingMilliseconds + gm.OutputMilliseconds);
-                steadyUploadBytes += gm.UploadBytes;
-                steadyReadbackBytes += gm.ReadbackBytes;
+                steadyDrawCalls = renderer.LastFrameDrawCallCount;
+                steadyInstancedDraws = renderer.LastFrameInstancedDrawCallCount;
+                steadyCbMaps = renderer.LastFrameCbRingMapCount;
+                steadyMdiCalls = renderer.LastFrameMdiCallCount;
+                steadyMdiDraws = renderer.LastFrameMdiDrawCount;
+                steadyMdiCommands = renderer.LastFrameMdiCommandCount;
+                bindlessActive |= renderer.LastFrameBindlessActive;
+                indirectCountActive |= renderer.LastFrameMdiCountActive;
+                indirectDraws = renderer.LastIndirectDrawCount;
             }
-            steadyDrawCalls = renderer.LastFrameDrawCallCount;
-            steadyInstancedDraws = renderer.LastFrameInstancedDrawCallCount;
-            steadyCbMaps = renderer.LastFrameCbRingMapCount;
-            steadyMdiCalls = renderer.LastFrameMdiCallCount;
-            steadyMdiDraws = renderer.LastFrameMdiDrawCount;
-            steadyMdiCommands = renderer.LastFrameMdiCommandCount;
-            bindlessActive |= renderer.LastFrameBindlessActive;
-            indirectCountActive |= renderer.LastFrameMdiCountActive;
-            indirectDraws = renderer.LastIndirectDrawCount;
 
             if (i == steadyStateFrames - 1)
             {
-                long ws = Process.GetCurrentProcess().WorkingSet64;
-                if (ws > ramPeak) ramPeak = ws;
-                var vram = PreviewMemoryMetrics.Capture(device);
-                if (vram.DeviceResourceBytes > vramTotalPeak) vramTotalPeak = vram.DeviceResourceBytes;
-                if (vram.BufferBytes > vramBuffersPeak) vramBuffersPeak = vram.BufferBytes;
-                if (vram.TextureBytes > vramTexturesPeak) vramTexturesPeak = vram.TextureBytes;
-                if (captureFinalImage && frame.RgbaPixels.Length == checked(width * height * 4))
+                lastRenderedFrame = frame;
+            }
+        }
+        recording?.EndSampleLoop(renderer);
+
+        if (gpuTimersSupported)
+        {
+            IReadOnlyList<GpuFrameMetrics> drainedSamples;
+            if (recording != null)
+            {
+                drainedSamples = recording.DrainedSampleGpuMetrics;
+            }
+            else
+            {
+                var collected = new List<GpuFrameMetrics>(steadyStateFrames);
+                renderer.DrainCompletedGpuSamples(collected, waitPending: true);
+                drainedSamples = collected;
+            }
+            var seenFrameIds = new HashSet<ulong>();
+            for (int i = 0; i < drainedSamples.Count; i++)
+            {
+                var gm = drainedSamples[i];
+                if (gm.SourceFrameId != 0 && !seenFrameIds.Add(gm.SourceFrameId))
                 {
-                    finalPixels = (byte[])frame.RgbaPixels.Clone();
+                    continue;
                 }
+                if (gm.HasFreshTimestamps)
+                {
+                    double totalGpuMs = gm.DrawMilliseconds + gm.PostProcessingMilliseconds + gm.OutputMilliseconds;
+                    if (double.IsFinite(totalGpuMs) && totalGpuMs >= 0.0)
+                    {
+                        gpuSamples.Add(totalGpuMs);
+                    }
+                }
+                steadyUploadBytes += gm.UploadBytes;
+                steadyReadbackBytes += gm.ReadbackBytes;
+            }
+        }
+
+        byte[]? finalPixels = null;
+        if (lastRenderedFrame != null)
+        {
+            long ws = Process.GetCurrentProcess().WorkingSet64;
+            if (ws > ramPeak) ramPeak = ws;
+            var vram = PreviewMemoryMetrics.Capture(device);
+            if (vram.DeviceResourceBytes > vramTotalPeak) vramTotalPeak = vram.DeviceResourceBytes;
+            if (vram.BufferBytes > vramBuffersPeak) vramBuffersPeak = vram.BufferBytes;
+            if (vram.TextureBytes > vramTexturesPeak) vramTexturesPeak = vram.TextureBytes;
+            if (captureFinalImage && lastRenderedFrame.RgbaPixels.Length == checked(width * height * 4))
+            {
+                finalPixels = (byte[])lastRenderedFrame.RgbaPixels.Clone();
             }
         }
 
@@ -1221,26 +1318,156 @@ public static partial class VisualPerformanceBenchmark
             Passed: passed);
     }
 
+    private static HighDrawSceneBenchmarkOptions ApplyWorkloadPresetDefaults(HighDrawSceneBenchmarkOptions opts) =>
+        opts.WorkloadPreset switch
+        {
+            OffscreenWorkloadPreset.CpuDrawBound => opts with
+            {
+                EnableShadows = true,
+                TransparentFraction = 0f,
+                OcclusionFraction = 0f
+            },
+            OffscreenWorkloadPreset.GpuFillBound => opts with
+            {
+                EnableShadows = opts.EnableShadows,
+                OcclusionFraction = opts.OcclusionFraction > 0f ? opts.OcclusionFraction : 0.75f,
+                TransparentFraction = opts.TransparentFraction > 0f ? opts.TransparentFraction : 0.35f
+            },
+            OffscreenWorkloadPreset.BandwidthBound => opts with
+            {
+                IncludeExtendedPbr = true
+            },
+            OffscreenWorkloadPreset.SubmitBound => opts with
+            {
+                EnableShadows = false,
+                TransparentFraction = 0f,
+                OcclusionFraction = 0f
+            },
+            OffscreenWorkloadPreset.MaterialHeavy => opts with
+            {
+                IncludeExtendedPbr = true
+            },
+            _ => opts
+        };
+
+    private static void MoveProceduralCamera(
+        VisualCameraSettings baseCamera,
+        OffscreenCameraPattern pattern,
+        int frameIndex,
+        int frameCount,
+        int width,
+        int height,
+        IReadOnlyList<Scene3DShaderDraw> draws,
+        ref NumericsMatrix4x4 viewUnity,
+        ref NumericsMatrix4x4 projUnity,
+        ref NumericsVector3 eyeUnity,
+        ref Scene3DEffectiveLighting lighting,
+        ref float cameraNear,
+        ref float cameraFar)
+    {
+        float t = frameCount > 1 ? (float)frameIndex / (frameCount - 1) : 0f;
+        var basePos = new NumericsVector3(baseCamera.Position[0], baseCamera.Position[1], baseCamera.Position[2]);
+        NumericsVector3 pos;
+        NumericsVector3 lookTarget = new(0f, 0.5f, 0f);
+        if (pattern == OffscreenCameraPattern.Orbit)
+        {
+            float radius = MathF.Max(2f, MathF.Sqrt(basePos.X * basePos.X + basePos.Z * basePos.Z));
+            float angle = t * MathF.PI * 2f;
+            pos = new NumericsVector3(MathF.Sin(angle) * radius, basePos.Y, -MathF.Cos(angle) * radius);
+        }
+        else
+        {
+            float forwardTravel = (t - 0.5f) * MathF.Max(8f, MathF.Abs(basePos.Z) * 0.7f);
+            float sway = MathF.Sin(t * MathF.PI * 4f) * 2.5f;
+            pos = new NumericsVector3(sway, 1.75f, basePos.Z + forwardTravel);
+            lookTarget = new NumericsVector3(sway * 0.5f, 1.5f, pos.Z + 12f);
+        }
+        var fwd = NumericsVector3.Normalize(lookTarget - pos);
+        var stepCam = baseCamera with
+        {
+            Position = [pos.X, pos.Y, pos.Z],
+            Forward = [fwd.X, fwd.Y, fwd.Z],
+            Up = [0f, 1f, 0f]
+        };
+        var resolvedCamera = Scene3DVisualCaptureService.ResolveCaptureCamera(
+            stepCam, width, height, lighting.Camera is { } active ? [active] : null);
+        (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(
+            resolvedCamera.View, resolvedCamera.Projection(width, height), resolvedCamera.PositionRH);
+        lighting = lighting with { Camera = resolvedCamera };
+        cameraNear = resolvedCamera.NearClip;
+        cameraFar = resolvedCamera.FarClip;
+        if (draws is IList<Scene3DShaderDraw> mutable)
+        {
+            var fwdUnity = NumericsVector3.Normalize(new NumericsVector3(-resolvedCamera.ForwardRH.X, resolvedCamera.ForwardRH.Y, resolvedCamera.ForwardRH.Z));
+            for (int i = 0; i < mutable.Count; i++)
+            {
+                var d = mutable[i];
+                mutable[i] = d with { ViewDepth = NumericsVector3.Dot(d.WorldCenterUnity - eyeUnity, fwdUnity) };
+            }
+        }
+    }
+
+    private static void ApplyDynamicDrawUpdates(
+        IList<Scene3DShaderDraw> draws,
+        int frameIndex,
+        OffscreenCameraPattern pattern,
+        NumericsVector3 eye,
+        int firstDynamicDrawIndex)
+    {
+        int startIndex = Math.Max(1, firstDynamicDrawIndex);
+        if (draws.Count <= startIndex) return;
+        float phase = frameIndex * 0.12f;
+        int stride = pattern == OffscreenCameraPattern.StreamingUpdates ? 4 : 1;
+        int start = startIndex + (frameIndex % stride);
+        for (int i = start; i < draws.Count; i += stride)
+        {
+            var d = draws[i];
+            float dy = MathF.Sin(phase + i * 0.07f) * 0.25f;
+            float angle = phase * 0.5f + (i % 16) * (MathF.PI / 8f);
+            float scale = d.WorldBoundsExtentUnity.X * 2f;
+            if (!float.IsFinite(scale) || scale <= 0f) scale = 1f;
+            var center = new NumericsVector3(d.WorldUnity.M41, d.WorldCenterUnity.Y + dy * 0.1f, d.WorldUnity.M43);
+            var world = NumericsMatrix4x4.CreateScale(scale)
+                * NumericsMatrix4x4.CreateRotationY(angle)
+                * NumericsMatrix4x4.CreateTranslation(center);
+            draws[i] = d with
+            {
+                WorldUnity = world,
+                WorldCenterUnity = center,
+                ViewDepth = NumericsVector3.Distance(center, eye)
+            };
+        }
+    }
+
     private static (
         List<SyntheticMeshAsset> Meshes,
         List<SyntheticMaterialAsset> Materials,
         Scene3DShaderDraw[] Draws,
         VisualCameraSettings Camera,
         Scene3DEffectiveLighting Lighting,
-        HashSet<int> ExtendedMaterialKeys)
+        HashSet<int> ExtendedMaterialKeys,
+        int FirstDynamicDrawIndex)
         BuildHighDrawCountScene(HighDrawSceneBenchmarkOptions opts)
     {
         var (cubeVerts, cubeIndices) = BuildUnitBoxMesh();
         var (planeVerts, planeIndices) = BuildGroundQuadMesh();
-        var meshes = new List<SyntheticMeshAsset>(2)
+        var meshes = new List<SyntheticMeshAsset>(Math.Max(2, opts.GeometryVariants + 1))
         {
             new(1, cubeVerts, cubeIndices),
             new(2, planeVerts, planeIndices)
         };
+        for (int g = 1; g < opts.GeometryVariants; g++)
+        {
+            var (gv, gi) = BuildProceduralGeometryVariant(g);
+            meshes.Add(new SyntheticMeshAsset(g + 2, gv, gi));
+        }
 
-        var albedoTex = CreateProceduralAlbedoTexture();
-        var normalTex = CreateProceduralNormalTexture();
-        var maskTex = CreateProceduralMaskTexture();
+        bool isBandwidth = opts.WorkloadPreset == OffscreenWorkloadPreset.BandwidthBound;
+        bool isMaterialHeavy = opts.WorkloadPreset == OffscreenWorkloadPreset.MaterialHeavy;
+        bool isFillBound = opts.WorkloadPreset == OffscreenWorkloadPreset.GpuFillBound;
+        var albedoTex = CreateProceduralAlbedoTexture(isBandwidth ? 128 : 4, 0);
+        var normalTex = CreateProceduralNormalTexture(isBandwidth ? 128 : 4);
+        var maskTex = CreateProceduralMaskTexture(isBandwidth ? 128 : 4);
 
         var materials = new List<SyntheticMaterialAsset>(opts.MaterialVariants + 1);
         var extendedKeys = new HashSet<int>();
@@ -1254,34 +1481,44 @@ public static partial class VisualPerformanceBenchmark
                 Smoothness: 0.35f,
                 BaseMap: albedoTex)));
 
+        int transparentCount = opts.TransparentFraction > 0f
+            ? Math.Max(1, (int)MathF.Round(opts.MaterialVariants * opts.TransparentFraction))
+            : 0;
+
         for (int i = 0; i < opts.MaterialVariants; i++)
         {
             int matKey = i + 2;
             float t = opts.MaterialVariants > 1 ? (float)i / (opts.MaterialVariants - 1) : 0f;
             float hue = t * MathF.PI * 2f;
+            bool isTransparent = transparentCount > 0
+                && ((long)i * transparentCount) / opts.MaterialVariants != ((long)(i + 1) * transparentCount) / opts.MaterialVariants;
+            float alpha = isTransparent ? 0.55f : 1f;
             var color = new NumericsVector4(
                 0.30f + 0.45f * (0.5f + 0.5f * MathF.Sin(hue)),
                 0.30f + 0.45f * (0.5f + 0.5f * MathF.Sin(hue + 2.094f)),
                 0.30f + 0.45f * (0.5f + 0.5f * MathF.Sin(hue + 4.188f)),
-                1f);
-            bool extended = opts.IncludeExtendedPbr && (i % 4 == 0);
+                alpha);
+            bool extended = isMaterialHeavy || (opts.IncludeExtendedPbr && (i % 4 == 0));
+            var matAlbedo = isBandwidth ? CreateProceduralAlbedoTexture(64, i + 1) : albedoTex;
             var data = new FallbackPbrMaterialData(
                 BaseColorLinear: color,
                 EmissionColorLinear: (i % 16 == 15) ? new NumericsVector4(color.X * 0.4f, color.Y * 0.4f, color.Z * 0.4f, 1f) : NumericsVector4.Zero,
                 UvScaleOffset: new NumericsVector4(1f, 1f, 0f, 0f),
                 Metallic: (i % 2 == 0) ? 0.1f + 0.8f * t : 0.0f,
                 Smoothness: 0.2f + 0.72f * t,
+                AlphaMode: isTransparent ? 2 : 0,
                 MaskMode: FallbackMaskPackingMode.HdrpUrpMaskMap,
-                BaseMap: albedoTex,
+                RenderQueue: isTransparent ? 3000 : 2000,
+                BaseMap: matAlbedo,
                 NormalMap: normalTex,
                 MaskMap: maskTex)
             {
                 ClearCoat = extended ? 0.75f : 0f,
                 ClearCoatRoughness = 0.12f,
-                Anisotropy = extended && (i % 8 == 0) ? 0.45f : 0f,
+                Anisotropy = extended && (i % 8 == 0 || isMaterialHeavy) ? 0.45f : 0f,
                 IsSpecularWorkflow = extended && (i % 12 == 0),
                 SpecularColorLinear = new NumericsVector3(0.45f, 0.40f, 0.35f),
-                DetailAlbedoMap = extended ? albedoTex : null,
+                DetailAlbedoMap = extended ? matAlbedo : null,
                 DetailNormalMap = extended ? normalTex : null,
                 DetailUvScaleOffset = new NumericsVector4(2f, 2f, 0f, 0f),
                 DetailAlbedoScale = 0.5f,
@@ -1295,10 +1532,12 @@ public static partial class VisualPerformanceBenchmark
         }
 
         int gridSide = Math.Max(1, (int)MathF.Ceiling(MathF.Sqrt(opts.DrawCount)));
-        float spacing = 1.6f;
+        float spacing = isFillBound ? 0.9f : 1.6f;
         float halfSpan = (gridSide - 1) * spacing * 0.5f;
         float farDist = MathF.Max(220f, gridSide * spacing * 6f);
-        var eyeLh = new NumericsVector3(0f, halfSpan * 0.55f + 4.5f, -halfSpan * 1.95f - 6.0f);
+        var eyeLh = isFillBound
+            ? new NumericsVector3(0f, 2.2f, -halfSpan * 1.15f - 3.0f)
+            : new NumericsVector3(0f, halfSpan * 0.55f + 4.5f, -halfSpan * 1.95f - 6.0f);
         var targetLh = new NumericsVector3(0f, 0.5f, 0f);
         var fwdLh = NumericsVector3.Normalize(targetLh - eyeLh);
 
@@ -1319,7 +1558,8 @@ public static partial class VisualPerformanceBenchmark
             AllowMsaa: false);
 
         var lighting = SyntheticVisualReferenceBuilder.BuildReferenceScene(opts.Width, opts.Height).EffectiveLighting;
-        var draws = new Scene3DShaderDraw[opts.DrawCount + 1];
+        int occluderCount = opts.OcclusionFraction > 0f ? Math.Max(1, (int)MathF.Ceiling(gridSide / 6f)) : 0;
+        var draws = new Scene3DShaderDraw[opts.DrawCount + 1 + occluderCount];
         float groundScale = MathF.Max(40f, gridSide * spacing * 1.5f);
         draws[0] = new Scene3DShaderDraw(
             ItemIndex: 0,
@@ -1333,23 +1573,54 @@ public static partial class VisualPerformanceBenchmark
             WorldCenterUnity: new NumericsVector3(0f, -0.6f, 0f),
             WorldBoundsExtentUnity: new NumericsVector3(groundScale * 0.5f, 0.05f, groundScale * 0.5f));
 
+        int occludedObjects = opts.OcclusionFraction > 0f
+            ? (int)MathF.Round(opts.DrawCount * opts.OcclusionFraction)
+            : 0;
+        for (int o = 0; o < occluderCount; o++)
+        {
+            float wallZ = -halfSpan * 0.35f + o * (spacing * 2.5f);
+            float wallW = MathF.Max(4f, halfSpan * 1.8f);
+            float wallH = MathF.Max(4f, gridSide * 0.35f);
+            var wallPos = new NumericsVector3(0f, wallH * 0.45f, wallZ);
+            var wallScale = new NumericsVector3(wallW, wallH, 0.45f);
+            draws[1 + o] = new Scene3DShaderDraw(
+                ItemIndex: 1 + o,
+                MaterialKey: 1,
+                MeshKey: 1,
+                WorldUnity: NumericsMatrix4x4.CreateScale(wallScale) * NumericsMatrix4x4.CreateTranslation(wallPos),
+                ViewDepth: NumericsVector3.Dot(wallPos - eyeLh, fwdLh),
+                IsFallbackPbr: true,
+                CastShadows: opts.EnableShadows ? Renderer.ShadowCastingModeOn : Renderer.ShadowCastingModeOff,
+                ReceiveShadows: 1,
+                WorldCenterUnity: wallPos,
+                WorldBoundsExtentUnity: wallScale * 0.5f);
+        }
+
         for (int i = 0; i < opts.DrawCount; i++)
         {
             int xIdx = i % gridSide;
             int zIdx = (i / gridSide) % gridSide;
             int yIdx = i / (gridSide * gridSide);
-            float yOffset = yIdx * spacing + 0.15f * ((xIdx + zIdx) % 3);
-            var pos = new NumericsVector3(xIdx * spacing - halfSpan, yOffset, zIdx * spacing - halfSpan);
+            bool behindOccluder = i < occludedObjects;
+            float zPos = behindOccluder
+                ? (zIdx % Math.Max(1, gridSide / 2)) * spacing * 0.6f + 1.5f
+                : zIdx * spacing - halfSpan;
+            float yOffset = behindOccluder
+                ? (yIdx * spacing + 0.3f * (xIdx % 3))
+                : (yIdx * spacing + 0.15f * ((xIdx + zIdx) % 3));
+            var pos = new NumericsVector3(xIdx * spacing - halfSpan, yOffset, zPos);
             float yaw = (i % 16) * (MathF.PI / 8f);
-            float scale = 0.72f + 0.18f * (i % 4);
+            float scale = isFillBound ? (1.8f + 0.4f * (i % 3)) : (0.72f + 0.18f * (i % 4));
             var world = NumericsMatrix4x4.CreateScale(scale)
                 * NumericsMatrix4x4.CreateRotationY(yaw)
                 * NumericsMatrix4x4.CreateTranslation(pos);
             int matKey = 2 + (i % opts.MaterialVariants);
-            draws[i + 1] = new Scene3DShaderDraw(
-                ItemIndex: i + 1,
+            int meshVariant = opts.GeometryVariants > 1 ? (i % opts.GeometryVariants) : 0;
+            int meshKey = meshVariant == 0 ? 1 : meshVariant + 2;
+            draws[1 + occluderCount + i] = new Scene3DShaderDraw(
+                ItemIndex: 1 + occluderCount + i,
                 MaterialKey: matKey,
-                MeshKey: 1,
+                MeshKey: meshKey,
                 WorldUnity: world,
                 ViewDepth: NumericsVector3.Dot(pos - eyeLh, fwdLh),
                 IsFallbackPbr: true,
@@ -1359,7 +1630,58 @@ public static partial class VisualPerformanceBenchmark
                 WorldBoundsExtentUnity: new NumericsVector3(scale * 0.5f));
         }
 
-        return (meshes, materials, draws, camera, lighting, extendedKeys);
+        return (meshes, materials, draws, camera, lighting, extendedKeys, 1 + occluderCount);
+    }
+
+    private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) BuildProceduralGeometryVariant(int variantIndex)
+    {
+        int sides = 4 + (variantIndex % 12);
+        int rings = 2 + ((variantIndex / 3) % 4);
+        int vertCount = (rings + 1) * sides;
+        int idxCount = rings * sides * 6;
+        var verts = new ShaderPreviewRenderer.Vertex[vertCount];
+        var indices = new uint[idxCount];
+        float pinch = 0.35f + 0.15f * (variantIndex % 4);
+        for (int r = 0; r <= rings; r++)
+        {
+            float v = (float)r / rings;
+            float y = v - 0.5f;
+            float radius = 0.5f * (1f - pinch * MathF.Abs(2f * v - 1f));
+            for (int s = 0; s < sides; s++)
+            {
+                float u = (float)s / sides;
+                float a = u * MathF.PI * 2f;
+                float nx = MathF.Cos(a);
+                float nz = MathF.Sin(a);
+                int idx = r * sides + s;
+                verts[idx] = new ShaderPreviewRenderer.Vertex(
+                    Position: new NumericsVector4(nx * radius, y, nz * radius, 1f),
+                    Normal: new NumericsVector4(NumericsVector3.Normalize(new NumericsVector3(nx, 0.25f * (2f * v - 1f), nz)), 0f),
+                    Tangent: new NumericsVector4(-nz, 0f, nx, 1f),
+                    Color: NumericsVector4.One,
+                    Uv: new NumericsVector4(u, v, 0f, 0f),
+                    BlendWeights: NumericsVector4.UnitX);
+            }
+        }
+        int o = 0;
+        for (int r = 0; r < rings; r++)
+        {
+            for (int s = 0; s < sides; s++)
+            {
+                int nextS = (s + 1) % sides;
+                uint i0 = (uint)(r * sides + s);
+                uint i1 = (uint)(r * sides + nextS);
+                uint i2 = (uint)((r + 1) * sides + s);
+                uint i3 = (uint)((r + 1) * sides + nextS);
+                indices[o++] = i0;
+                indices[o++] = i2;
+                indices[o++] = i1;
+                indices[o++] = i1;
+                indices[o++] = i2;
+                indices[o++] = i3;
+            }
+        }
+        return (verts, indices);
     }
 
     private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) BuildUnitBoxMesh()
@@ -1427,44 +1749,45 @@ public static partial class VisualPerformanceBenchmark
         return (verts, indices);
     }
 
-    private static ShaderPreviewTexture CreateProceduralAlbedoTexture()
+    private static ShaderPreviewTexture CreateProceduralAlbedoTexture(int size = 4, int seed = 0)
     {
-        byte[] px = new byte[4 * 4 * 4];
-        for (int y = 0; y < 4; y++)
+        byte[] px = new byte[size * size * 4];
+        byte shift = (byte)(seed * 37);
+        for (int y = 0; y < size; y++)
         {
-            for (int x = 0; x < 4; x++)
+            for (int x = 0; x < size; x++)
             {
-                int o = (y * 4 + x) * 4;
+                int o = (y * size + x) * 4;
                 bool checker = ((x + y) & 1) == 0;
-                px[o] = checker ? (byte)220 : (byte)176;
+                px[o] = (byte)(checker ? Math.Clamp(220 - (shift & 63), 64, 255) : Math.Clamp(176 + (shift & 31), 64, 255));
                 px[o + 1] = checker ? (byte)220 : (byte)182;
-                px[o + 2] = checker ? (byte)224 : (byte)190;
+                px[o + 2] = (byte)(checker ? Math.Clamp(224 - ((shift >> 2) & 63), 64, 255) : Math.Clamp(190 + ((shift >> 2) & 31), 64, 255));
                 px[o + 3] = 255;
             }
         }
-        return new ShaderPreviewTexture(4, 4, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, px, 1, 0, 1, 0f, Srgb: true);
+        return new ShaderPreviewTexture(size, size, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, px, 1, 0, 1, 0f, Srgb: true);
     }
 
-    private static ShaderPreviewTexture CreateProceduralNormalTexture()
+    private static ShaderPreviewTexture CreateProceduralNormalTexture(int size = 4)
     {
-        byte[] px = new byte[4 * 4 * 4];
-        for (int y = 0; y < 4; y++)
+        byte[] px = new byte[size * size * 4];
+        for (int y = 0; y < size; y++)
         {
-            for (int x = 0; x < 4; x++)
+            for (int x = 0; x < size; x++)
             {
-                int o = (y * 4 + x) * 4;
+                int o = (y * size + x) * 4;
                 px[o] = (byte)(124 + (x & 1) * 8);
                 px[o + 1] = (byte)(124 + (y & 1) * 8);
                 px[o + 2] = 255;
                 px[o + 3] = 255;
             }
         }
-        return new ShaderPreviewTexture(4, 4, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, px, 1, 0, 1, 0f, Srgb: false);
+        return new ShaderPreviewTexture(size, size, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, px, 1, 0, 1, 0f, Srgb: false);
     }
 
-    private static ShaderPreviewTexture CreateProceduralMaskTexture()
+    private static ShaderPreviewTexture CreateProceduralMaskTexture(int size = 4)
     {
-        byte[] px = new byte[4 * 4 * 4];
+        byte[] px = new byte[size * size * 4];
         for (int i = 0; i < px.Length; i += 4)
         {
             px[i] = 128;
@@ -1472,7 +1795,7 @@ public static partial class VisualPerformanceBenchmark
             px[i + 2] = 0;
             px[i + 3] = 180;
         }
-        return new ShaderPreviewTexture(4, 4, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, px, 1, 0, 1, 0f, Srgb: false);
+        return new ShaderPreviewTexture(size, size, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, px, 1, 0, 1, 0f, Srgb: false);
     }
 
     private static Scene3DCameraInfo? FindActiveBenchmarkCamera(Scene3DPreviewSnapshot snapshot) =>

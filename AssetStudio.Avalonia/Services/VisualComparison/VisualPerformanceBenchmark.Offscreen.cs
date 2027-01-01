@@ -14,6 +14,33 @@ using AssetStudio.Avalonia.Services.OpenGl;
 
 namespace AssetStudio.Avalonia.Services.VisualComparison;
 
+public enum OffscreenInstrumentationMode
+{
+    Full = 0,
+    Reduced = 1,
+    Minimal = 2
+}
+
+public enum OffscreenCameraPattern
+{
+    Static = 0,
+    Orbit = 1,
+    WalkMode = 2,
+    AnimatedInstances = 3,
+    StreamingUpdates = 4
+}
+
+public enum OffscreenWorkloadPreset
+{
+    Balanced = 0,
+    CpuDrawBound = 1,
+    GpuFillBound = 2,
+    BandwidthBound = 3,
+    SubmitBound = 4,
+    MaterialHeavy = 5,
+    SyncBound = 6
+}
+
 internal sealed record OffscreenScenario(
     string Revision, string OutputDirectory, ShaderPreviewBackendKind Backend,
     int Width, int Height, int Warmup, int Frames, long? AdapterLuid = null,
@@ -22,8 +49,18 @@ internal sealed record OffscreenScenario(
     bool ForceSoftware = false, int HistoryCapacity = 0, float TimeStepSeconds = 0.016f,
     bool EnableShadows = true, bool EnableSkybox = true, bool? EnableFog = null,
     bool EnableGpuOcclusionCulling = false, ShaderTranslationPolicy Policy = ShaderTranslationPolicy.Compatibility,
-    int? Direct3D12FrameContexts = null)
+    int? Direct3D12FrameContexts = null,
+    OffscreenInstrumentationMode InstrumentationMode = OffscreenInstrumentationMode.Full,
+    OffscreenWorkloadPreset? WorkloadPreset = null,
+    int? GeometryVariants = null,
+    float TransparentFraction = 0f,
+    float OcclusionFraction = 0f,
+    OffscreenCameraPattern CameraPattern = OffscreenCameraPattern.Static,
+    bool DynamicUpdates = false,
+    bool PerFrameClockCalibration = false)
 {
+    internal bool EffectiveCapture => Capture || WorkloadPreset == OffscreenWorkloadPreset.SyncBound;
+
     internal static OffscreenScenario Read(string path)
     {
         using var file = File.OpenRead(path);
@@ -53,8 +90,15 @@ internal sealed record OffscreenScenario(
             throw new InvalidDataException("Invalid offscreen resolution, sample count, warmup, history or simulation step.");
         if (SourcePath == null && (SceneFile != null || MetadataPath != null || DrawCount <= 0 || MaterialVariants <= 0))
             throw new InvalidDataException("A serialized scene or reference metadata requires a Unity source.");
-        if (GpuTiming == true && !Capture)
-            throw new InvalidDataException("The GPU timing profiler requires direct readback. Request capture to measure it.");
+        if (GeometryVariants is int geom && geom <= 0)
+            throw new InvalidDataException("Geometry variant count must be positive.");
+        if (!float.IsFinite(TransparentFraction) || TransparentFraction < 0f || TransparentFraction > 1f)
+            throw new InvalidDataException("Transparent fraction must be between 0 and 1.");
+        if (!float.IsFinite(OcclusionFraction) || OcclusionFraction < 0f || OcclusionFraction > 1f)
+            throw new InvalidDataException("Occlusion fraction must be between 0 and 1.");
+        if (!Enum.IsDefined(InstrumentationMode) || !Enum.IsDefined(CameraPattern) ||
+            (WorkloadPreset.HasValue && !Enum.IsDefined(WorkloadPreset.Value)))
+            throw new InvalidDataException("Invalid instrumentation mode, camera pattern or workload preset.");
         if (Direct3D12FrameContexts is int count && (count <= 0 || Backend != ShaderPreviewBackendKind.Direct3D12))
             throw new InvalidDataException("A positive D3D12 frame context count requires the Direct3D 12 backend.");
         if (AdapterLuid == 0 || !Enum.IsDefined(Policy))
@@ -82,6 +126,7 @@ public static partial class VisualPerformanceBenchmark
         {
             cancellationToken.ThrowIfCancellationRequested();
             run.ReadInputs();
+            bool capture = request.EffectiveCapture;
             VisualImageBuffer? image;
             ExtendedVisualPerformanceMeasurement measurement;
             if (request.SourcePath != null)
@@ -95,16 +140,22 @@ public static partial class VisualPerformanceBenchmark
                     SteadyStateFrames: request.Frames, AnimationTimeSeconds: metadata?.AnimationTime.AnimationTimeSeconds ?? 0,
                     ColorSpaceOverride: metadata?.ColorSpace);
                 measurement = MeasureUnitySceneFromPathCore(request.SourcePath, request.Backend, options,
-                    request.Capture, out image, cancellationToken, run);
+                    capture, out image, cancellationToken, run);
             }
             else
             {
                 var options = new HighDrawSceneBenchmarkOptions(request.Width, request.Height, request.DrawCount,
                     request.MaterialVariants, EnableShadows: request.EnableShadows, ForceSoftware: request.ForceSoftware,
-                    EnableGpuOcclusionCulling: request.EnableGpuOcclusionCulling, SteadyStateFrames: request.Frames);
-                measurement = MeasureHighDrawCountSceneCore(request.Backend, options, request.Capture, out image, cancellationToken, run);
+                    EnableGpuOcclusionCulling: request.EnableGpuOcclusionCulling, SteadyStateFrames: request.Frames,
+                    GeometryVariants: request.GeometryVariants ?? 1,
+                    TransparentFraction: request.TransparentFraction,
+                    OcclusionFraction: request.OcclusionFraction,
+                    CameraPattern: request.CameraPattern,
+                    WorkloadPreset: request.WorkloadPreset,
+                    DynamicUpdates: request.DynamicUpdates);
+                measurement = MeasureHighDrawCountSceneCore(request.Backend, options, capture, out image, cancellationToken, run);
             }
-            if (request.Capture)
+            if (capture)
                 VisualPngCodec.SaveRgba8(Path.Combine(request.OutputDirectory, "final.png"),
                     image ?? throw new InvalidDataException("No complete RGBA image was returned for the requested readback."));
             run.Finish(measurement, null);
@@ -120,16 +171,116 @@ public static partial class VisualPerformanceBenchmark
     {
         if (samples.Count == 0) return null;
         samples.Sort();
+        double sum = 0.0;
+        for (int i = 0; i < samples.Count; i++) sum += samples[i];
+        double mean = sum / samples.Count;
+        double sumSq = 0.0;
+        for (int i = 0; i < samples.Count; i++)
+        {
+            double d = samples[i] - mean;
+            sumSq += d * d;
+        }
+        double stddev = Math.Sqrt(sumSq / samples.Count);
         return new
         {
-            count = samples.Count, p50 = ComputePercentileSorted(samples, 0.50),
-            p95 = ComputePercentileSorted(samples, 0.95), p99 = ComputePercentileSorted(samples, 0.99),
+            count = samples.Count,
+            min = samples[0],
+            mean,
+            stddev,
+            p50 = ComputePercentileSorted(samples, 0.50),
+            p90 = ComputePercentileSorted(samples, 0.90),
+            p95 = ComputePercentileSorted(samples, 0.95),
+            p99 = ComputePercentileSorted(samples, 0.99),
+            p999 = ComputePercentileSorted(samples, 0.999),
             worst = samples[^1]
         };
     }
 
     private sealed class OffscreenRun : IDisposable
     {
+        private readonly record struct D3D12FrameCounters(
+            Guid Generation, ulong LastSubmission, long PipelineCreations, long PipelineHits, long PipelineLibraryHits,
+            double PipelineCreationMilliseconds, double PipelineLibraryMilliseconds,
+            long DynamicUploadCreations, long DynamicUploadReuses, long ReturnedUploadBytes,
+            bool PoolDynamicBuffers, bool TrimUploadPages, long PressureReclaimedBytes, long GpuClearBytes,
+            long PassStateCalls, long PassStateReuses, long DescriptorReuses, long EnhancedBarrierCount, long EnhancedBarrierGroups,
+            long DescriptorWrites, long DescriptorHeapSwitches, long RootChanges,
+            long RootCbvCalls, long RootCbvReuses, long RootConstantCalls,
+            long LegacyBarrierCount, long LegacyBarrierGroups, long TableCacheHits,
+            long MultiDrawIndirectCalls, long MultiDrawIndirectCountCalls, long IndirectCommandsExecuted,
+            int BindlessActiveViewSlots);
+
+        private struct BufferedFrameSample
+        {
+            public string Phase;
+            public int Index;
+            public long FrameId;
+            public float SimulatedSeconds;
+            public double WallMs;
+            public double RendererCpuMs;
+            public double PrepMs;
+            public double MaterialPrepMs;
+            public double SortBatchMs;
+            public double? CullingMs;
+            public double? InstancingMs;
+            public double DrawMs;
+            public double PostMs;
+            public double FinalCopyMs;
+            public double RecordMs;
+            public double SubmitMs;
+            public double WaitMs;
+            public double PresentMs;
+            public double CpuCopyMs;
+            public long AllocatedThreadBytes;
+            public long AllocatedProcessBytes;
+            public int Gc0;
+            public int Gc1;
+            public int Gc2;
+            public int Gc0Delta;
+            public int Gc1Delta;
+            public int Gc2Delta;
+            public bool PsoCreated;
+            public bool HeapSwitch;
+            public bool DynamicUploadCreated;
+            public long WorkingSet;
+            public long DeviceBytes;
+            public long? DriverLocalBytes;
+            public int Reported;
+            public int Missing;
+            public int CoverageId;
+            public int DrawCalls;
+            public int InstancedDrawCalls;
+            public int InstancedInstances;
+            public int CbRingMaps;
+            public int MdiDraws;
+            public int CompiledPipelines;
+            public bool UrpDepthPrepassRan;
+            public bool SkippedHdrpDepthPrepass;
+            public bool SsrActive;
+            public bool VolumetricFogActive;
+            public int AdvancedPostFxPasses;
+            public long ReadbackBytes;
+            public D3D12FrameCounters? D3D12;
+            public object? OpenGlResources;
+            public object? OpenGlTransfers;
+            public object? Heaps;
+            public long? GlPrograms;
+            public long? GlFbos;
+            public long? GlVaos;
+            public long? GlBufferReadBytes;
+            public long? GlNativeDispatches;
+            public long? GlCpuDispatches;
+            public long? GlQueued;
+            public long? GlCompleted;
+            public long? GlSynchronousReads;
+            public bool HasGpuSample;
+            public GpuFrameMetrics GpuSample;
+            public double? GpuSampleMs;
+        }
+
+        private sealed record CoverageRecord(
+            int Id, string Phase, int Index, int[] Reported, int[] Missing, int[] Unexpected);
+
         private readonly long _started = Stopwatch.GetTimestamp();
         private readonly Process _process;
         private readonly StreamWriter _csv;
@@ -138,17 +289,29 @@ public static partial class VisualPerformanceBenchmark
         private readonly JsonSerializerOptions _compact = new(VisualComparisonReport.JsonOptions) { WriteIndented = false };
         private readonly HashSet<int> _expected = [];
         private readonly HashSet<int> _lastItems = [];
-        private readonly List<double> _wall = [], _cpu = [], _gpu = [];
+        private readonly List<BufferedFrameSample> _bufferedSamples;
+        private readonly List<CoverageRecord> _bufferedCoverage = [];
+        private readonly Dictionary<long, int> _sampleIndexByFrameId = [];
+        private readonly List<GpuFrameMetrics> _drainedGpuSamples = [];
         private readonly Dictionary<string, object> _snapshots = [];
         private readonly Guid _session = Guid.NewGuid();
         private int _changes, _issues, _fallbacks, _incompleteFrames, _loadedFiles, _sceneItems;
+        private int _gpuDuplicateFrameIds;
+        private int _gc0Start, _gc1Start, _gc2Start;
+        private long _d3d12PsoStart, _d3d12HeapSwitchStart, _d3d12DynUploadStart;
         private long _peakRam, _peakTracked, _allocationStart, _processAllocationStart;
         private long? _peakDriver;
+        private long _sampleLoopStartTicks, _sampleLoopEndTicks;
         private object? _device, _quality;
         private VisualCameraSettings? _camera;
         private double? _loadMs, _createMs, _preparationMs, _firstRenderMs, _firstVerifiedMs, _allIdsMs;
+        private double? _firstRecordMs, _firstSubmitMs, _firstWaitMs;
         private bool _finished;
         internal OffscreenScenario Request { get; }
+        internal OffscreenInstrumentationMode Mode => Request.InstrumentationMode;
+        internal bool EffectiveCapture => Request.EffectiveCapture;
+        internal bool GpuTimingEnabled => Request.GpuTiming ?? Request.EffectiveCapture;
+        internal IReadOnlyList<GpuFrameMetrics> DrainedSampleGpuMetrics => _drainedGpuSamples;
         internal VisualCameraSettings[] CameraPath { get; private set; } = [];
         internal VisualReferenceMetadata? Metadata { get; private set; }
 
@@ -160,12 +323,13 @@ public static partial class VisualPerformanceBenchmark
             if (Directory.EnumerateFileSystemEntries(folder).Any())
                 throw new IOException("The offscreen report directory must be empty to preserve previous measurements.");
             _process = Process.GetCurrentProcess();
+            _bufferedSamples = new List<BufferedFrameSample>(checked(request.Frames + request.Warmup + 1));
             try
             {
                 _csv = Open("frames.csv");
                 _frames = Open("frames.jsonl");
                 _contents = Open("contents.jsonl");
-                _csv.WriteLine("phase,index,simulatedSeconds,wallMs,rendererCpuMs,gpuSampleMs,allocatedBytes,workingSet,deviceBytes,driverLocalBytes,eligible,reported,missing,coverageId,draws,pipelines,readbackBytes,glPrograms,glFbos,glVaos,glBufferReadBytes,glNativeDispatches,glCpuDispatches,glQueued,glCompleted,glSynchronousReads");
+                _csv.WriteLine("phase,index,simulatedSeconds,wallMs,rendererCpuMs,gpuSampleMs,allocatedBytes,workingSet,deviceBytes,driverLocalBytes,eligible,reported,missing,coverageId,draws,pipelines,readbackBytes,glPrograms,glFbos,glVaos,glBufferReadBytes,glNativeDispatches,glCpuDispatches,glQueued,glCompleted,glSynchronousReads,frameId,matPrepMs,sortBatchMs,cullingMs,instancingMs,recordMs,submitMs,waitMs,presentMs,gpuSourceFrameId,gpuSourceSubmission");
             }
             catch
             {
@@ -251,6 +415,7 @@ public static partial class VisualPerformanceBenchmark
                 device.Capabilities.IsSoftwareRenderer, budget.Architecture, budget.BudgetSource,
                 dxgiDriverVersion = device is D3D12PreviewDevice dx ? (object)dx.DriverVersion : (device as D3D11PreviewDevice)?.QueryDriverVersion(),
                 direct3D12 = (device as D3D12PreviewDevice)?.Hardware,
+                direct3D12OptimizationPolicy = (device as D3D12PreviewDevice)?.OptimizationPolicy,
                 openGl = (device as OpenGlPreviewDevice)?.ContextCapabilities.Profile,
                 vulkan = (device as VulkanPreviewDevice)?.ContextCapabilities
             };
@@ -288,6 +453,64 @@ public static partial class VisualPerformanceBenchmark
             if (_expected.Count == 0) throw new InvalidDataException("No color draw was prepared.");
         }
 
+        internal void ConfigureRenderer(ShaderPreviewRenderer.SceneRenderer renderer)
+        {
+            if (GpuTimingEnabled)
+            {
+                renderer.SetRetainCompletedGpuSamples(true);
+                renderer.SetGpuPerFrameCalibration(Request.PerFrameClockCalibration);
+            }
+        }
+
+        internal void BeginSampleLoop(ShaderPreviewRenderer.SceneRenderer renderer)
+        {
+            if (GpuTimingEnabled)
+            {
+                _drainedGpuSamples.Clear();
+                renderer.DrainCompletedGpuSamples(_drainedGpuSamples, waitPending: true);
+                _drainedGpuSamples.Clear();
+                renderer.ClearCompletedGpuSamples();
+            }
+            _sampleLoopStartTicks = Stopwatch.GetTimestamp();
+        }
+
+        internal void EndSampleLoop(ShaderPreviewRenderer.SceneRenderer renderer)
+        {
+            _sampleLoopEndTicks = Stopwatch.GetTimestamp();
+            if (GpuTimingEnabled)
+            {
+                _drainedGpuSamples.Clear();
+                renderer.DrainCompletedGpuSamples(_drainedGpuSamples, waitPending: true);
+                AttachDrainedGpuSamples();
+            }
+        }
+
+        private void AttachDrainedGpuSamples()
+        {
+            for (int i = 0; i < _drainedGpuSamples.Count; i++)
+            {
+                var gm = _drainedGpuSamples[i];
+                if (!gm.HasFreshTimestamps || gm.SourceFrameId == 0)
+                {
+                    continue;
+                }
+                if (!_sampleIndexByFrameId.TryGetValue(unchecked((long)gm.SourceFrameId), out int sampleIdx))
+                {
+                    continue;
+                }
+                ref var sample = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_bufferedSamples)[sampleIdx];
+                if (sample.HasGpuSample)
+                {
+                    _gpuDuplicateFrameIds++;
+                    continue;
+                }
+                double totalGpuMs = gm.DrawMilliseconds + gm.PostProcessingMilliseconds + gm.OutputMilliseconds;
+                sample.HasGpuSample = true;
+                sample.GpuSample = gm;
+                sample.GpuSampleMs = double.IsFinite(totalGpuMs) && totalGpuMs >= 0.0 ? totalGpuMs : null;
+            }
+        }
+
         internal void MoveCamera(int index, IReadOnlyList<Scene3DShaderDraw> draws, ref NumericsMatrix view,
             ref NumericsMatrix projection, ref NumericsVector eye, ref Scene3DEffectiveLighting lighting, ref float near, ref float far)
         {
@@ -307,10 +530,22 @@ public static partial class VisualPerformanceBenchmark
             }
         }
 
-        internal long StartFrame()
+        internal long StartFrame(IShaderPreviewDevice device)
         {
-            _allocationStart = GC.GetAllocatedBytesForCurrentThread();
-            _processAllocationStart = GC.GetTotalAllocatedBytes();
+            if (Mode != OffscreenInstrumentationMode.Minimal)
+            {
+                _allocationStart = GC.GetAllocatedBytesForCurrentThread();
+                _processAllocationStart = GC.GetTotalAllocatedBytes();
+                _gc0Start = GC.CollectionCount(0);
+                _gc1Start = GC.CollectionCount(1);
+                _gc2Start = GC.CollectionCount(2);
+                if (device is D3D12PreviewDevice dx)
+                {
+                    _d3d12PsoStart = dx.PipelineCreations;
+                    _d3d12HeapSwitchStart = dx.DescriptorHeapSwitches;
+                    _d3d12DynUploadStart = dx.DynamicUploadCreations;
+                }
+            }
             return Stopwatch.GetTimestamp();
         }
 
@@ -318,84 +553,170 @@ public static partial class VisualPerformanceBenchmark
             Scene3DShaderFrame frame, string phase, int index, float time, long start)
         {
             long end = Stopwatch.GetTimestamp();
-            double elapsed = Stopwatch.GetElapsedTime(_started, end).TotalMilliseconds;
             double wall = Stopwatch.GetElapsedTime(start, end).TotalMilliseconds;
-            long allocation = GC.GetAllocatedBytesForCurrentThread() - _allocationStart;
-            long processAllocation = GC.GetTotalAllocatedBytes() - _processAllocationStart;
-            _firstRenderMs ??= elapsed;
-            bool validPixels = frame.Width == Request.Width && frame.Height == Request.Height &&
-                frame.RgbaPixels.LongLength == (long)Request.Width * Request.Height * 4;
-            if (Request.Capture && !validPixels) throw new InvalidDataException("Missing or incomplete offscreen readback.");
-            if (validPixels) _firstVerifiedMs ??= elapsed;
-            var reported = frame.RenderedItemIndices;
-            int missing = 0;
-            foreach (int item in _expected)
-                if (!reported.Contains(item)) missing++;
-            if (_changes == 0 || !_lastItems.SetEquals(reported))
-            {
-                _lastItems.Clear();
-                _lastItems.UnionWith(reported);
-                _changes++;
-                Content(new { kind = "coverage", id = _changes, phase, index,
-                    reported = _lastItems.Order(), missing = _expected.Except(_lastItems).Order(),
-                    unexpected = _lastItems.Except(_expected).Order() });
-            }
-            if (missing != 0 || reported.Count == 0) _incompleteFrames++;
-            else if (_issues == 0) _allIdsMs ??= elapsed;
+            bool isMinimal = Mode == OffscreenInstrumentationMode.Minimal;
+            bool isFull = Mode == OffscreenInstrumentationMode.Full;
+            bool isSample = phase == "sample";
+            bool capture = EffectiveCapture;
 
-            _process.Refresh();
-            long ram = _process.WorkingSet64;
-            long tracked = device.QueryAllocatedDeviceBytes();
-            var budget = device.QueryMemoryBudget();
-            long? driver = budget.BudgetQuerySupported ? budget.LocalUsageBytes : null;
-            _peakRam = Math.Max(_peakRam, ram);
-            _peakTracked = Math.Max(_peakTracked, tracked);
-            if (driver.HasValue) _peakDriver = Math.Max(_peakDriver ?? 0, driver.Value);
-
-            double cpu = renderer.LastFrameCpuMilliseconds;
-            var gpu = renderer.LastFrameGpuMetrics;
-            double? gpuMs = gpu is { HasFreshTimestamps: true } g ? g.DrawMilliseconds + g.PostProcessingMilliseconds + g.OutputMilliseconds : null;
-            if (gpuMs.HasValue && (!double.IsFinite(gpuMs.Value) || gpuMs.Value < 0)) gpuMs = null;
-            if (phase == "sample")
+            if (capture && (frame.Width != Request.Width || frame.Height != Request.Height ||
+                frame.RgbaPixels.LongLength != (long)Request.Width * Request.Height * 4))
             {
-                _wall.Add(wall);
-                _cpu.Add(cpu);
-                if (gpuMs.HasValue) _gpu.Add(gpuMs.Value);
+                throw new InvalidDataException("Missing or incomplete offscreen readback.");
             }
-            var gl = device as OpenGlPreviewDevice;
-            var activity = gl?.CaptureResourceActivity();
-            var transfers = gl?.TransferMetrics;
-            var row = new
+
+            if (phase == "initial")
             {
-                session = _session, phase, index, simulatedSeconds = time, wallMs = wall, rendererCpuMs = cpu,
-                renderer.LastFramePreparationMilliseconds, renderer.LastFrameDrawMilliseconds,
-                renderer.LastFramePostProcessingMilliseconds, renderer.LastFrameFinalCopyMilliseconds,
-                gpuSampleMs = gpuMs, gpu, allocatedThreadBytes = allocation, workingSet = ram,
-                allocatedProcessBytes = processAllocation, gc0 = GC.CollectionCount(0), gc1 = GC.CollectionCount(1), gc2 = GC.CollectionCount(2),
-                direct3D12 = device is D3D12PreviewDevice dx ? new
+                double elapsed = Stopwatch.GetElapsedTime(_started, end).TotalMilliseconds;
+                _firstRenderMs ??= elapsed;
+                _firstRecordMs = renderer.LastFrameRecordMilliseconds;
+                _firstSubmitMs = renderer.LastFrameSubmitMilliseconds;
+                _firstWaitMs = renderer.LastFrameWaitMilliseconds;
+                if (capture) _firstVerifiedMs ??= elapsed;
+            }
+
+            BufferedFrameSample sample = default;
+            sample.Phase = phase;
+            sample.Index = index;
+            sample.FrameId = renderer.LastFrameId;
+            sample.SimulatedSeconds = time;
+            sample.WallMs = wall;
+            sample.RendererCpuMs = renderer.LastFrameCpuMilliseconds;
+
+            if (!isMinimal)
+            {
+                double elapsed = Stopwatch.GetElapsedTime(_started, end).TotalMilliseconds;
+                sample.AllocatedThreadBytes = GC.GetAllocatedBytesForCurrentThread() - _allocationStart;
+                sample.AllocatedProcessBytes = GC.GetTotalAllocatedBytes() - _processAllocationStart;
+                int gc0Now = GC.CollectionCount(0);
+                int gc1Now = GC.CollectionCount(1);
+                int gc2Now = GC.CollectionCount(2);
+                sample.Gc0 = gc0Now;
+                sample.Gc1 = gc1Now;
+                sample.Gc2 = gc2Now;
+                sample.Gc0Delta = Math.Max(0, gc0Now - _gc0Start);
+                sample.Gc1Delta = Math.Max(0, gc1Now - _gc1Start);
+                sample.Gc2Delta = Math.Max(0, gc2Now - _gc2Start);
+
+                var reported = frame.RenderedItemIndices;
+                int missing = 0;
+                foreach (int item in _expected)
+                    if (!reported.Contains(item)) missing++;
+                if (_changes == 0 || !_lastItems.SetEquals(reported))
                 {
-                    dx.Generation, dx.LastSubmission, dx.PipelineCreations, dx.PipelineHits, dx.PipelineLibraryHits,
-                    dx.PipelineCreationMilliseconds, dx.PipelineLibraryMilliseconds,
-                    dx.DynamicUploadCreations, dx.DynamicUploadReuses, dx.ReturnedUploadBytes,
-                    dx.PoolDynamicBuffers, dx.TrimUploadPages, dx.PressureReclaimedBytes, dx.GpuClearBytes,
-                    dx.PassStateCalls, dx.PassStateReuses, dx.DescriptorReuses, dx.EnhancedBarrierCount, dx.EnhancedBarrierGroups,
-                    dx.DescriptorWrites, dx.DescriptorHeapSwitches, dx.RootChanges
-                } : null,
-                deviceBytes = tracked, driverLocalBytes = driver, eligible = _expected.Count, reported = reported.Count,
-                missing, coverageId = _changes, renderer.LastFrameDrawCallCount, renderer.LastFrameInstancedDrawCallCount,
-                renderer.LastFrameInstancedInstanceCount, renderer.LastFrameCbRingMapCount, renderer.LastFrameMdiDrawCount,
-                renderer.CompiledPipelineCount, renderer.LastUrpDepthPrepassRan, renderer.LastFrameSkippedHdrpDepthPrepass,
-                renderer.LastFrameSsrActive, renderer.LastFrameVolumetricFogActive, renderer.LastFrameAdvancedPostFxPassCount,
-                readbackBytes = frame.RgbaPixels.LongLength, openGlResources = activity, openGlTransfers = transfers,
-                heaps = (device as VulkanPreviewDevice)?.QueryPerHeapBudgets()
-            };
-            _frames.WriteLine(JsonSerializer.Serialize(row, _compact));
-            _csv.WriteLine(FormattableString.Invariant(
-                $"{phase},{index},{time:R},{wall:R},{cpu:R},{gpuMs:R},{allocation},{ram},{tracked},{driver},{_expected.Count},{reported.Count},{missing},{_changes},{renderer.LastFrameDrawCallCount},{renderer.CompiledPipelineCount},{frame.RgbaPixels.LongLength},{activity?.ProgramsCompiled},{activity?.FboCreations},{activity?.VaoCreations},{activity?.BufferReadBytes},{activity?.NativeDispatches},{activity?.CpuDispatches},{transfers?.Queued},{transfers?.Completed},{transfers?.DirectReads}"));
+                    _lastItems.Clear();
+                    _lastItems.UnionWith(reported);
+                    _changes++;
+                    _bufferedCoverage.Add(new CoverageRecord(
+                        _changes, phase, index,
+                        _lastItems.Order().ToArray(),
+                        _expected.Except(_lastItems).Order().ToArray(),
+                        _lastItems.Except(_expected).Order().ToArray()));
+                }
+                if (missing != 0 || reported.Count == 0) _incompleteFrames++;
+                else if (_issues == 0) _allIdsMs ??= elapsed;
+
+                sample.Reported = reported.Count;
+                sample.Missing = missing;
+                sample.CoverageId = _changes;
+                sample.PrepMs = renderer.LastFramePreparationMilliseconds;
+                sample.MaterialPrepMs = renderer.LastFrameMaterialPrepMilliseconds;
+                sample.SortBatchMs = renderer.LastFrameSortAndBatchMilliseconds;
+                sample.CullingMs = renderer.LastFrameCullingMilliseconds;
+                sample.InstancingMs = renderer.LastFrameInstancingMilliseconds;
+                sample.DrawMs = renderer.LastFrameDrawMilliseconds;
+                sample.PostMs = renderer.LastFramePostProcessingMilliseconds;
+                sample.FinalCopyMs = renderer.LastFrameFinalCopyMilliseconds;
+                sample.RecordMs = renderer.LastFrameRecordMilliseconds;
+                sample.SubmitMs = renderer.LastFrameSubmitMilliseconds;
+                sample.WaitMs = renderer.LastFrameWaitMilliseconds;
+                sample.PresentMs = renderer.LastFramePresentMilliseconds;
+                sample.CpuCopyMs = renderer.LastFrameCpuCopyMilliseconds;
+                sample.DrawCalls = renderer.LastFrameDrawCallCount;
+                sample.InstancedDrawCalls = renderer.LastFrameInstancedDrawCallCount;
+                sample.InstancedInstances = renderer.LastFrameInstancedInstanceCount;
+                sample.CbRingMaps = renderer.LastFrameCbRingMapCount;
+                sample.MdiDraws = renderer.LastFrameMdiDrawCount;
+                sample.CompiledPipelines = renderer.CompiledPipelineCount;
+                sample.UrpDepthPrepassRan = renderer.LastUrpDepthPrepassRan;
+                sample.SkippedHdrpDepthPrepass = renderer.LastFrameSkippedHdrpDepthPrepass;
+                sample.SsrActive = renderer.LastFrameSsrActive;
+                sample.VolumetricFogActive = renderer.LastFrameVolumetricFogActive;
+                sample.AdvancedPostFxPasses = renderer.LastFrameAdvancedPostFxPassCount;
+                sample.ReadbackBytes = frame.RgbaPixels.LongLength;
+
+                if (device is D3D12PreviewDevice dx)
+                {
+                    sample.PsoCreated = dx.PipelineCreations > _d3d12PsoStart;
+                    sample.HeapSwitch = dx.DescriptorHeapSwitches > _d3d12HeapSwitchStart;
+                    sample.DynamicUploadCreated = dx.DynamicUploadCreations > _d3d12DynUploadStart;
+                    sample.D3D12 = new D3D12FrameCounters(
+                        dx.Generation, dx.LastSubmission, dx.PipelineCreations, dx.PipelineHits, dx.PipelineLibraryHits,
+                        dx.PipelineCreationMilliseconds, dx.PipelineLibraryMilliseconds,
+                        dx.DynamicUploadCreations, dx.DynamicUploadReuses, dx.ReturnedUploadBytes,
+                        dx.PoolDynamicBuffers, dx.TrimUploadPages, dx.PressureReclaimedBytes, dx.GpuClearBytes,
+                        dx.PassStateCalls, dx.PassStateReuses, dx.DescriptorReuses, dx.EnhancedBarrierCount, dx.EnhancedBarrierGroups,
+                        dx.DescriptorWrites, dx.DescriptorHeapSwitches, dx.RootChanges,
+                        dx.RootCbvCalls, dx.RootCbvReuses, dx.RootConstantCalls,
+                        dx.LegacyBarrierCount, dx.LegacyBarrierGroups, dx.TableCacheHits,
+                        dx.MultiDrawIndirectCalls, dx.MultiDrawIndirectCountCalls, dx.IndirectCommandsExecuted,
+                        dx.BindlessActiveViewSlots);
+                }
+
+                if (isFull)
+                {
+                    _process.Refresh();
+                    long ram = _process.WorkingSet64;
+                    long tracked = device.QueryAllocatedDeviceBytes();
+                    var budget = device.QueryMemoryBudget();
+                    long? driver = budget.BudgetQuerySupported ? budget.LocalUsageBytes : null;
+                    _peakRam = Math.Max(_peakRam, ram);
+                    _peakTracked = Math.Max(_peakTracked, tracked);
+                    if (driver.HasValue) _peakDriver = Math.Max(_peakDriver ?? 0, driver.Value);
+                    sample.WorkingSet = ram;
+                    sample.DeviceBytes = tracked;
+                    sample.DriverLocalBytes = driver;
+
+                    if (device is OpenGlPreviewDevice gl)
+                    {
+                        var activity = gl.CaptureResourceActivity();
+                        var transfers = gl.TransferMetrics;
+                        sample.OpenGlResources = activity;
+                        sample.OpenGlTransfers = transfers;
+                        sample.GlPrograms = activity.ProgramsCompiled;
+                        sample.GlFbos = activity.FboCreations;
+                        sample.GlVaos = activity.VaoCreations;
+                        sample.GlBufferReadBytes = activity.BufferReadBytes;
+                        sample.GlNativeDispatches = activity.NativeDispatches;
+                        sample.GlCpuDispatches = activity.CpuDispatches;
+                        sample.GlQueued = transfers.Queued;
+                        sample.GlCompleted = transfers.Completed;
+                        sample.GlSynchronousReads = transfers.DirectReads;
+                    }
+                    if (device is VulkanPreviewDevice vk)
+                    {
+                        sample.Heaps = vk.QueryPerHeapBudgets();
+                    }
+                }
+            }
+
+            if (isSample && sample.FrameId > 0)
+            {
+                _sampleIndexByFrameId[sample.FrameId] = _bufferedSamples.Count;
+            }
+            if (isSample && !GpuTimingEnabled && renderer.LastFrameGpuMetrics is { HasFreshTimestamps: true } fallbackGpu)
+            {
+                double totalGpuMs = fallbackGpu.DrawMilliseconds + fallbackGpu.PostProcessingMilliseconds + fallbackGpu.OutputMilliseconds;
+                sample.HasGpuSample = true;
+                sample.GpuSample = fallbackGpu;
+                sample.GpuSampleMs = double.IsFinite(totalGpuMs) && totalGpuMs >= 0.0 ? totalGpuMs : null;
+            }
+            _bufferedSamples.Add(sample);
+
             if (phase == "initial")
             {
                 Snapshot(device, "initial");
-                if (Request.Capture)
+                if (capture)
                     VisualPngCodec.SaveRgba8(Path.Combine(Request.OutputDirectory, "initial.png"),
                         new VisualImageBuffer(frame.Width, frame.Height, frame.RgbaPixels));
             }
@@ -404,9 +725,16 @@ public static partial class VisualPerformanceBenchmark
         internal void Snapshot(IShaderPreviewDevice device, string phase)
         {
             var vk = device as VulkanPreviewDevice;
+            var budget = device.QueryMemoryBudget();
+            long tracked = device.QueryAllocatedDeviceBytes();
+            _process.Refresh();
+            long ram = _process.WorkingSet64;
+            _peakRam = Math.Max(_peakRam, ram);
+            _peakTracked = Math.Max(_peakTracked, tracked);
+            if (budget.BudgetQuerySupported) _peakDriver = Math.Max(_peakDriver ?? 0, budget.LocalUsageBytes);
             _snapshots[phase] = new
             {
-                logical = PreviewMemoryMetrics.CaptureDetailed(device), budget = device.QueryMemoryBudget(),
+                logical = PreviewMemoryMetrics.CaptureDetailed(device), budget,
                 placement = device is D3D12PreviewDevice dx ? (GpuFragmentationMetrics?)dx.QueryFragmentationMetrics() : null,
                 openGlResources = (device as OpenGlPreviewDevice)?.CaptureResourceActivity(),
                 openGlTransfers = (device as OpenGlPreviewDevice)?.TransferMetrics,
@@ -414,24 +742,210 @@ public static partial class VisualPerformanceBenchmark
             };
         }
 
+        private void FlushBufferedOutputs()
+        {
+            for (int i = 0; i < _bufferedCoverage.Count; i++)
+            {
+                var c = _bufferedCoverage[i];
+                Content(new { kind = "coverage", id = c.Id, phase = c.Phase, index = c.Index,
+                    reported = c.Reported, missing = c.Missing, unexpected = c.Unexpected });
+            }
+
+            for (int i = 0; i < _bufferedSamples.Count; i++)
+            {
+                var s = _bufferedSamples[i];
+                GpuFrameMetrics? gpu = s.HasGpuSample ? s.GpuSample : null;
+                var row = new
+                {
+                    session = _session, phase = s.Phase, index = s.Index, frameId = s.FrameId,
+                    simulatedSeconds = s.SimulatedSeconds, wallMs = s.WallMs, rendererCpuMs = s.RendererCpuMs,
+                    LastFramePreparationMilliseconds = s.PrepMs,
+                    LastFrameMaterialPrepMilliseconds = s.MaterialPrepMs,
+                    LastFrameSortAndBatchMilliseconds = s.SortBatchMs,
+                    LastFrameCullingMilliseconds = s.CullingMs,
+                    LastFrameInstancingMilliseconds = s.InstancingMs,
+                    LastFrameDrawMilliseconds = s.DrawMs,
+                    LastFramePostProcessingMilliseconds = s.PostMs,
+                    LastFrameFinalCopyMilliseconds = s.FinalCopyMs,
+                    LastFrameRecordMilliseconds = s.RecordMs,
+                    LastFrameSubmitMilliseconds = s.SubmitMs,
+                    LastFrameWaitMilliseconds = s.WaitMs,
+                    LastFramePresentMilliseconds = s.PresentMs,
+                    LastFrameCpuCopyMilliseconds = s.CpuCopyMs,
+                    gpuSampleMs = s.GpuSampleMs, gpu,
+                    allocatedThreadBytes = s.AllocatedThreadBytes, workingSet = s.WorkingSet,
+                    allocatedProcessBytes = s.AllocatedProcessBytes, gc0 = s.Gc0, gc1 = s.Gc1, gc2 = s.Gc2,
+                    direct3D12 = s.D3D12,
+                    deviceBytes = s.DeviceBytes, driverLocalBytes = s.DriverLocalBytes,
+                    eligible = _expected.Count, reported = s.Reported, missing = s.Missing, coverageId = s.CoverageId,
+                    LastFrameDrawCallCount = s.DrawCalls, LastFrameInstancedDrawCallCount = s.InstancedDrawCalls,
+                    LastFrameInstancedInstanceCount = s.InstancedInstances, LastFrameCbRingMapCount = s.CbRingMaps,
+                    LastFrameMdiDrawCount = s.MdiDraws, CompiledPipelineCount = s.CompiledPipelines,
+                    LastUrpDepthPrepassRan = s.UrpDepthPrepassRan, LastFrameSkippedHdrpDepthPrepass = s.SkippedHdrpDepthPrepass,
+                    LastFrameSsrActive = s.SsrActive, LastFrameVolumetricFogActive = s.VolumetricFogActive,
+                    LastFrameAdvancedPostFxPassCount = s.AdvancedPostFxPasses,
+                    readbackBytes = s.ReadbackBytes, openGlResources = s.OpenGlResources, openGlTransfers = s.OpenGlTransfers,
+                    heaps = s.Heaps
+                };
+                _frames.WriteLine(JsonSerializer.Serialize(row, _compact));
+                _csv.WriteLine(FormattableString.Invariant(
+                    $"{s.Phase},{s.Index},{s.SimulatedSeconds:R},{s.WallMs:R},{s.RendererCpuMs:R},{s.GpuSampleMs:R},{s.AllocatedThreadBytes},{s.WorkingSet},{s.DeviceBytes},{s.DriverLocalBytes},{_expected.Count},{s.Reported},{s.Missing},{s.CoverageId},{s.DrawCalls},{s.CompiledPipelines},{s.ReadbackBytes},{s.GlPrograms},{s.GlFbos},{s.GlVaos},{s.GlBufferReadBytes},{s.GlNativeDispatches},{s.GlCpuDispatches},{s.GlQueued},{s.GlCompleted},{s.GlSynchronousReads},{s.FrameId},{s.MaterialPrepMs:R},{s.SortBatchMs:R},{s.CullingMs:R},{s.InstancingMs:R},{s.RecordMs:R},{s.SubmitMs:R},{s.WaitMs:R},{s.PresentMs:R},{gpu?.SourceFrameId},{gpu?.SourceSubmission}"));
+            }
+        }
+
+        private sealed record TailCorrelationEntry(
+            int SamplePos, double WallMs, bool Gc0, bool Gc1, bool Gc2, long AllocatedThreadBytes,
+            bool PsoCreated, bool HeapSwitch, bool DynamicUploadCreated, double WaitMs, long UploadBytes);
+
+        private static object[] BuildTailAnalysis(List<BufferedFrameSample> allSamples)
+        {
+            var entries = new List<TailCorrelationEntry>(allSamples.Count);
+            for (int i = 0; i < allSamples.Count; i++)
+            {
+                var s = allSamples[i];
+                if (s.Phase != "sample") continue;
+                long uploadBytes = s.HasGpuSample ? s.GpuSample.UploadBytes : 0L;
+                entries.Add(new TailCorrelationEntry(
+                    i, s.WallMs, s.Gc0Delta > 0, s.Gc1Delta > 0, s.Gc2Delta > 0, s.AllocatedThreadBytes,
+                    s.PsoCreated, s.HeapSwitch, s.DynamicUploadCreated, s.WaitMs, uploadBytes));
+            }
+
+            if (entries.Count == 0) return [];
+            entries.Sort(static (a, b) => b.WallMs.CompareTo(a.WallMs));
+            (string Name, double Fraction)[] slices =
+            [
+                ("slowest50", 0.50),
+                ("slowest10", 0.10),
+                ("slowest5", 0.05),
+                ("slowest1", 0.01),
+                ("slowest0_1", 0.001)
+            ];
+            var result = new object[slices.Length];
+            for (int si = 0; si < slices.Length; si++)
+            {
+                var (name, fraction) = slices[si];
+                int take = Math.Max(1, (int)Math.Ceiling(entries.Count * fraction));
+                double sumWall = 0.0, maxWall = 0.0, totalWait = 0.0, maxWait = 0.0;
+                long sumAlloc = 0L, maxAlloc = 0L, totalUpload = 0L;
+                int cGc0 = 0, cGc1 = 0, cGc2 = 0, cPso = 0, cHeap = 0, cDyn = 0, cWait = 0, cUp = 0;
+                for (int k = 0; k < take; k++)
+                {
+                    var e = entries[k];
+                    sumWall += e.WallMs;
+                    if (e.WallMs > maxWall) maxWall = e.WallMs;
+                    sumAlloc += e.AllocatedThreadBytes;
+                    if (e.AllocatedThreadBytes > maxAlloc) maxAlloc = e.AllocatedThreadBytes;
+                    if (e.Gc0) cGc0++;
+                    if (e.Gc1) cGc1++;
+                    if (e.Gc2) cGc2++;
+                    if (e.PsoCreated) cPso++;
+                    if (e.HeapSwitch) cHeap++;
+                    if (e.DynamicUploadCreated) cDyn++;
+                    if (e.WaitMs > 0.0)
+                    {
+                        cWait++;
+                        totalWait += e.WaitMs;
+                        if (e.WaitMs > maxWait) maxWait = e.WaitMs;
+                    }
+                    if (e.UploadBytes > 0)
+                    {
+                        cUp++;
+                        totalUpload += e.UploadBytes;
+                    }
+                }
+                result[si] = new
+                {
+                    slice = name,
+                    frameCount = take,
+                    thresholdMs = entries[take - 1].WallMs,
+                    meanWallMs = sumWall / take,
+                    maxWallMs = maxWall,
+                    framesWithGc0 = cGc0,
+                    framesWithGc1 = cGc1,
+                    framesWithGc2 = cGc2,
+                    meanAllocatedThreadBytes = (double)sumAlloc / take,
+                    maxAllocatedThreadBytes = maxAlloc,
+                    framesWithPsoCreation = cPso,
+                    framesWithHeapSwitch = cHeap,
+                    framesWithDynamicUploadCreation = cDyn,
+                    framesWithWait = cWait,
+                    totalWaitMs = totalWait,
+                    maxWaitMs = maxWait,
+                    framesWithUpload = cUp,
+                    totalUploadBytes = totalUpload
+                };
+            }
+            return result;
+        }
+
         internal void Finish(ExtendedVisualPerformanceMeasurement? measurement, Exception? error)
         {
             if (_finished) return;
             _finished = true;
+            FlushBufferedOutputs();
             _csv.Flush();
             _frames.Flush();
             _contents.Flush();
+
+            List<double> wall = [], cpu = [], gpu = [];
+            List<double> prep = [], matPrep = [], sortBatch = [], culling = [], instancing = [];
+            List<double> draw = [], post = [], finalCopy = [], record = [], submit = [], wait = [], present = [], cpuCopy = [];
+            List<double> gpuDraw = [], gpuPost = [], gpuOutput = [], gpuTransfer = [], gpuWait = [];
+            for (int i = 0; i < _bufferedSamples.Count; i++)
+            {
+                var s = _bufferedSamples[i];
+                if (s.Phase != "sample") continue;
+                wall.Add(s.WallMs);
+                cpu.Add(s.RendererCpuMs);
+                if (Mode != OffscreenInstrumentationMode.Minimal)
+                {
+                    prep.Add(s.PrepMs);
+                    matPrep.Add(s.MaterialPrepMs);
+                    sortBatch.Add(s.SortBatchMs);
+                    if (s.CullingMs.HasValue) culling.Add(s.CullingMs.Value);
+                    if (s.InstancingMs.HasValue) instancing.Add(s.InstancingMs.Value);
+                    draw.Add(s.DrawMs);
+                    post.Add(s.PostMs);
+                    finalCopy.Add(s.FinalCopyMs);
+                    record.Add(s.RecordMs);
+                    submit.Add(s.SubmitMs);
+                    wait.Add(s.WaitMs);
+                    present.Add(s.PresentMs);
+                    cpuCopy.Add(s.CpuCopyMs);
+                }
+                if (s.GpuSampleMs.HasValue)
+                {
+                    gpu.Add(s.GpuSampleMs.Value);
+                    gpuDraw.Add(s.GpuSample.DrawMilliseconds);
+                    gpuPost.Add(s.GpuSample.PostProcessingMilliseconds);
+                    gpuOutput.Add(s.GpuSample.OutputMilliseconds);
+                    gpuTransfer.Add(s.GpuSample.TransferMilliseconds);
+                    gpuWait.Add(s.GpuSample.WaitMilliseconds);
+                }
+            }
+
+            double? throughputMs = (_sampleLoopStartTicks != 0 && _sampleLoopEndTicks >= _sampleLoopStartTicks)
+                ? Stopwatch.GetElapsedTime(_sampleLoopStartTicks, _sampleLoopEndTicks).TotalMilliseconds
+                : null;
+            double? throughputFps = throughputMs is > 0 && wall.Count > 0 ? wall.Count * 1000.0 / throughputMs.Value : null;
+            double? cadenceMs = throughputMs.HasValue && wall.Count > 0 ? throughputMs.Value / wall.Count : null;
+
+            bool coverageSampled = Mode != OffscreenInstrumentationMode.Minimal;
+            bool capture = EffectiveCapture;
             var routes = GraphicsRouting.Current.Executions.Snapshot();
-            bool complete = error == null && _wall.Count == Request.Frames && _issues == 0 && _incompleteFrames == 0 &&
+            bool complete = error == null && wall.Count == Request.Frames && _issues == 0 &&
+                (!coverageSampled || _incompleteFrames == 0) &&
                 _fallbacks == 0 && !routes.Any(static r => r.Rejected);
             var report = new
             {
-                schemaVersion = 1, session = _session, generatedUtc = DateTimeOffset.UtcNow,
+                schemaVersion = 2, session = _session, generatedUtc = DateTimeOffset.UtcNow,
                 request = Request, device = _device, operatingSystem = Environment.OSVersion.VersionString,
-                transport = Request.Capture ? "offscreen-readback" : "offscreen-submit",
+                transport = capture ? "offscreen-readback" : "offscreen-submit",
+                instrumentationMode = Mode,
+                coverageSampled,
                 presentationVerified = false, imageParityVerified = false,
-                gpuTimingRequested = Request.GpuTiming ?? Request.Capture,
-                status = error != null ? "failed" : complete ? "content-accounted" : "incomplete",
+                gpuTimingRequested = GpuTimingEnabled,
+                status = error != null ? "failed" : complete ? (coverageSampled ? "content-accounted" : "timing-completed") : "incomplete",
                 reference = Metadata?.ReferenceId, camera = _camera, quality = _quality,
                 loadedFiles = _loadedFiles, sceneItems = _sceneItems, preparedColorItems = _expected.Count,
                 approximateItems = _fallbacks, issues = _issues, incompleteFrames = _incompleteFrames,
@@ -446,19 +960,56 @@ public static partial class VisualPerformanceBenchmark
                     assetLoadAndSnapshotMs = _loadMs, createDeviceMs = _createMs, prepareAndUploadMs = _preparationMs,
                     firstRenderReturnedMs = _firstRenderMs, firstRgbaReadbackMs = _firstVerifiedMs,
                     firstAllReportedIdsMs = _allIdsMs,
-                    firstCompleteReadbackMs = complete && Request.Capture ? _allIdsMs : null,
-                    wallMs = FrameDistribution(_wall), rendererCpuMs = FrameDistribution(_cpu),
-                    gpuSampleMs = FrameDistribution(_gpu), missingGpuSamples = _wall.Count - _gpu.Count
+                    firstCompleteReadbackMs = complete && capture ? _allIdsMs : null,
+                    firstFrameLatencyMs = new
+                    {
+                        assetLoadMs = _loadMs,
+                        deviceCreateMs = _createMs,
+                        prepareAndUploadMs = _preparationMs,
+                        firstRecordMs = _firstRecordMs,
+                        firstSubmitMs = _firstSubmitMs,
+                        firstWaitMs = _firstWaitMs,
+                        firstRenderReturnedMs = _firstRenderMs,
+                        firstRgbaReadbackMs = _firstVerifiedMs
+                    },
+                    windowPresentLatencyMs = (object?)null,
+                    continuousThroughputMs = throughputMs,
+                    continuousThroughputFps = throughputFps,
+                    frameCadenceMs = cadenceMs,
+                    wallMs = FrameDistribution(wall), rendererCpuMs = FrameDistribution(cpu),
+                    preparationMs = FrameDistribution(prep),
+                    materialPrepMs = FrameDistribution(matPrep),
+                    sortAndBatchMs = FrameDistribution(sortBatch),
+                    cullingMs = FrameDistribution(culling),
+                    instancingMs = FrameDistribution(instancing),
+                    drawMs = FrameDistribution(draw),
+                    postProcessingMs = FrameDistribution(post),
+                    finalCopyMs = FrameDistribution(finalCopy),
+                    recordMs = FrameDistribution(record),
+                    submitMs = FrameDistribution(submit),
+                    waitMs = FrameDistribution(wait),
+                    presentMs = FrameDistribution(present),
+                    cpuCopyMs = FrameDistribution(cpuCopy),
+                    gpuSampleMs = FrameDistribution(gpu),
+                    gpuDrawMs = FrameDistribution(gpuDraw),
+                    gpuPostProcessingMs = FrameDistribution(gpuPost),
+                    gpuOutputMs = FrameDistribution(gpuOutput),
+                    gpuTransferMs = FrameDistribution(gpuTransfer),
+                    gpuWaitMs = FrameDistribution(gpuWait),
+                    gpuMatchedSamples = gpu.Count,
+                    gpuDuplicateFrameIds = _gpuDuplicateFrameIds,
+                    missingGpuSamples = wall.Count - gpu.Count
                 },
+                tailAnalysis = BuildTailAnalysis(_bufferedSamples),
                 sampledPeakWorkingSet = _peakRam, sampledPeakDeviceBytes = _peakTracked,
                 sampledPeakDriverLocalUsage = _peakDriver, snapshots = _snapshots,
                 steadyCompilations = measurement?.Core.ShaderRecompilationsSteadyState,
                 failure = error == null ? null : new
                 {
                     type = error.GetType().Name, error.Message,
-                    allocation = error is GpuMemoryAllocationException gpu ? new
+                    allocation = error is GpuMemoryAllocationException gpuErr ? new
                     {
-                        gpu.NativeErrorCode, gpu.FailureKind, gpu.RequestedBytes, gpu.RecoveryAttempted, gpu.Data
+                        gpuErr.NativeErrorCode, gpuErr.FailureKind, gpuErr.RequestedBytes, gpuErr.RecoveryAttempted, gpuErr.Data
                     } : null
                 }
             };
