@@ -321,7 +321,7 @@ internal sealed partial class ShaderPreviewRenderer
             _device.ClearBindings();
             // Sample the opaque result after SSR and planar composition. The earlier HDRP
             // pyramid predates these passes and would erase their contribution through glass.
-            var colorPyramid = EnsureSsrColorPyramid(_target, frameCtx.Width, frameCtx.Height, out int colorMipCount);
+            var colorPyramid = PopulateSharedColorPyramid(_target, frameCtx.Width, frameCtx.Height, frameCtx.FrameId, _targetColorMutationVersion, out int colorMipCount, needArray: false, callerIsSsr: false);
             var skyCube = frameCtx.HdrpSkyCube.IsValid ? frameCtx.HdrpSkyCube : frameCtx.DefaultSpecCube.Image;
             float maxSkyMip = frameCtx.HdrpSkyCube.IsValid
                 ? MathF.Max(0f, SkyboxCubemapMips - 1)
@@ -361,6 +361,7 @@ internal sealed partial class ShaderPreviewRenderer
             _device.DrawVertices(3);
             _device.ClearBindings();
             _device.CopyColor(_refractionOutputTex, _target, resolveMultisample: false);
+            MarkTargetColorMutated();
             LastFrameRefractionActive = true;
             LastFrameAdvancedPostFxPassCount++;
         }

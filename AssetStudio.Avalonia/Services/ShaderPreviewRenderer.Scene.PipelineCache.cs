@@ -26,6 +26,103 @@ internal sealed partial class ShaderPreviewRenderer
     internal sealed partial class SceneRenderer
     {
         private readonly Dictionary<GpuGraphicsPipelineHandle, ShaderExecutionRecord> _pipelineRoutes = new();
+        private readonly record struct CachedScenePipelineFailure(Type ExceptionType, string Message, int HResult);
+        private readonly Dictionary<(PipelineCacheKey Key, long Revision), CachedScenePipelineFailure> _pipelineFailureCache = new();
+        private long _pipelineFailureCacheRevision;
+        internal long PipelineFailureCacheHits { get; private set; }
+        internal long PipelineFailureCacheStores { get; private set; }
+        internal long D3D12AsyncPsoWarmupScheduled { get; private set; }
+
+        internal void InvalidatePipelineFailureCache()
+        {
+            _pipelineFailureCacheRevision++;
+            _pipelineFailureCache.Clear();
+        }
+
+        private static bool IsDeterministicScenePipelineFailure(Exception ex)
+        {
+            if (ex is OutOfMemoryException or OperationCanceledException or ObjectDisposedException or GpuMemoryAllocationException)
+                return false;
+            if (ex is InvalidDataException or NotSupportedException)
+                return true;
+            if (ex is COMException com)
+            {
+                uint code = unchecked((uint)com.HResult);
+                if (code is 0x8007000Eu or 0x887A0005u or 0x887A0006u or 0x887A0007u or 0x887A0020u)
+                    return false;
+                return code is 0x80070057u or 0x887A0001u or 0x80004001u or 0x80004005u;
+            }
+            return false;
+        }
+
+        private static Exception ReconstructScenePipelineFailure(in CachedScenePipelineFailure cached)
+        {
+            if (cached.ExceptionType == typeof(InvalidDataException))
+                return new InvalidDataException(cached.Message);
+            if (cached.ExceptionType == typeof(NotSupportedException))
+                return new NotSupportedException(cached.Message);
+            if (cached.ExceptionType == typeof(COMException))
+                return new COMException(cached.Message, cached.HResult);
+            return new InvalidOperationException(cached.Message);
+        }
+
+        private void ScheduleD3D12AsyncPsoWarmup(D3D12PreviewDevice d3d12, GpuGraphicsPipelineHandle pipeline, in PreviewGraphicsPipelineDesc desc)
+        {
+            if (_disposed || !pipeline.IsValid) return;
+            var topology = desc.Hull != null && desc.Domain != null
+                ? PreviewPrimitiveTopology.TrianglePatchList
+                : PreviewPrimitiveTopology.TriangleList;
+            bool includeStencil = _frameTargets.HasStencil || desc.State.Stencil != null;
+            int samples = desc.Multisampled ? Math.Max(1, _device.Capabilities.MaxMsaaSamples) : 1;
+
+            D3D12PreviewDevice.AttachmentKey targetKey;
+            if (desc.DepthOnly)
+            {
+                targetKey = D3D12PreviewDevice.MakeAttachmentKey(
+                    colorFormat: null,
+                    depthFormat: PreviewTextureFormat.Depth32Float,
+                    sampleCount: samples,
+                    topology: topology,
+                    includeStencil: includeStencil);
+            }
+            else if (desc.ColorTargetFormats is { Count: > 0 } explicitFormats)
+            {
+                targetKey = D3D12PreviewDevice.MakeAttachmentKey(
+                    colorFormats: explicitFormats,
+                    depthFormat: PreviewTextureFormat.Depth32Float,
+                    sampleCount: samples,
+                    topology: topology,
+                    includeStencil: includeStencil);
+            }
+            else
+            {
+                var defaultColorFormat = _frameTargets.ColorFormat;
+                targetKey = D3D12PreviewDevice.MakeAttachmentKey(
+                    colorFormat: defaultColorFormat,
+                    depthFormat: PreviewTextureFormat.Depth32Float,
+                    sampleCount: samples,
+                    topology: topology,
+                    includeStencil: includeStencil);
+            }
+
+            try
+            {
+                var warmupTask = d3d12.PrepareGraphicsPipelineAsync(pipeline, targetKey);
+                D3D12AsyncPsoWarmupScheduled++;
+                if (!warmupTask.IsCompletedSuccessfully)
+                {
+                    _ = warmupTask.ContinueWith(
+                        static t => _ = t.Exception,
+                        CancellationToken.None,
+                        System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted | System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously,
+                        System.Threading.Tasks.TaskScheduler.Default);
+                }
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException or NotSupportedException or COMException)
+            {
+                // Best-effort warm-up: draw-time resolution will report any fatal or deterministic error cleanly.
+            }
+        }
 
         internal ShaderExecutionRecord? GetMaterialRoute(int key)
         {
@@ -696,6 +793,13 @@ internal sealed partial class ShaderPreviewRenderer
                 return cached;
             }
 
+            var failureLookupKey = (key, _pipelineFailureCacheRevision);
+            if (_pipelineFailureCache.TryGetValue(failureLookupKey, out var cachedFailure))
+            {
+                PipelineFailureCacheHits++;
+                throw ReconstructScenePipelineFailure(in cachedFailure);
+            }
+
             if (!desc.DepthOnly && effectiveFragment != null && PreviewSpirv.IsModule(effectiveFragment.Bytecode))
             {
                 var outputs = PreviewSpirv.Attachments(PreviewSpirv.Resolve(effectiveFragment, ShaderPreviewProgramKind.Pixel).Interface);
@@ -703,7 +807,18 @@ internal sealed partial class ShaderPreviewRenderer
             }
             var telemetry = ShaderArtifactShareHub.Default.Telemetry;
             telemetry.RecordUiThreadCheck();
-            var pipeline = _device.CreateGraphicsPipeline(desc);
+            GpuGraphicsPipelineHandle pipeline;
+            try
+            {
+                pipeline = _device.CreateGraphicsPipeline(desc);
+            }
+            catch (Exception ex) when (IsDeterministicScenePipelineFailure(ex))
+            {
+                var ownedFailureKey = (key.ToOwned(), _pipelineFailureCacheRevision);
+                if (_pipelineFailureCache.TryAdd(ownedFailureKey, new CachedScenePipelineFailure(ex.GetType(), ex.Message, ex.HResult)))
+                    PipelineFailureCacheStores++;
+                throw;
+            }
             var request = Shaders.Preparation.DevicePipelineRoute.Graphics(GraphicsRouting.Current, _device.BackendKind, desc);
             if (request.Route.Executions.Find(_device.BackendKind, request.Program, request.Stage) is { } program)
                 _pipelineRoutes[pipeline] = program;
@@ -712,6 +827,10 @@ internal sealed partial class ShaderPreviewRenderer
             if (isDeviceLifetime)
             {
                 _deviceLifetimePipelineKeys.Add(ownedKey);
+            }
+            if (!isDeviceLifetime && _device is D3D12PreviewDevice d3d12Device)
+            {
+                ScheduleD3D12AsyncPsoWarmup(d3d12Device, pipeline, in desc);
             }
             if (_inBackgroundPrecompile > 0)
             {

@@ -795,11 +795,6 @@ internal sealed partial class ShaderPreviewRenderer
             _hiZMip0Width = 0;
             _hiZMip0Height = 0;
             _hiZMipCount = 0;
-            _hiZFullWidth = 0;
-            _hiZFullHeight = 0;
-            _hiZMip0Width = 0;
-            _hiZMip0Height = 0;
-            _hiZMipCount = 0;
 
             ReleaseBuffer(_cullInstancesBuffer);
             ReleaseBuffer(_cullBatchesBuffer);

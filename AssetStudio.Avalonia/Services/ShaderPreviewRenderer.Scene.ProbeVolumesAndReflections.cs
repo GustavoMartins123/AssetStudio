@@ -579,8 +579,7 @@ internal sealed partial class ShaderPreviewRenderer
                         }
                         finally
                         {
-                            _device.UnmapDynamicBuffer(_cbRingBuffer);
-                            _cbRingOffset = writeOffset;
+                            EndCbRingChunkMap(startOffset, writeOffset);
                         }
 
                         var bindState = default(PassBindState);
@@ -831,7 +830,6 @@ internal sealed partial class ShaderPreviewRenderer
         {
             ReleaseBuffer(_advSsrCb);
             ReleaseGraphicsPipeline(_advSsrPipeline);
-            ReleaseSsrColorPyramid();
             _advSsrCb = default;
             _advSsrPipeline = default;
             _advSsrInitialized = false;
@@ -856,6 +854,7 @@ internal sealed partial class ShaderPreviewRenderer
             {
                 colorPyramid = _hdrpColorPyramid;
                 colorMipCount = Math.Max(1, _hdrpColorPyramidMipCount);
+                LastFrameHdrpSsrSharedColorPyramid = true;
             }
             else
             {
@@ -938,6 +937,7 @@ internal sealed partial class ShaderPreviewRenderer
             _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
             _device.DrawVertices(3);
             _device.ClearBindings();
+            MarkTargetColorMutated();
             if (ssrInputs.TemporalHistoryTexture.IsValid)
             {
                 _device.CopyColor(_target, ssrInputs.TemporalHistoryTexture, resolveMultisample: false);

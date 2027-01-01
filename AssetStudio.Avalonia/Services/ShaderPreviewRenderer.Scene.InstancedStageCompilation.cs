@@ -803,7 +803,19 @@ internal sealed partial class ShaderPreviewRenderer
                 else if (scene.CameraTextures.Contains(name))
                 {
                     if (!isSrp) { analysis.Rejected = true; return null!; }
-                    var kind = !ShaderPreviewService.IsCameraDepthInput(name) ? DynamicTextureKind.CameraOpaque
+                    var hdrpKind = scene.PipelineKind == RenderPipelineKind.Hdrp
+                        ? ClassifyDynamicTexture(name, binding.Dimension, scene.PipelineKind)
+                        : DynamicTextureKind.None;
+                    var kind = hdrpKind is DynamicTextureKind.HdrpColorPyramid
+                            or DynamicTextureKind.HdrpColorPyramidArray
+                            or DynamicTextureKind.HdrpDepthPyramid
+                            or DynamicTextureKind.HdrpDepthPyramidArray
+                            or DynamicTextureKind.HdrpNormalBuffer
+                            or DynamicTextureKind.HdrpNormalBufferArray
+                            or DynamicTextureKind.HdrpMotionVectors
+                            or DynamicTextureKind.HdrpMotionVectorsArray
+                        ? hdrpKind
+                        : !ShaderPreviewService.IsCameraDepthInput(name) ? DynamicTextureKind.CameraOpaque
                         : binding.Dimension == ShaderPreviewTextureDimension.Texture2DArray ? DynamicTextureKind.CameraDepthArray
                         : DynamicTextureKind.CameraDepth;
                     compiledTextures[i] = new(binding.Slot, binding.SamplerSlot, kind, default);

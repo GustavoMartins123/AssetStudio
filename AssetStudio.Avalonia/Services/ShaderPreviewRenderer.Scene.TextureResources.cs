@@ -692,7 +692,6 @@ internal sealed partial class ShaderPreviewRenderer
             AddTextureId(ids, _prevHiZTexture);
             AddTextureId(ids, _currHiZTexture);
             AddTextureId(ids, _scratchHiZTexture);
-            AddTextureId(ids, _ssrColorPyramid);
             if (_litSsrTargets != null)
             {
                 for (int i = 0; i < _litSsrTargets.Length; i++)

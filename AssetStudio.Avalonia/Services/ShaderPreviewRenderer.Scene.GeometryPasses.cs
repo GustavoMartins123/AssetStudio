@@ -24,6 +24,9 @@ internal sealed partial class ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        private D3D12PreviewDevice.ParallelDrawPacket[] _parallelScenePackets = [];
+        private int[] _parallelSceneItemIndices = [];
+
         private void PrepareSceneVegetationAndVfxForCamera(
             SceneFrameContext frameCtx,
             IReadOnlyList<Scene3DVegetationPrototype>? vegetationPrototypes,
@@ -1120,8 +1123,7 @@ internal sealed partial class ShaderPreviewRenderer
                     }
                     finally
                     {
-                        _device.UnmapDynamicBuffer(_cbRingBuffer);
-                        _cbRingOffset = writeOffset;
+                        EndCbRingChunkMap(startOffset, writeOffset);
                     }
                 }
                 else
@@ -1231,11 +1233,61 @@ internal sealed partial class ShaderPreviewRenderer
                     continue;
                 }
 
+                D3D12PreviewDevice? parallelD3d12 = !unifiedTransparentPass
+                    && _device is D3D12PreviewDevice dxParallel
+                    && dxParallel.ParallelRecordingEnabled
+                    && chunkCount >= D3D12PreviewDevice.ParallelRecordingMinDraws
+                    && dxParallel.ComputeAdaptiveWorkerCount(chunkCount) >= 2
+                    ? dxParallel
+                    : null;
+
+                int serialRunBypassUntil = 0;
                 for (int k = 0; k < chunkCount; k++)
                 {
                     token.ThrowIfCancellationRequested();
                     byte flags = _chunkDrawFlags[k];
                     if ((flags & ChunkFlagSkipped) != 0) continue;
+
+                    if (parallelD3d12 != null
+                        && k >= serialRunBypassUntil
+                        && IsChunkItemParallelOpaqueEligible(k, span, hasBuiltInAddLights, parallelD3d12))
+                    {
+                        int runEnd = k + 1;
+                        while (runEnd < chunkCount
+                            && IsChunkItemParallelOpaqueEligible(runEnd, span, hasBuiltInAddLights, parallelD3d12))
+                        {
+                            runEnd++;
+                        }
+                        int runLength = runEnd - k;
+                        if (runLength >= D3D12PreviewDevice.ParallelRecordingMinDraws
+                            && parallelD3d12.ComputeAdaptiveWorkerCount(runLength) >= 2)
+                        {
+                            if (_deferredForwardAddScratch.Count > 0)
+                            {
+                                FlushDeferredBuiltInForwardAdd(colorTarget, span, frameCtx, addLightsForPass, ref bindState, rebindPerDrawCbSlot, token);
+                            }
+                            if (bindState.IsFallbackBound)
+                            {
+                                bindState.IsFallbackBound = false;
+                                bindState.InvalidateConstantBuffers();
+                            }
+                            DrawRealOpaqueRunParallelD3D12(
+                                parallelD3d12,
+                                colorTarget,
+                                span,
+                                k,
+                                runEnd,
+                                frameCtx,
+                                rendered,
+                                rebindPerDrawCbSlot,
+                                ref bindState,
+                                token);
+                            k = runEnd - 1;
+                            continue;
+                        }
+                        serialRunBypassUntil = runEnd;
+                    }
+
                     int firstIdx = _chunkItemIndices[k];
                     int batchCount = _chunkBatchCounts[k];
                     bool isInstanced = (flags & ChunkFlagInstanced) != 0;
@@ -1557,7 +1609,473 @@ internal sealed partial class ShaderPreviewRenderer
                 drawSeq, depthOnly, useRingSlices: false, ref unusedCursor);
         }
 
+        private bool IsChunkItemParallelOpaqueEligible(
+            int chunkIndex,
+            ReadOnlySpan<Scene3DShaderDraw> span,
+            bool hasBuiltInAddLights,
+            D3D12PreviewDevice d3d12)
+        {
+            byte flags = _chunkDrawFlags[chunkIndex];
+            if ((flags & (ChunkFlagSkipped | ChunkFlagFallback | ChunkFlagInstanced | ChunkFlagVulkanMdi)) != 0)
+            {
+                return false;
+            }
+            ref readonly var item = ref span[_chunkItemIndices[chunkIndex]];
+            var material = GetMaterialByKey(item.MaterialKey);
+            if (material.Transparent
+                || material.UsesStencil
+                || material.IsHdrpMeshDecal
+                || material.IsUrpMeshDecal
+                || material.IsHdrpDecalProjector
+                || material.IsUrpDecalProjector
+                || material.IsHdrpDistortionOnly)
+            {
+                return false;
+            }
+            if (material.Scene.PipelineKind == RenderPipelineKind.BuiltIn
+                && material.HasAnyForwardAddPass
+                && hasBuiltInAddLights)
+            {
+                return false;
+            }
+            var passes = material.Passes;
+            if (passes.Length == 0)
+            {
+                return false;
+            }
+            for (int p = 0; p < passes.Length; p++)
+            {
+                var compiledPass = passes[p];
+                var state = compiledPass.Operation.Pass.State;
+                if (state.Stencil != null || state.ZTest == ShaderPreviewDepth.Equal)
+                {
+                    return false;
+                }
+                if (compiledPass.Gpu.Pipeline.IsValid && d3d12.GraphicsPipelineHasUavs(compiledPass.Gpu.Pipeline))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static int EstimateCompiledPassViews(CompiledPass compiledPass, D3D12PreviewDevice d3d12)
+        {
+            var gpuPipe = compiledPass.Gpu.Pipeline;
+            if (gpuPipe.IsValid)
+                return Math.Max(4, d3d12.GetGraphicsPipelineViewCount(gpuPipe));
+            int stageResources = compiledPass.Vertex.Textures.Length + compiledPass.Fragment.Textures.Length
+                + compiledPass.Vertex.Buffers.Length + compiledPass.Fragment.Buffers.Length
+                + compiledPass.Vertex.StructuredBuffers.Length + compiledPass.Fragment.StructuredBuffers.Length;
+            if (compiledPass.Geometry != null)
+                stageResources += compiledPass.Geometry.Textures.Length + compiledPass.Geometry.Buffers.Length + compiledPass.Geometry.StructuredBuffers.Length;
+            if (compiledPass.Hull != null)
+                stageResources += compiledPass.Hull.Textures.Length + compiledPass.Hull.Buffers.Length + compiledPass.Hull.StructuredBuffers.Length;
+            if (compiledPass.Domain != null)
+                stageResources += compiledPass.Domain.Textures.Length + compiledPass.Domain.Buffers.Length + compiledPass.Domain.StructuredBuffers.Length;
+            return Math.Max(16, stageResources + 8);
+        }
+
+        private static int EstimateCompiledPassSamplers(CompiledPass compiledPass, D3D12PreviewDevice d3d12)
+        {
+            var gpuPipe = compiledPass.Gpu.Pipeline;
+            if (gpuPipe.IsValid)
+                return d3d12.GetGraphicsPipelineSamplerCount(gpuPipe);
+            int stageTextures = compiledPass.Vertex.Textures.Length + compiledPass.Fragment.Textures.Length;
+            if (compiledPass.Geometry != null) stageTextures += compiledPass.Geometry.Textures.Length;
+            if (compiledPass.Hull != null) stageTextures += compiledPass.Hull.Textures.Length;
+            if (compiledPass.Domain != null) stageTextures += compiledPass.Domain.Textures.Length;
+            return Math.Max(4, stageTextures);
+        }
+
+        private void DrawRealChunkItemsSerially(
+            GpuTextureHandle colorTarget,
+            Span<Scene3DShaderDraw> span,
+            int startIndex,
+            int endIndex,
+            SceneFrameContext frameCtx,
+            BitsetReadOnlySet rendered,
+            bool rebindPerDrawCbSlot,
+            ref PassBindState bindState,
+            CancellationToken token)
+        {
+            for (int k = startIndex; k < endIndex; k++)
+            {
+                token.ThrowIfCancellationRequested();
+                int firstIdx = _chunkItemIndices[k];
+                ref readonly var item = ref span[firstIdx];
+                ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
+                var material = GetMaterialByKey(item.MaterialKey);
+                int sliceCursor = _chunkFirstSlice[k];
+                long itemDrawSeq = ++_drawSeq;
+                bool drawn = false;
+                for (int passIdx = 0; passIdx < material.Passes.Length; passIdx++)
+                {
+                    var compiledPass = material.Passes[passIdx];
+                    try
+                    {
+                        DrawRealObjectCore(
+                            colorTarget,
+                            material,
+                            compiledPass,
+                            in mesh,
+                            ref _chunkMatrixCaches[k],
+                            ref bindState,
+                            frameCtx,
+                            ref _chunkDrawContexts[k],
+                            useOverlayTransparentBlend: false,
+                            rebindPerDrawCbSlot,
+                            secondaryColorTarget: default,
+                            additionalColorTargets: null,
+                            drawSeq: itemDrawSeq,
+                            depthOnly: false,
+                            useRingSlices: true,
+                            ref sliceCursor);
+                        drawn = true;
+                    }
+                    catch (Exception ex) when (IsRecoverablePassException(ex))
+                    {
+                        bindState = default;
+                        bindState.LastLightmapIndex = int.MinValue;
+                        bindState.LastFallbackMaterialKey = int.MinValue;
+                        if (_warnedPassErrors.Add((item.MaterialKey, compiledPass.Operation.Pass.PassName)))
+                        {
+                            Logger.Warning($"Scene shader pass '{compiledPass.Operation.Pass.PassName}' was skipped: {ex.Message}");
+                        }
+                    }
+                }
+                if (drawn)
+                {
+                    rendered.Add(item.ItemIndex);
+                }
+            }
+        }
+
+        private void DrawRealOpaqueRunParallelD3D12(
+            D3D12PreviewDevice d3d12,
+            GpuTextureHandle colorTarget,
+            Span<Scene3DShaderDraw> span,
+            int runStart,
+            int runEnd,
+            SceneFrameContext frameCtx,
+            BitsetReadOnlySet rendered,
+            bool rebindPerDrawCbSlot,
+            ref PassBindState bindState,
+            CancellationToken token)
+        {
+            int subStart = runStart;
+            while (subStart < runEnd)
+            {
+                token.ThrowIfCancellationRequested();
+                int remainingItems = runEnd - subStart;
+                if (remainingItems < D3D12PreviewDevice.ParallelRecordingMinDraws
+                    || d3d12.ComputeAdaptiveWorkerCount(remainingItems) < 2)
+                {
+                    DrawRealChunkItemsSerially(colorTarget, span, subStart, runEnd, frameCtx, rendered, rebindPerDrawCbSlot, ref bindState, token);
+                    return;
+                }
+
+                int viewBudget = d3d12.MaxTransientViewsPerParallelBatch;
+                int subEnd = subStart;
+                int estimatedPackets = 0;
+                int estimatedViews = 0;
+                int estimatedSamplers = 0;
+                while (subEnd < runEnd)
+                {
+                    var mat = GetMaterialByKey(span[_chunkItemIndices[subEnd]].MaterialKey);
+                    int itemViews = 0;
+                    int itemSamplers = 0;
+                    for (int p = 0; p < mat.Passes.Length; p++)
+                    {
+                        itemViews += EstimateCompiledPassViews(mat.Passes[p], d3d12);
+                        itemSamplers += EstimateCompiledPassSamplers(mat.Passes[p], d3d12);
+                    }
+                    if (subEnd > subStart && estimatedViews + itemViews > viewBudget)
+                    {
+                        break;
+                    }
+                    if (itemViews > viewBudget)
+                    {
+                        break;
+                    }
+                    estimatedPackets += mat.Passes.Length;
+                    estimatedViews += itemViews;
+                    estimatedSamplers += itemSamplers;
+                    subEnd++;
+                }
+
+                int subLength = subEnd - subStart;
+                if (subLength < D3D12PreviewDevice.ParallelRecordingMinDraws
+                    || estimatedPackets <= 0
+                    || d3d12.ComputeAdaptiveWorkerCount(subLength) < 2)
+                {
+                    int serialEnd = Math.Max(subStart + 1, subEnd);
+                    DrawRealChunkItemsSerially(colorTarget, span, subStart, serialEnd, frameCtx, rendered, rebindPerDrawCbSlot, ref bindState, token);
+                    subStart = serialEnd;
+                    continue;
+                }
+
+                if (_parallelScenePackets.Length < estimatedPackets)
+                {
+                    int next = _parallelScenePackets.Length == 0 ? Math.Max(128, estimatedPackets) : _parallelScenePackets.Length;
+                    while (next < estimatedPackets) next = checked(next * 2);
+                    _parallelScenePackets = new D3D12PreviewDevice.ParallelDrawPacket[next];
+                }
+                if (_parallelSceneItemIndices.Length < subLength)
+                {
+                    int next = _parallelSceneItemIndices.Length == 0 ? Math.Max(128, subLength) : _parallelSceneItemIndices.Length;
+                    while (next < subLength) next = checked(next * 2);
+                    _parallelSceneItemIndices = new int[next];
+                }
+
+                bindState = default;
+                bindState.LastLightmapIndex = int.MinValue;
+                bindState.LastFallbackMaterialKey = int.MinValue;
+
+                d3d12.BeginParallelPacketCapture(
+                    estimatedPacketCount: 1,
+                    estimatedViewsPerPacket: Math.Max(1, estimatedViews),
+                    estimatedSamplers: Math.Max(16, estimatedSamplers));
+                int packetCount = 0;
+                int renderedCount = 0;
+                int nextSubStart = subEnd;
+                try
+                {
+                    for (int k = subStart; k < subEnd; k++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        int firstIdx = _chunkItemIndices[k];
+                        ref readonly var item = ref span[firstIdx];
+                        ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
+                        var material = GetMaterialByKey(item.MaterialKey);
+                        int sliceCursor = _chunkFirstSlice[k];
+                        long itemDrawSeq = ++_drawSeq;
+                        bool itemCaptured = false;
+                        bool brokeForSerialFallback = false;
+
+                        for (int passIdx = 0; passIdx < material.Passes.Length; passIdx++)
+                        {
+                            var compiledPass = material.Passes[passIdx];
+                            int passSliceStart = sliceCursor;
+                            GpuGraphicsPipelineHandle pipeline;
+                            try
+                            {
+                                pipeline = PrepareRealObjectStateCore(
+                                    colorTarget,
+                                    material,
+                                    compiledPass,
+                                    in mesh,
+                                    ref _chunkMatrixCaches[k],
+                                    ref bindState,
+                                    frameCtx,
+                                    ref _chunkDrawContexts[k],
+                                    useOverlayTransparentBlend: false,
+                                    rebindPerDrawCbSlot,
+                                    secondaryColorTarget: default,
+                                    additionalColorTargets: null,
+                                    drawSeq: itemDrawSeq,
+                                    depthOnly: false,
+                                    useRingSlices: true,
+                                    ref sliceCursor);
+                            }
+                            catch (Exception ex) when (IsRecoverablePassException(ex))
+                            {
+                                bindState = default;
+                                bindState.LastLightmapIndex = int.MinValue;
+                                bindState.LastFallbackMaterialKey = int.MinValue;
+                                if (_warnedPassErrors.Add((item.MaterialKey, compiledPass.Operation.Pass.PassName)))
+                                {
+                                    Logger.Warning($"Scene shader pass '{compiledPass.Operation.Pass.PassName}' was skipped: {ex.Message}");
+                                }
+                                continue;
+                            }
+
+                            int requiredViews = d3d12.GetGraphicsPipelineViewCount(pipeline);
+                            int requiredSamplers = d3d12.GetGraphicsPipelineSamplerCount(pipeline);
+                            bool ineligibleBeforeCapture = d3d12.GraphicsPipelineHasUavs(pipeline)
+                                || !d3d12.HasParallelCaptureHeadroomForViews(requiredViews)
+                                || !d3d12.HasParallelCaptureHeadroomForSamplers(requiredSamplers);
+                            if (ineligibleBeforeCapture)
+                            {
+                                if (packetCount > 0)
+                                {
+                                    d3d12.RecordDrawPacketsParallel(_parallelScenePackets.AsSpan(0, packetCount), cancellationToken: token);
+                                    LastFrameDrawCallCount += packetCount;
+                                    for (int r = 0; r < renderedCount; r++)
+                                    {
+                                        rendered.Add(_parallelSceneItemIndices[r]);
+                                    }
+                                    packetCount = 0;
+                                    renderedCount = 0;
+                                }
+                                else
+                                {
+                                    d3d12.AbortParallelPacketCapture();
+                                }
+
+                                bindState = default;
+                                bindState.LastLightmapIndex = int.MinValue;
+                                bindState.LastFallbackMaterialKey = int.MinValue;
+                                int fallbackCursor = passSliceStart;
+                                bool fallbackDrawn = itemCaptured;
+                                for (int remPass = passIdx; remPass < material.Passes.Length; remPass++)
+                                {
+                                    var remCompiled = material.Passes[remPass];
+                                    try
+                                    {
+                                        DrawRealObjectCore(
+                                            colorTarget,
+                                            material,
+                                            remCompiled,
+                                            in mesh,
+                                            ref _chunkMatrixCaches[k],
+                                            ref bindState,
+                                            frameCtx,
+                                            ref _chunkDrawContexts[k],
+                                            useOverlayTransparentBlend: false,
+                                            rebindPerDrawCbSlot,
+                                            secondaryColorTarget: default,
+                                            additionalColorTargets: null,
+                                            drawSeq: itemDrawSeq,
+                                            depthOnly: false,
+                                            useRingSlices: true,
+                                            ref fallbackCursor);
+                                        fallbackDrawn = true;
+                                    }
+                                    catch (Exception ex) when (IsRecoverablePassException(ex))
+                                    {
+                                        bindState = default;
+                                        bindState.LastLightmapIndex = int.MinValue;
+                                        bindState.LastFallbackMaterialKey = int.MinValue;
+                                        if (_warnedPassErrors.Add((item.MaterialKey, remCompiled.Operation.Pass.PassName)))
+                                        {
+                                            Logger.Warning($"Scene shader pass '{remCompiled.Operation.Pass.PassName}' was skipped: {ex.Message}");
+                                        }
+                                    }
+                                }
+                                if (fallbackDrawn)
+                                {
+                                    rendered.Add(item.ItemIndex);
+                                }
+                                nextSubStart = k + 1;
+                                brokeForSerialFallback = true;
+                                break;
+                            }
+
+                            D3D12PreviewDevice.ParallelDrawPacket pkt;
+                            try
+                            {
+                                pkt = d3d12.CaptureCurrentDrawPacket(
+                                    indexed: true,
+                                    count: mesh.Count,
+                                    instanceCount: 1,
+                                    startIndex: ResolveDrawStartIndex(in mesh));
+                            }
+                            catch (Exception ex) when (IsRecoverablePassException(ex))
+                            {
+                                // Parallel capture could not accommodate a mid-batch state/heap transition;
+                                // abort the unsubmitted capture cleanly and replay [subStart..k] serially with zero dropped draws.
+                                d3d12.AbortParallelPacketCapture();
+                                packetCount = 0;
+                                renderedCount = 0;
+                                bindState = default;
+                                bindState.LastLightmapIndex = int.MinValue;
+                                bindState.LastFallbackMaterialKey = int.MinValue;
+                                DrawRealChunkItemsSerially(colorTarget, span, subStart, k + 1, frameCtx, rendered, rebindPerDrawCbSlot, ref bindState, token);
+                                nextSubStart = k + 1;
+                                brokeForSerialFallback = true;
+                                break;
+                            }
+
+                            if (packetCount >= _parallelScenePackets.Length)
+                            {
+                                Array.Resize(ref _parallelScenePackets, checked(_parallelScenePackets.Length * 2));
+                            }
+                            _parallelScenePackets[packetCount++] = pkt;
+                            itemCaptured = true;
+                        }
+
+                        if (brokeForSerialFallback)
+                        {
+                            break;
+                        }
+                        if (itemCaptured)
+                        {
+                            _parallelSceneItemIndices[renderedCount++] = item.ItemIndex;
+                        }
+                    }
+
+                    if (packetCount > 0)
+                    {
+                        d3d12.RecordDrawPacketsParallel(_parallelScenePackets.AsSpan(0, packetCount), cancellationToken: token);
+                        LastFrameDrawCallCount += packetCount;
+                        for (int r = 0; r < renderedCount; r++)
+                        {
+                            rendered.Add(_parallelSceneItemIndices[r]);
+                        }
+                    }
+                    else
+                    {
+                        d3d12.AbortParallelPacketCapture();
+                    }
+                }
+                catch
+                {
+                    d3d12.AbortParallelPacketCapture();
+                    throw;
+                }
+                finally
+                {
+                    bindState = default;
+                    bindState.LastLightmapIndex = int.MinValue;
+                    bindState.LastFallbackMaterialKey = int.MinValue;
+                }
+
+                subStart = nextSubStart;
+            }
+        }
+
         private void DrawRealObjectCore(
+            GpuTextureHandle colorTarget,
+            SceneMaterial material,
+            CompiledPass compiledPass,
+            in SceneMesh mesh,
+            ref DrawMatrixCache matrixCache,
+            ref PassBindState bindState,
+            SceneFrameContext frameCtx,
+            ref DrawContext drawCtx,
+            bool useOverlayTransparentBlend,
+            bool rebindPerDrawCbSlot,
+            GpuTextureHandle secondaryColorTarget,
+            IReadOnlyList<GpuTextureHandle>? additionalColorTargets,
+            long drawSeq,
+            bool depthOnly,
+            bool useRingSlices,
+            ref int ringSliceCursor)
+        {
+            _ = PrepareRealObjectStateCore(
+                colorTarget,
+                material,
+                compiledPass,
+                in mesh,
+                ref matrixCache,
+                ref bindState,
+                frameCtx,
+                ref drawCtx,
+                useOverlayTransparentBlend,
+                rebindPerDrawCbSlot,
+                secondaryColorTarget,
+                additionalColorTargets,
+                drawSeq,
+                depthOnly,
+                useRingSlices,
+                ref ringSliceCursor);
+
+            _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
+            LastFrameDrawCallCount++;
+        }
+
+        private GpuGraphicsPipelineHandle PrepareRealObjectStateCore(
             GpuTextureHandle colorTarget,
             SceneMaterial material,
             CompiledPass compiledPass,
@@ -1731,8 +2249,7 @@ internal sealed partial class ShaderPreviewRenderer
                 }
             }
 
-            _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
-            LastFrameDrawCallCount++;
+            return pipeline;
         }
 
         private void CopyCameraDepth(CameraDepthViews views)

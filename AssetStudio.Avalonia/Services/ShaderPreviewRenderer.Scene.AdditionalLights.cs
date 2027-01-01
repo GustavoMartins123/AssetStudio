@@ -112,8 +112,22 @@ internal sealed partial class ShaderPreviewRenderer
             return true;
         }
 
+        private long _dynamicForwardPlusUploadedGeneration = -1;
+        private PackedUrpAdditionalLights? _dynamicForwardPlusUploadedPacked;
+        private long _dynamicForwardPlus4UploadedGeneration = -1;
+        private PackedUrpAdditionalLights? _dynamicForwardPlus4UploadedPacked;
+        internal int LastFrameDynamicAdditionalLightsUploadCount { get; private set; }
+        internal int LastFrameForwardPlusUploadCount { get; private set; }
+
         private void UploadForwardPlusStructuredBuffers(PackedUrpAdditionalLights packed)
         {
+            if (_dynamicForwardPlusZBinSb.IsValid
+                && _dynamicForwardPlusTileSb.IsValid
+                && _dynamicForwardPlusUploadedGeneration == _packedAdditionalGeneration
+                && ReferenceEquals(_dynamicForwardPlusUploadedPacked, packed))
+            {
+                return;
+            }
             UploadOrResizeMutableStructuredBuffer(
                 ref _dynamicForwardPlusZBinSb,
                 ref _dynamicForwardPlusZBinSbByteLen,
@@ -124,6 +138,33 @@ internal sealed partial class ShaderPreviewRenderer
                 ref _dynamicForwardPlusTileSbByteLen,
                 packed.TileBufferBytes,
                 stride: 16);
+            _dynamicForwardPlusUploadedGeneration = _packedAdditionalGeneration;
+            _dynamicForwardPlusUploadedPacked = packed;
+            LastFrameForwardPlusUploadCount++;
+        }
+
+        private void UploadForwardPlusStructuredBuffers4(PackedUrpAdditionalLights packed)
+        {
+            if (_dynamicForwardPlusZBinSb4.IsValid
+                && _dynamicForwardPlusTileSb4.IsValid
+                && _dynamicForwardPlus4UploadedGeneration == _packedAdditionalGeneration
+                && ReferenceEquals(_dynamicForwardPlus4UploadedPacked, packed))
+            {
+                return;
+            }
+            UploadOrResizeMutableStructuredBuffer(
+                ref _dynamicForwardPlusZBinSb4,
+                ref _dynamicForwardPlusZBinSb4ByteLen,
+                packed.ZBinBufferBytes,
+                stride: 4);
+            UploadOrResizeMutableStructuredBuffer(
+                ref _dynamicForwardPlusTileSb4,
+                ref _dynamicForwardPlusTileSb4ByteLen,
+                packed.TileBufferBytes,
+                stride: 4);
+            _dynamicForwardPlus4UploadedGeneration = _packedAdditionalGeneration;
+            _dynamicForwardPlus4UploadedPacked = packed;
+            LastFrameForwardPlusUploadCount++;
         }
 
         private GpuBufferHandle GetOrUpdateDynamicAdditionalLightsBuffer(SceneFrameContext frameCtx, int declaredStride, bool isLinear = true)
@@ -138,12 +179,16 @@ internal sealed partial class ShaderPreviewRenderer
                 _dynamicAdditionalLightsByStride.Add(key, entry);
             }
 
-            if (entry.LastUpdatedFrameId != frameCtx.FrameId || !entry.Handle.IsValid)
+            var packed = GetPackedAdditionalLights(frameCtx, isLinear);
+            if (!entry.Handle.IsValid
+                || entry.LastUpdatedGeneration != _packedAdditionalGeneration
+                || !ReferenceEquals(entry.LastUpdatedPacked, packed))
             {
-                var packed = GetPackedAdditionalLights(frameCtx, isLinear);
                 byte[] data = packed.GetStructuredBufferBytesForStride(stride);
                 UploadOrResizeMutableStructuredBuffer(ref entry.Handle, ref entry.ByteLen, data, stride);
-                entry.LastUpdatedFrameId = frameCtx.FrameId;
+                entry.LastUpdatedGeneration = _packedAdditionalGeneration;
+                entry.LastUpdatedPacked = packed;
+                LastFrameDynamicAdditionalLightsUploadCount++;
             }
 
             return entry.Handle;
@@ -298,6 +343,10 @@ internal sealed partial class ShaderPreviewRenderer
                     _dynamicForwardPlusTileSb = default;
                     _dynamicForwardPlusTileSbByteLen = 0;
                 }
+                _dynamicForwardPlusUploadedGeneration = -1;
+                _dynamicForwardPlusUploadedPacked = null;
+                _dynamicForwardPlus4UploadedGeneration = -1;
+                _dynamicForwardPlus4UploadedPacked = null;
             }
 
             return new GpuMemoryTrimResult(reclaimedBytes, releasedCount, ReclaimedSlabs: 0, DrainedRetiredResources: 0, TrimmedDriverMemory: false);

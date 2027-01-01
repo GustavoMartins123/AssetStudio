@@ -363,7 +363,8 @@ internal sealed partial class ShaderPreviewRenderer
                 }
                 ReportStructuredStrideMismatch(in sb, $"{HdrpRenderPipelineProvider.DirectionalLightDataStride}/{HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp17}");
             }
-            if (sb.DynamicKind == DynamicStructuredKind.HdrpDirectionalShadowData && _hdrpDirectionalShadowDataBuffer.IsValid)
+            if (sb.DynamicKind == DynamicStructuredKind.HdrpDirectionalShadowData
+                && (_hdrpDirectionalShadowDataBuffer.IsValid || _hdrpDirectionalShadowDataBuffer104.IsValid))
             {
                 if (sb.DeclaredStride is 0 or HdrpRenderPipelineProvider.DirectionalShadowDataStride or HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14)
                 {
@@ -371,7 +372,8 @@ internal sealed partial class ShaderPreviewRenderer
                 }
                 ReportStructuredStrideMismatch(in sb, $"{HdrpRenderPipelineProvider.DirectionalShadowDataStride}/{HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14}");
             }
-            if (sb.DynamicKind == DynamicStructuredKind.HdrpShadowDatas && _hdrpShadowDatasBuffer.IsValid)
+            if (sb.DynamicKind == DynamicStructuredKind.HdrpShadowDatas
+                && (_hdrpShadowDatasBuffer.IsValid || _hdrpShadowDatasBuffer240.IsValid))
             {
                 if (sb.DeclaredStride is 0 or HdrpRenderPipelineProvider.HdShadowDataStride or HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17)
                 {
@@ -649,39 +651,48 @@ internal sealed partial class ShaderPreviewRenderer
                 case DynamicTextureKind.HdrpColorPyramid:
                     return frameCtx.HdrpColorPyramidReady && _hdrpColorPyramid.IsValid
                         ? new(_hdrpColorPyramid, EnsureLinearClampSampler())
-                        : _opaqueCopy.Image.IsValid ? _opaqueCopy : tex.StaticTexture;
+                        : _opaqueCopy.Image.IsValid ? _opaqueCopy
+                        : tex.StaticTexture.Image.IsValid ? tex.StaticTexture
+                        : new(EnsureHdrpWhite2D(), EnsureLinearClampSampler());
                 case DynamicTextureKind.HdrpColorPyramidArray:
                     return frameCtx.HdrpColorPyramidReady && _hdrpColorPyramidArray.IsValid
                         ? new(_hdrpColorPyramidArray, EnsureLinearClampSampler())
-                        : tex.StaticTexture;
+                        : tex.StaticTexture.Image.IsValid ? tex.StaticTexture
+                        : new(EnsureHdrpFallback2DArray(), EnsureLinearClampSampler());
                 case DynamicTextureKind.HdrpDepthPyramid:
                     return frameCtx.HdrpDepthPyramidReady && _hdrpDepthPyramid.IsValid
                         ? new(_hdrpDepthPyramid, GetDepthCopyOrPointClampSampler())
                         : _depthCopy.Image.IsValid
                             ? new(_depthCopy.Image, GetDepthCopyOrPointClampSampler())
-                            : tex.StaticTexture;
+                            : tex.StaticTexture.Image.IsValid ? tex.StaticTexture
+                            : new(EnsureHdrpWhite2D(), GetDepthCopyOrPointClampSampler());
                 case DynamicTextureKind.HdrpDepthPyramidArray:
                     return frameCtx.HdrpDepthPyramidReady && _hdrpDepthPyramidArray.IsValid
                         ? new(_hdrpDepthPyramidArray, GetDepthCopyOrPointClampSampler())
                         : _depthArrayCopy.IsValid
                             ? new(_depthArrayCopy, GetDepthCopyOrPointClampSampler())
-                            : tex.StaticTexture;
+                            : tex.StaticTexture.Image.IsValid ? tex.StaticTexture
+                            : new(EnsureHdrpFallback2DArray(), GetDepthCopyOrPointClampSampler());
                 case DynamicTextureKind.HdrpNormalBuffer:
                     return frameCtx.HdrpNormalBufferReady && _hdrpNormalBuffer.IsValid
                         ? new(_hdrpNormalBuffer, EnsureLinearClampSampler())
-                        : tex.StaticTexture;
+                        : tex.StaticTexture.Image.IsValid ? tex.StaticTexture
+                        : new(EnsureHdrpWhite2D(), EnsureLinearClampSampler());
                 case DynamicTextureKind.HdrpNormalBufferArray:
                     return frameCtx.HdrpNormalBufferReady && _hdrpNormalBufferArray.IsValid
                         ? new(_hdrpNormalBufferArray, EnsureLinearClampSampler())
-                        : tex.StaticTexture;
+                        : tex.StaticTexture.Image.IsValid ? tex.StaticTexture
+                        : new(EnsureHdrpFallback2DArray(), EnsureLinearClampSampler());
                 case DynamicTextureKind.HdrpMotionVectors:
                     return frameCtx.HdrpMotionVectorsReady && _hdrpMotionVectorsTexture.IsValid
                         ? new(_hdrpMotionVectorsTexture, EnsureLinearClampSampler())
-                        : tex.StaticTexture;
+                        : tex.StaticTexture.Image.IsValid ? tex.StaticTexture
+                        : new(EnsureHdrpWhite2D(), EnsureLinearClampSampler());
                 case DynamicTextureKind.HdrpMotionVectorsArray:
                     return frameCtx.HdrpMotionVectorsReady && _hdrpMotionVectorsArray.IsValid
                         ? new(_hdrpMotionVectorsArray, EnsureLinearClampSampler())
-                        : tex.StaticTexture;
+                        : tex.StaticTexture.Image.IsValid ? tex.StaticTexture
+                        : new(EnsureHdrpFallback2DArray(), EnsureLinearClampSampler());
                 default:
                     return tex.StaticTexture;
             }

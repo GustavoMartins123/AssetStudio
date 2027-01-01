@@ -173,6 +173,7 @@ internal sealed partial class ShaderPreviewRenderer
                 dynamicIndices.Clear();
                 ulong staticHash = 14695981039346656037UL;
                 ulong dynamicHash = 14695981039346656037UL;
+                bool cascadeDynamicTimeAnimated = false;
                 for (int k = 0; k < culledIndices.Count; k++)
                 {
                     int idx = culledIndices[k];
@@ -181,6 +182,7 @@ internal sealed partial class ShaderPreviewRenderer
                     {
                         dynamicIndices.Add(idx);
                         dynamicHash = (dynamicHash ^ h) * fnvPrime;
+                        cascadeDynamicTimeAnimated |= _hdrpCasterBoundsScratch[idx].IsTimeAnimated;
                     }
                     else
                     {
@@ -190,6 +192,7 @@ internal sealed partial class ShaderPreviewRenderer
                 }
                 _hdrpCascadeStaticHashScratch[c] = staticHash;
                 _hdrpCascadeDynamicHashScratch[c] = dynamicHash;
+                _hdrpCascadeDynamicTimeAnimatedScratch[c] = cascadeDynamicTimeAnimated;
                 if (dynamicIndices.Count > 0 || hasWalkCaster)
                 {
                     anyCascadeHasDynamic = true;
@@ -231,7 +234,8 @@ internal sealed partial class ShaderPreviewRenderer
                 bool dynUnchanged = (dynamicIndices.Count == 0 && cached.DynamicCasterCount == 0)
                     || (cached.DynamicCasterCount == dynamicIndices.Count
                         && cached.DynamicCastersHash == dynamicHash
-                        && cached.LastTime == frameCtx.Time);
+                        && ((!cascadeDynamicTimeAnimated && !cached.DynamicHasTimeAnimated)
+                            || cached.LastTime == frameCtx.Time));
 
                 if (staticHit && dynUnchanged && walkUnchanged)
                 {
@@ -442,6 +446,7 @@ internal sealed partial class ShaderPreviewRenderer
                             StaticCasterCount = _hdrpCascadeStaticIndices[c].Count,
                             DynamicCastersHash = _hdrpCascadeDynamicHashScratch[c],
                             DynamicCasterCount = _hdrpCascadeDynamicIndices[c].Count,
+                            DynamicHasTimeAnimated = _hdrpCascadeDynamicTimeAnimatedScratch[c],
                             HasStaticBackup = useStaticBackup,
                             ContainsWalkAvatar = hasWalkCaster,
                             WalkAvatarKey = _hdrpCascadeWalkKeyScratch[c],
@@ -611,6 +616,7 @@ internal sealed partial class ShaderPreviewRenderer
                     dynamicList.Clear();
                     ulong staticHash = 14695981039346656037UL;
                     ulong dynamicHash = 14695981039346656037UL;
+                    bool faceDynamicTimeAnimated = false;
 
                     var sphereSpan = CollectionsMarshal.AsSpan(sphereList);
                     for (int sIdx = 0; sIdx < sphereSpan.Length; sIdx++)
@@ -630,6 +636,7 @@ internal sealed partial class ShaderPreviewRenderer
                         {
                             dynamicList.Add(c);
                             dynamicHash = (dynamicHash ^ itemHash) * fnvPrime;
+                            faceDynamicTimeAnimated |= b.IsTimeAnimated;
                         }
                         else
                         {
@@ -652,6 +659,7 @@ internal sealed partial class ShaderPreviewRenderer
                     _hdrpPunctualFaceYAxes[flatIdx] = yAxis;
                     _hdrpPunctualFaceZAxes[flatIdx] = zAxis;
                     _hdrpPunctualTileHasDynamic[flatIdx] = dynamicList.Count > 0 || faceWalk;
+                    _hdrpPunctualTileDynamicTimeAnimated[flatIdx] = faceDynamicTimeAnimated;
                     if (_hdrpPunctualTileHasDynamic[flatIdx])
                     {
                         anyTileHasDynamic = true;
@@ -686,7 +694,8 @@ internal sealed partial class ShaderPreviewRenderer
                         bool dynUnchanged = (dynamicList.Count == 0 && slot.DynamicCasterCount == 0)
                             || (slot.DynamicCasterCount == dynamicList.Count
                                 && slot.DynamicCasterHash == dynamicHash
-                                && slot.LastTime == frameCtx.Time);
+                                && ((!faceDynamicTimeAnimated && !slot.DynamicHasTimeAnimated)
+                                    || slot.LastTime == frameCtx.Time));
                         bool walkUnchanged = faceWalk
                             ? (slot.ContainsWalkAvatar && slot.WalkAvatarKey == walkKey)
                             : !slot.ContainsWalkAvatar;
@@ -694,6 +703,7 @@ internal sealed partial class ShaderPreviewRenderer
                         {
                             _hdrpPunctualTileCacheHit[flatIdx] = true;
                             _hdrpPunctualTileNeedsStatic[flatIdx] = false;
+                            LastFrameHdrpPunctualTileCacheHits++;
                         }
                         else if (_hdrpPunctualStaticMapValid && slot.HasStaticBackup)
                         {
@@ -781,6 +791,7 @@ internal sealed partial class ShaderPreviewRenderer
                         int vpX = (tileIdx % gridDim) * tileSize;
                         int vpY = (tileIdx / gridDim) * tileSize;
                         ClearHdrpShadowAtlasTile(staticTarget, vpX, vpY, tileSize);
+                        LastFrameHdrpPunctualStaticRedraws++;
 
                         if (_hdrpPunctualFaceStaticIndices[flatIdx].Count > 0)
                         {
@@ -805,14 +816,27 @@ internal sealed partial class ShaderPreviewRenderer
 
                 if (useStaticBackup)
                 {
-                    // The whole atlas is copied, including tiles of lights outside this frame.
+                    // Restoring the full static backup overwrites active and off-screen tiles alike:
+                    // invalidate off-screen slots lacking a static backup, but preserve valid off-screen
+                    // static backups by clearing only their wiped dynamic overlay state.
                     for (int s = 0; s < slotCap; s++)
                     {
                         ref var slot = ref _hdrpPunctualTileSlots[s];
-                        if (slot.LastUsedFrameId != frameCtx.FrameId
-                            && (!slot.HasStaticBackup || slot.DynamicCasterCount != 0 || slot.ContainsWalkAvatar))
+                        if (!slot.Valid || slot.LastUsedFrameId == frameCtx.FrameId)
+                        {
+                            continue;
+                        }
+                        if (!slot.HasStaticBackup)
                         {
                             slot.Valid = false;
+                        }
+                        else if (slot.DynamicCasterCount != 0 || slot.ContainsWalkAvatar)
+                        {
+                            slot.DynamicCasterCount = 0;
+                            slot.DynamicCasterHash = 0UL;
+                            slot.DynamicHasTimeAnimated = false;
+                            slot.ContainsWalkAvatar = false;
+                            slot.WalkAvatarKey = 0UL;
                         }
                     }
                     _device.CopySubresource(_hdrpStaticPunctualShadowAtlas, 0, 0, _hdrpPunctualShadowAtlas, 0, 0);
@@ -892,6 +916,7 @@ internal sealed partial class ShaderPreviewRenderer
                                 StaticCasterCount = _hdrpPunctualFaceStaticIndices[flatIdx].Count,
                                 DynamicCasterHash = _hdrpPunctualFaceDynamicHashes[flatIdx],
                                 DynamicCasterCount = _hdrpPunctualFaceDynamicIndices[flatIdx].Count,
+                                DynamicHasTimeAnimated = _hdrpPunctualTileDynamicTimeAnimated[flatIdx],
                                 HasStaticBackup = useStaticBackup,
                                 ContainsWalkAvatar = _hdrpPunctualFaceWalkKeys[flatIdx] != 0UL,
                                 WalkAvatarKey = _hdrpPunctualFaceWalkKeys[flatIdx],

@@ -231,6 +231,24 @@ internal sealed partial class ShaderPreviewRenderer
                         remaining = Math.Max(0L, targetBytes - reclaimedBytes);
                     }
 
+                    if (remaining > 0L && _subsurfaceTargets != null)
+                    {
+                        long sssBytes = (long)_subsurfaceWidth * _subsurfaceHeight * 12L;
+                        ReleaseSubsurfaceTargets();
+                        reclaimedBytes = SaturatingAddLong(reclaimedBytes, sssBytes);
+                        evictedCount++;
+                        remaining = Math.Max(0L, targetBytes - reclaimedBytes);
+                    }
+
+                    if (remaining > 0L && _highlightMask.IsValid)
+                    {
+                        long hlBytes = (long)_highlightWidth * _highlightHeight * 4L;
+                        ReleaseHighlightPlusResources();
+                        reclaimedBytes = SaturatingAddLong(reclaimedBytes, hlBytes);
+                        evictedCount++;
+                        remaining = Math.Max(0L, targetBytes - reclaimedBytes);
+                    }
+
                     if (remaining > 0L && (_planarReflColor.IsValid || _planarReflDepth.IsValid || _planarGbuffer0.IsValid || _planarGammaTarget.IsValid))
                     {
                         long planarBytes = EstimatePlanarReflectionTargetBytes();
@@ -776,6 +794,11 @@ internal sealed partial class ShaderPreviewRenderer
                 _cachedAdditionalLightsClusterAtlas = null;
                 _cachedPackedAdditionalLinear = null;
                 _cachedPackedAdditionalGamma = null;
+                _packedAdditionalGeneration++;
+                _dynamicForwardPlusUploadedGeneration = -1;
+                _dynamicForwardPlusUploadedPacked = null;
+                _dynamicForwardPlus4UploadedGeneration = -1;
+                _dynamicForwardPlus4UploadedPacked = null;
 
                 _advancedPostFxStack = null;
                 _advancedPostFxOverride = null;
@@ -1039,6 +1062,11 @@ internal sealed partial class ShaderPreviewRenderer
                 _cachedAdditionalLightsClusterAtlas = null;
                 _cachedPackedAdditionalLinear = null;
                 _cachedPackedAdditionalGamma = null;
+                _packedAdditionalGeneration++;
+                _dynamicForwardPlusUploadedGeneration = -1;
+                _dynamicForwardPlusUploadedPacked = null;
+                _dynamicForwardPlus4UploadedGeneration = -1;
+                _dynamicForwardPlus4UploadedPacked = null;
                 _namedStructuredBuffers.Clear();
                 _defaultStructuredBuffers.Clear();
                 _decalTargets.Clear();

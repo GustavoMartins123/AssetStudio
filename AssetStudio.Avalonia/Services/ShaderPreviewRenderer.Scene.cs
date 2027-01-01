@@ -170,7 +170,198 @@ internal sealed partial class ShaderPreviewRenderer
         internal double LastFramePresentMilliseconds { get; private set; }
         internal double LastFrameCpuCopyMilliseconds { get; private set; }
         internal double LastFrameSynchronousReadMilliseconds { get; private set; }
+        internal double LastFrameCullAndPackMilliseconds { get; private set; }
+        internal double LastFrameBufferUploadMilliseconds { get; private set; }
+        internal double LastFrameReadbackCopyMilliseconds { get; private set; }
+        internal SceneFrameTimingBreakdown LastFrameTimingBreakdown { get; private set; }
         internal long LastFrameId { get; private set; }
+
+        private enum FrameTimingPhase : byte
+        {
+            None = 0,
+            Preparation = 1,
+            CullAndPack = 2,
+            BufferUpload = 3,
+            CommandRecord = 4,
+            Submit = 5,
+            Wait = 6,
+            ReadbackCopy = 7,
+            Present = 8
+        }
+
+        private FrameTimingPhase _activeTimingPhase;
+        private long _activeTimingPhaseStartTicks;
+        private long _timingPreparationTicks;
+        private long _timingCullAndPackTicks;
+        private long _timingBufferUploadTicks;
+        private long _timingCommandRecordTicks;
+        private long _timingSubmitTicks;
+        private long _timingWaitTicks;
+        private long _timingReadbackCopyTicks;
+        private long _timingPresentTicks;
+
+        private readonly struct TimingPhaseScope : IDisposable
+        {
+            private readonly SceneRenderer? _owner;
+            private readonly FrameTimingPhase _previous;
+
+            internal TimingPhaseScope(SceneRenderer owner, FrameTimingPhase previous)
+            {
+                _owner = owner;
+                _previous = previous;
+            }
+
+            public void Dispose()
+            {
+                _owner?.RestoreTimingPhase(_previous);
+            }
+        }
+
+        private void ResetFrameTimingAccumulators()
+        {
+            _activeTimingPhase = FrameTimingPhase.None;
+            _activeTimingPhaseStartTicks = 0L;
+            _timingPreparationTicks = 0L;
+            _timingCullAndPackTicks = 0L;
+            _timingBufferUploadTicks = 0L;
+            _timingCommandRecordTicks = 0L;
+            _timingSubmitTicks = 0L;
+            _timingWaitTicks = 0L;
+            _timingReadbackCopyTicks = 0L;
+            _timingPresentTicks = 0L;
+        }
+
+        private void CreditTimingPhaseTicks(FrameTimingPhase phase, long ticks)
+        {
+            if (ticks <= 0L)
+            {
+                return;
+            }
+            switch (phase)
+            {
+                case FrameTimingPhase.Preparation:
+                    _timingPreparationTicks += ticks;
+                    break;
+                case FrameTimingPhase.CullAndPack:
+                    _timingCullAndPackTicks += ticks;
+                    break;
+                case FrameTimingPhase.BufferUpload:
+                    _timingBufferUploadTicks += ticks;
+                    break;
+                case FrameTimingPhase.CommandRecord:
+                    _timingCommandRecordTicks += ticks;
+                    break;
+                case FrameTimingPhase.Submit:
+                    _timingSubmitTicks += ticks;
+                    break;
+                case FrameTimingPhase.Wait:
+                    _timingWaitTicks += ticks;
+                    break;
+                case FrameTimingPhase.ReadbackCopy:
+                    _timingReadbackCopyTicks += ticks;
+                    break;
+                case FrameTimingPhase.Present:
+                    _timingPresentTicks += ticks;
+                    break;
+            }
+        }
+
+        private void SwitchTimingPhase(FrameTimingPhase next)
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (_activeTimingPhase != FrameTimingPhase.None)
+            {
+                CreditTimingPhaseTicks(_activeTimingPhase, now - _activeTimingPhaseStartTicks);
+            }
+            _activeTimingPhase = next;
+            _activeTimingPhaseStartTicks = now;
+        }
+
+        private TimingPhaseScope BeginTimingPhase(FrameTimingPhase next)
+        {
+            var prev = _activeTimingPhase;
+            if (prev == FrameTimingPhase.None || prev == next)
+            {
+                return default;
+            }
+            SwitchTimingPhase(next);
+            return new TimingPhaseScope(this, prev);
+        }
+
+        private void RestoreTimingPhase(FrameTimingPhase previous)
+        {
+            if (_activeTimingPhase == FrameTimingPhase.None || _activeTimingPhase == previous)
+            {
+                return;
+            }
+            SwitchTimingPhase(previous);
+        }
+
+        private byte[] CompletePresentationTimed(
+            GpuTextureHandle texture,
+            int width,
+            int height,
+            Scene3DShaderRenderOptions options)
+        {
+            var phase = options.RequireCpuReadback
+                ? FrameTimingPhase.ReadbackCopy
+                : (options.UseSharedPresent || HasExternalPresentTarget)
+                    ? FrameTimingPhase.Present
+                    : FrameTimingPhase.Submit;
+            using (BeginTimingPhase(phase))
+            {
+                return _readback.CompletePresentation(
+                    texture,
+                    width,
+                    height,
+                    options.RequireCpuReadback,
+                    options.ReuseReadbackBuffer);
+            }
+        }
+
+        private void FinalizeFrameTimingBreakdown(GpuFrameProfiler? profiler)
+        {
+            SwitchTimingPhase(FrameTimingPhase.None);
+            double tickToMs = 1000.0 / Stopwatch.Frequency;
+            double prepMs = _timingPreparationTicks * tickToMs;
+            double cullPackMs = _timingCullAndPackTicks * tickToMs;
+            double uploadMs = _timingBufferUploadTicks * tickToMs;
+            double recordMs = _timingCommandRecordTicks * tickToMs;
+            double submitMs = _timingSubmitTicks * tickToMs;
+            double waitMs = _timingWaitTicks * tickToMs;
+            double readbackCopyMs = _timingReadbackCopyTicks * tickToMs;
+            double presentMs = _timingPresentTicks * tickToMs;
+
+            LastFrameCullAndPackMilliseconds = cullPackMs;
+            LastFrameBufferUploadMilliseconds = uploadMs;
+            LastFrameRecordMilliseconds = recordMs;
+            LastFrameSubmitMilliseconds = submitMs;
+            LastFrameReadbackCopyMilliseconds = readbackCopyMs;
+            LastFramePresentMilliseconds = presentMs;
+
+            if (profiler != null)
+            {
+                LastFrameWaitMilliseconds = profiler.LastRecordedWaitMilliseconds;
+                LastFrameCpuCopyMilliseconds = profiler.LastRecordedCpuCopyMilliseconds;
+                LastFrameSynchronousReadMilliseconds = profiler.LastRecordedSynchronousReadMilliseconds;
+            }
+            else
+            {
+                LastFrameWaitMilliseconds = waitMs;
+                LastFrameCpuCopyMilliseconds = readbackCopyMs;
+                LastFrameSynchronousReadMilliseconds = 0.0;
+            }
+
+            LastFrameTimingBreakdown = new SceneFrameTimingBreakdown(
+                PreparationMilliseconds: prepMs,
+                CullAndPackMilliseconds: cullPackMs,
+                BufferUploadMilliseconds: uploadMs,
+                CommandRecordMilliseconds: recordMs,
+                SubmitMilliseconds: submitMs,
+                WaitMilliseconds: waitMs,
+                ReadbackCopyMilliseconds: readbackCopyMs,
+                PresentMilliseconds: presentMs);
+        }
         private GpuFrameProfiler? _gpuProfiler;
         private bool _retainCompletedGpuSamples;
         private bool _gpuPerFrameCalibration;
@@ -426,7 +617,8 @@ internal sealed partial class ShaderPreviewRenderer
         {
             public GpuBufferHandle Handle;
             public int ByteLen;
-            public long LastUpdatedFrameId;
+            public long LastUpdatedGeneration = -1;
+            public PackedUrpAdditionalLights? LastUpdatedPacked;
         }
         private readonly Dictionary<(int Stride, bool IsLinear), DynamicAdditionalLightsBufferEntry> _dynamicAdditionalLightsByStride = new();
         private GpuBufferHandle _dynamicForwardPlusZBinSb;
@@ -702,7 +894,26 @@ internal sealed partial class ShaderPreviewRenderer
             LastFramePresentMilliseconds = 0;
             LastFrameCpuCopyMilliseconds = 0;
             LastFrameSynchronousReadMilliseconds = 0;
+            LastFrameCullAndPackMilliseconds = 0;
+            LastFrameBufferUploadMilliseconds = 0;
+            LastFrameReadbackCopyMilliseconds = 0;
+            LastFrameTimingBreakdown = default;
+            ResetFrameTimingAccumulators();
             LastFrameId = 0;
+            LastFrameHdrpNormalBufferBuilt = false;
+            LastFrameHdrpDepthPyramidBuilt = false;
+            LastFrameHdrpColorPyramidBuilt = false;
+            LastFrameHdrpDepthPrepassCount = 0;
+            LastFrameHdrpSsrSharedColorPyramid = false;
+            LastFrameHdrpSsrSharedDepthLevels = 0;
+            LastFrameHdrpAuxiliaryPassCount = 0;
+            LastFrameHdrpAuxiliaryCpuMilliseconds = 0;
+            LastFrameDynamicAdditionalLightsUploadCount = 0;
+            LastFrameForwardPlusUploadCount = 0;
+            LastFrameUrpDepthNormalsUsedCbRing = false;
+            LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.FullRebuild;
+            LastFrameUsedIncrementalSceneUpdate = false;
+            MarkTargetColorMutated();
             if (options.MeasureGpuTime && (!options.UnifiedMode || options.UseSharedPresent || HasExternalPresentTarget))
                 throw new NotSupportedException("GPU measurements require a unified offscreen frame.");
             if (options.UseSharedPresent && !HasExternalPresentTarget &&

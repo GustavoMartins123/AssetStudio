@@ -15,6 +15,7 @@ internal sealed partial class ShaderPreviewRenderer
         private GpuBufferHandle _subsurfaceCamera;
         private int _subsurfaceWidth;
         private int _subsurfaceHeight;
+        private int _subsurfaceIdleFrames;
 
         private static bool UsesSubsurfaceTargets(PbrPass pass) => pass is
             PbrPass.HdrpLitSubsurface or PbrPass.HdrpLitSubsurfaceScreen or
@@ -34,8 +35,23 @@ internal sealed partial class ShaderPreviewRenderer
                 _subsurfaceHeight = frame.Height;
             }
             // A zero material tag invalidates the corresponding light pixel.
+            _subsurfaceIdleFrames = 0;
             _device.ClearColor(_subsurfaceTargets[1], Vec4.Zero);
             frame.HdrpSubsurfaceActive = true;
+        }
+
+        private void TickSubsurfaceIdleRetention()
+        {
+            if (_subsurfaceTargets == null)
+            {
+                _subsurfaceIdleFrames = 0;
+                return;
+            }
+            _subsurfaceIdleFrames++;
+            if (GpuBufferGrowthPolicy.ShouldShrinkOversized(1L, 0L, _subsurfaceIdleFrames))
+            {
+                ReleaseSubsurfaceTargets();
+            }
         }
 
         private void RenderHdrpSubsurface(SceneFrameContext frame)
@@ -68,6 +84,7 @@ internal sealed partial class ShaderPreviewRenderer
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, _depthTexture);
             _device.DrawVertices(3);
             _device.ClearBindings();
+            MarkTargetColorMutated();
         }
 
         private void ReleaseSubsurfaceTargets()
@@ -78,6 +95,7 @@ internal sealed partial class ShaderPreviewRenderer
             _subsurfaceTargets = null;
             _subsurfaceSsrTargets = null;
             _subsurfaceWidth = _subsurfaceHeight = 0;
+            _subsurfaceIdleFrames = 0;
         }
 
         private void DisposeHdrpSubsurface()

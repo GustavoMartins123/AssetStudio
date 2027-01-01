@@ -1141,6 +1141,14 @@ internal sealed partial class ShaderPreviewRenderer
             var expTex = _hdrpExposureTexture.IsValid ? _hdrpExposureTexture : EnsureHdrpNeutralAutoExpTexture();
             var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
             _device.ClearBindings();
+            // On Direct3D 11, copy the active DepthStencil surface into the non-DSV depth SRV texture before
+            // sampling it in the sky-with-fog pixel shader so compressed depth metadata is resolved cleanly.
+            var depthSrv = _depthTexture;
+            if (_device.BackendKind == ShaderPreviewBackendKind.Direct3D11 && _depthCopy.Image.IsValid)
+            {
+                CopyCameraDepth(CameraDepthViews.Texture2D);
+                depthSrv = _depthCopy.Image;
+            }
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: colorTarget,
                 DepthTarget: default,
@@ -1156,7 +1164,7 @@ internal sealed partial class ShaderPreviewRenderer
             {
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, unusedSlots[i], default);
             }
-            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 4, _depthTexture);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 4, depthSrv);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 8, skyCube);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 19, expTex);
             _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _cubemapLinearClampSampler);

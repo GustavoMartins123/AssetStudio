@@ -140,6 +140,45 @@ internal sealed partial class ShaderPreviewRenderer
                 DrawOrder = scene.Values.GetValueOrDefault("_DrawOrder").X;
                 RequiresHeightFogController = DetectRequiresHeightFogController(scene, passes);
                 IsUnconfiguredVolumetricFogProxy = DetectUnconfiguredVolumetricFogProxy(scene, passes, transparent, PrimaryCull);
+                HasTimeAnimatedShadowCaster = scene.IsAnimated || PassUsesActiveTimeUniform(shadowCasterPass);
+            }
+
+            private static bool PassUsesActiveTimeUniform(CompiledPass? pass)
+            {
+                if (pass == null)
+                {
+                    return false;
+                }
+                foreach (var stage in pass.Operation.Pass.Stages)
+                {
+                    if (ShaderPreviewService.HasActiveTimeUniform(stage))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            internal static bool ComputeHasTimeAnimatedShadowCaster(
+                bool sceneIsAnimated,
+                CompiledPass? shadowCasterPass,
+                List<CompiledPass>? additionalShadowCasterPasses)
+            {
+                if (sceneIsAnimated || PassUsesActiveTimeUniform(shadowCasterPass))
+                {
+                    return true;
+                }
+                if (additionalShadowCasterPasses != null)
+                {
+                    for (int i = 0; i < additionalShadowCasterPasses.Count; i++)
+                    {
+                        if (PassUsesActiveTimeUniform(additionalShadowCasterPasses[i]))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                return false;
             }
 
             private static float ResolveMaterialSmoothnessEstimate(ShaderPreviewScene scene)
@@ -234,6 +273,7 @@ internal sealed partial class ShaderPreviewRenderer
             public float DrawOrder { get; }
             public CompiledPass[] Passes { get; }
             public CompiledPass? ShadowCasterPass { get; }
+            public bool HasTimeAnimatedShadowCaster { get; init; }
             public Dictionary<string, NumericsVector4>? ShadowCasterFrameValues { get; }
             public CompiledPass? ForwardAddPass { get; }
             public CompiledPass? ForwardAddSpotPass { get; init; }
@@ -285,6 +325,8 @@ internal sealed partial class ShaderPreviewRenderer
             public bool RequiresHeightFogController { get; }
             public bool IsUnconfiguredVolumetricFogProxy { get; }
             public bool UsesHdrpAmbientOcclusion { get; }
+            public HdrpAuxiliaryTextureMask HdrpAuxiliaryTextures { get; init; }
+            public HdrpShadowBufferVariants HdrpShadowVariants { get; init; }
             public Scene3DHdrpFrameSettings? HdrpDBufferSettings { get; }
             public bool RequiresHdrpDepthPrepass { get; }
             public bool CanUseSinglePassHdrpGBuffer { get; init; }
@@ -1262,6 +1304,10 @@ internal sealed partial class ShaderPreviewRenderer
                         AdditionalForwardAddPasses = additionalForwardAddPasses?.ToArray(),
                         TypedAdditionalForwardAddPasses = typedAdditionalForwardAddPasses?.ToArray(),
                         AdditionalShadowCasterPasses = additionalShadowCasterPasses?.ToArray(),
+                        HasTimeAnimatedShadowCaster = SceneMaterial.ComputeHasTimeAnimatedShadowCaster(
+                            strippedScene.IsAnimated,
+                            shadowCasterPass,
+                            additionalShadowCasterPasses),
                         AlphaTestShadowTextureName = alphaTestTexName,
                         DepthNormalsPass = depthNormalsPass,
                         DepthOnlyPass = depthOnlyPass,
@@ -1302,7 +1348,31 @@ internal sealed partial class ShaderPreviewRenderer
                             isDeferredGBuffer,
                             requiresHdrpDepthPrepass,
                             compiledPasses,
-                            hdrpDepthPass)
+                            hdrpDepthPass),
+                        HdrpAuxiliaryTextures = ComputeMaterialHdrpAuxiliaryTextures(
+                            strippedScene.PipelineKind,
+                            compiledPasses,
+                            forwardAddPass,
+                            forwardAddSpotPass,
+                            forwardAddDirectionalPass,
+                            additionalForwardAddPasses,
+                            hdrpDecalEmissivePass,
+                            hdrpTransparentBackfacePass,
+                            hdrpTransparentDepthPrepassPass,
+                            hdrpTransparentDepthPostpassPass,
+                            hdrpMotionVectorsPass,
+                            hdrpDistortionPass),
+                        HdrpShadowVariants = ComputeMaterialHdrpShadowVariants(
+                            strippedScene.PipelineKind,
+                            compiledPasses,
+                            forwardAddPass,
+                            forwardAddSpotPass,
+                            forwardAddDirectionalPass,
+                            additionalForwardAddPasses,
+                            hdrpDecalEmissivePass,
+                            hdrpTransparentBackfacePass,
+                            hdrpMotionVectorsPass,
+                            hdrpDistortionPass)
                     };
                     foreach (var kv in materialTextures)
                     {
@@ -1579,6 +1649,88 @@ internal sealed partial class ShaderPreviewRenderer
             || urpDecalEmissivePass?.Operation.Pass.State.Stencil != null
             || (postDeferredAddPasses != null && postDeferredAddPasses.Any(static p => p.Operation.Pass.State.Stencil != null))
             || hdrpDistortionPass?.Operation.Pass.State.Stencil != null;
+
+        private static HdrpAuxiliaryTextureMask ComputeMaterialHdrpAuxiliaryTextures(
+            RenderPipelineKind pipelineKind,
+            CompiledPass[] passes,
+            CompiledPass? forwardAddPass,
+            CompiledPass? forwardAddSpotPass,
+            CompiledPass? forwardAddDirectionalPass,
+            List<CompiledPass>? additionalForwardAddPasses,
+            CompiledPass? hdrpDecalEmissivePass,
+            CompiledPass? hdrpTransparentBackfacePass,
+            CompiledPass? hdrpTransparentDepthPrepassPass,
+            CompiledPass? hdrpTransparentDepthPostpassPass,
+            CompiledPass? hdrpMotionVectorsPass,
+            CompiledPass? hdrpDistortionPass)
+        {
+            if (pipelineKind != RenderPipelineKind.Hdrp)
+            {
+                return HdrpAuxiliaryTextureMask.None;
+            }
+
+            var mask = HdrpAuxiliaryTextureMask.None;
+            for (int i = 0; i < passes.Length; i++)
+            {
+                mask |= passes[i].CollectHdrpAuxiliaryTextures();
+            }
+            if (forwardAddPass != null) mask |= forwardAddPass.CollectHdrpAuxiliaryTextures();
+            if (forwardAddSpotPass != null) mask |= forwardAddSpotPass.CollectHdrpAuxiliaryTextures();
+            if (forwardAddDirectionalPass != null) mask |= forwardAddDirectionalPass.CollectHdrpAuxiliaryTextures();
+            if (additionalForwardAddPasses != null)
+            {
+                for (int i = 0; i < additionalForwardAddPasses.Count; i++)
+                {
+                    mask |= additionalForwardAddPasses[i].CollectHdrpAuxiliaryTextures();
+                }
+            }
+            if (hdrpDecalEmissivePass != null) mask |= hdrpDecalEmissivePass.CollectHdrpAuxiliaryTextures();
+            if (hdrpTransparentBackfacePass != null) mask |= hdrpTransparentBackfacePass.CollectHdrpAuxiliaryTextures();
+            if (hdrpTransparentDepthPrepassPass != null) mask |= hdrpTransparentDepthPrepassPass.CollectHdrpAuxiliaryTextures();
+            if (hdrpTransparentDepthPostpassPass != null) mask |= hdrpTransparentDepthPostpassPass.CollectHdrpAuxiliaryTextures();
+            if (hdrpMotionVectorsPass != null) mask |= hdrpMotionVectorsPass.CollectHdrpAuxiliaryTextures();
+            if (hdrpDistortionPass != null) mask |= hdrpDistortionPass.CollectHdrpAuxiliaryTextures();
+            return mask;
+        }
+
+        private static HdrpShadowBufferVariants ComputeMaterialHdrpShadowVariants(
+            RenderPipelineKind pipelineKind,
+            CompiledPass[] passes,
+            CompiledPass? forwardAddPass,
+            CompiledPass? forwardAddSpotPass,
+            CompiledPass? forwardAddDirectionalPass,
+            List<CompiledPass>? additionalForwardAddPasses,
+            CompiledPass? hdrpDecalEmissivePass,
+            CompiledPass? hdrpTransparentBackfacePass,
+            CompiledPass? hdrpMotionVectorsPass,
+            CompiledPass? hdrpDistortionPass)
+        {
+            if (pipelineKind != RenderPipelineKind.Hdrp)
+            {
+                return HdrpShadowBufferVariants.None;
+            }
+
+            var mask = HdrpShadowBufferVariants.None;
+            for (int i = 0; i < passes.Length; i++)
+            {
+                mask |= passes[i].CollectHdrpShadowBufferVariants();
+            }
+            if (forwardAddPass != null) mask |= forwardAddPass.CollectHdrpShadowBufferVariants();
+            if (forwardAddSpotPass != null) mask |= forwardAddSpotPass.CollectHdrpShadowBufferVariants();
+            if (forwardAddDirectionalPass != null) mask |= forwardAddDirectionalPass.CollectHdrpShadowBufferVariants();
+            if (additionalForwardAddPasses != null)
+            {
+                for (int i = 0; i < additionalForwardAddPasses.Count; i++)
+                {
+                    mask |= additionalForwardAddPasses[i].CollectHdrpShadowBufferVariants();
+                }
+            }
+            if (hdrpDecalEmissivePass != null) mask |= hdrpDecalEmissivePass.CollectHdrpShadowBufferVariants();
+            if (hdrpTransparentBackfacePass != null) mask |= hdrpTransparentBackfacePass.CollectHdrpShadowBufferVariants();
+            if (hdrpMotionVectorsPass != null) mask |= hdrpMotionVectorsPass.CollectHdrpShadowBufferVariants();
+            if (hdrpDistortionPass != null) mask |= hdrpDistortionPass.CollectHdrpShadowBufferVariants();
+            return mask;
+        }
 
         private static bool ComputeCanUseSinglePassHdrpGBuffer(
             bool isDeferredGBuffer,

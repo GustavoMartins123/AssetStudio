@@ -745,8 +745,7 @@ internal sealed partial class ShaderPreviewRenderer
                 RenderGpuUiOverlayPassIfActive(target.Texture, width, height, frameCtx);
                 sharedHandle = target.SharedHandle;
                 presentSlotIndex = target.Slot;
-                return _readback.CompletePresentation(target.Texture, width, height,
-                    options.RequireCpuReadback, options.ReuseReadbackBuffer);
+                return CompletePresentationTimed(target.Texture, width, height, options);
             }
 
             using var directTarget = _presentTargets.Acquire(width, height, options.UseSharedPresent, frameId);
@@ -763,8 +762,7 @@ internal sealed partial class ShaderPreviewRenderer
             RenderGpuUiOverlayPassIfActive(directTarget.Texture, width, height, frameCtx);
             sharedHandle = directTarget.SharedHandle;
             presentSlotIndex = directTarget.Slot;
-            return _readback.CompletePresentation(directTarget.Texture, width, height,
-                options.RequireCpuReadback, options.ReuseReadbackBuffer);
+            return CompletePresentationTimed(directTarget.Texture, width, height, options);
         }
 
         internal static Vec3 NormalizeUrpBloomTintLinear(Vec3 tintLinear)

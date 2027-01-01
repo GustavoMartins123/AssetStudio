@@ -27,16 +27,63 @@ internal sealed partial class ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        private enum UnifiedPrimaryBucket : byte
+        {
+            None = 0,
+            OpaqueLinear = 1,
+            OpaqueDeferred = 2,
+            BuiltinDeferred = 3,
+            HdrpDeferred = 4,
+            OpaqueGamma = 5,
+            Transparent = 6,
+            HdrpDecal = 7,
+            UrpDBufferMeshDecal = 8,
+            UrpGBufferMeshDecal = 9,
+            UrpScreenSpaceMeshDecal = 10,
+            UrpEmissiveMeshDecal = 11,
+            PlanarOnly = 12
+        }
+
+        private struct UnifiedSourceSlotMap
+        {
+            public UnifiedPrimaryBucket PrimaryBucket;
+            public int PrimarySlot;
+            public int ShadowCasterSlot;
+            public int HdrpShadowCasterSlot;
+            public int VisibleSlot;
+            public int UrpPostDeferredAddSlot;
+            public int HdrpDistortionSlot;
+        }
+
         private bool _unifiedCacheValid;
         private long _unifiedCacheVersion;
         private long _unifiedTransformUpdateSeq;
         private long _adaptiveOcclusionBypassedCacheVersion = -1;
         private bool _unifiedIncrementalKeyMapValid;
-        private readonly Dictionary<(int ItemIndex, int MaterialKey, int MeshKey), int> _unifiedOpaqueLinearIndexByKey = new();
-        private readonly Dictionary<(int ItemIndex, int MaterialKey, int MeshKey), int> _unifiedShadowCasterIndexByKey = new();
-        private readonly Dictionary<(int ItemIndex, int MaterialKey, int MeshKey), int> _unifiedHdrpShadowCasterIndexByKey = new();
-        private readonly Dictionary<(int ItemIndex, int MaterialKey, int MeshKey), int> _unifiedVisibleIndexByKey = new();
+        private UnifiedSourceSlotMap[] _unifiedSourceSlots = Array.Empty<UnifiedSourceSlotMap>();
+        private readonly List<int> _opaqueLinearSrcIdxScratch = new();
+        private readonly List<int> _opaqueDeferredSrcIdxScratch = new();
+        private readonly List<int> _builtinDeferredSrcIdxScratch = new();
+        private readonly List<int> _hdrpDeferredSrcIdxScratch = new();
+        private readonly List<int> _opaqueGammaSrcIdxScratch = new();
+        private readonly List<int> _shadowCastersSrcIdxScratch = new();
+        private readonly List<int> _hdrpShadowCastersSrcIdxScratch = new();
+        private readonly List<int> _transparentSrcIdxScratch = new();
+        private readonly List<int> _hdrpDecalsSrcIdxScratch = new();
+        private readonly List<(Scene3DShaderDraw Draw, int SrcIdx)> _transparentSortPairsScratch = new();
+        private readonly List<(Scene3DShaderDraw Draw, int SrcIdx)> _hdrpDecalSortPairsScratch = new();
+        private readonly List<int> _unifiedCameraRelativeFogSourceIndices = new();
         private readonly List<int> _unifiedDirtySourceIndicesScratch = new();
+        private HdrpAuxiliaryTextureMask _unifiedCacheHdrpAuxTextures;
+        private HdrpShadowBufferVariants _unifiedCacheHdrpShadowVariants;
+        internal long UnifiedIncrementalUpdateAttempts { get; private set; }
+        internal long UnifiedIncrementalUpdateHits { get; private set; }
+        internal long UnifiedIncrementalRejectionsCacheInvalid { get; private set; }
+        internal long UnifiedIncrementalRejectionsNonTransformChange { get; private set; }
+        internal long UnifiedIncrementalRejectionsHandednessFlip { get; private set; }
+        internal long UnifiedIncrementalRejectionsMapUnavailable { get; private set; }
+        internal UnifiedDrawListCacheMode LastFrameUnifiedDrawListCacheMode { get; private set; }
+        internal bool LastFrameUsedIncrementalSceneUpdate { get; private set; }
         private bool _unifiedCacheHasAnimatedOpaque;
         private bool _unifiedCacheHasAnimatedDeferredOpaque;
         private IReadOnlyList<Scene3DShaderDraw>? _unifiedCacheSourceRef;
@@ -397,11 +444,19 @@ internal sealed partial class ShaderPreviewRenderer
             _frameHiZProducerSigGammaCamTexListRef = null;
             _adaptiveOcclusionBypassedCacheVersion = -1;
             _unifiedIncrementalKeyMapValid = false;
-            _unifiedOpaqueLinearIndexByKey.Clear();
-            _unifiedShadowCasterIndexByKey.Clear();
-            _unifiedHdrpShadowCasterIndexByKey.Clear();
-            _unifiedVisibleIndexByKey.Clear();
+            _opaqueLinearSrcIdxScratch.Clear();
+            _opaqueDeferredSrcIdxScratch.Clear();
+            _builtinDeferredSrcIdxScratch.Clear();
+            _hdrpDeferredSrcIdxScratch.Clear();
+            _opaqueGammaSrcIdxScratch.Clear();
+            _shadowCastersSrcIdxScratch.Clear();
+            _hdrpShadowCastersSrcIdxScratch.Clear();
+            _transparentSrcIdxScratch.Clear();
+            _hdrpDecalsSrcIdxScratch.Clear();
+            _unifiedCameraRelativeFogSourceIndices.Clear();
             _unifiedDirtySourceIndicesScratch.Clear();
+            _unifiedCacheHdrpAuxTextures = HdrpAuxiliaryTextureMask.None;
+            _unifiedCacheHdrpShadowVariants = HdrpShadowBufferVariants.None;
             _unifiedCacheDrawCount = 0;
             _unifiedCacheSourceRef = null;
             _unifiedCacheDrawListRevision = null;
@@ -410,8 +465,13 @@ internal sealed partial class ShaderPreviewRenderer
             _staticAnimSplitForUrpSplitVersion = -1;
         }
 
-        private static bool IsTransformOrViewDepthOnlyChange(in Scene3DShaderDraw prev, in Scene3DShaderDraw next, out bool transformChanged)
+        private static bool IsTransformOrViewDepthOnlyChange(
+            in Scene3DShaderDraw prev,
+            in Scene3DShaderDraw next,
+            out bool transformChanged,
+            out bool handednessFlipped)
         {
+            handednessFlipped = false;
             transformChanged = prev.WorldUnity != next.WorldUnity
                 || prev.WorldCenterUnity != next.WorldCenterUnity
                 || prev.WorldBoundsExtentUnity != next.WorldBoundsExtentUnity
@@ -453,77 +513,266 @@ internal sealed partial class ShaderPreviewRenderer
 
             if (transformChanged && IsMirroredTransform(prev.WorldUnity) != IsMirroredTransform(next.WorldUnity))
             {
+                handednessFlipped = true;
                 return false;
             }
             return true;
         }
 
-        private void RebuildUnifiedIncrementalKeyMaps()
+        private void SortTransparentScratchWithSourceIndices()
         {
-            _unifiedOpaqueLinearIndexByKey.Clear();
-            _unifiedShadowCasterIndexByKey.Clear();
-            _unifiedHdrpShadowCasterIndexByKey.Clear();
-            _unifiedVisibleIndexByKey.Clear();
-            _unifiedIncrementalKeyMapValid = false;
-
-            if (_opaqueDeferredScratch.Count != 0
-                || _builtinDeferredScratch.Count != 0
-                || _hdrpDeferredScratch.Count != 0
-                || _opaqueGammaScratch.Count != 0
-                || _urpPostDeferredAddScratch.Count != 0
-                || _urpDBufferMeshDecalsScratch.Count != 0
-                || _urpGBufferMeshDecalsScratch.Count != 0
-                || _urpScreenSpaceMeshDecalsScratch.Count != 0
-                || _urpEmissiveMeshDecalsScratch.Count != 0
-                || _hdrpDecals.Count != 0
-                || _hdrpDistortionScratch.Count != 0
-                || _planarOnlyScratch.Count != 0)
+            int count = _transparentScratch.Count;
+            if (count <= 1)
             {
                 return;
             }
 
-            if (!PopulateListKeyMap(_opaqueLinearScratch, _unifiedOpaqueLinearIndexByKey)
-                || !PopulateListKeyMap(_shadowCastersScratch, _unifiedShadowCasterIndexByKey)
-                || !PopulateListKeyMap(_hdrpShadowCastersScratch, _unifiedHdrpShadowCasterIndexByKey)
-                || !PopulateListKeyMap(_visibleScratch, _unifiedVisibleIndexByKey))
+            _transparentSortPairsScratch.Clear();
+            if (_transparentSortPairsScratch.Capacity < count)
             {
-                _unifiedOpaqueLinearIndexByKey.Clear();
-                _unifiedShadowCasterIndexByKey.Clear();
-                _unifiedHdrpShadowCasterIndexByKey.Clear();
-                _unifiedVisibleIndexByKey.Clear();
-                return;
+                _transparentSortPairsScratch.Capacity = count;
             }
-
-            _unifiedIncrementalKeyMapValid = true;
+            for (int i = 0; i < count; i++)
+            {
+                _transparentSortPairsScratch.Add((_transparentScratch[i], _transparentSrcIdxScratch[i]));
+            }
+            _transparentSortPairsScratch.Sort((a, b) =>
+            {
+                int cmp = CompareTransparentDraws(in a.Draw, GetDrawRenderQueue(in a.Draw), in b.Draw, GetDrawRenderQueue(in b.Draw));
+                return cmp != 0 ? cmp : a.SrcIdx.CompareTo(b.SrcIdx);
+            });
+            for (int i = 0; i < count; i++)
+            {
+                var pair = _transparentSortPairsScratch[i];
+                _transparentScratch[i] = pair.Draw;
+                _transparentSrcIdxScratch[i] = pair.SrcIdx;
+                _unifiedSourceSlots[pair.SrcIdx].PrimarySlot = i;
+            }
+            _transparentSortPairsScratch.Clear();
         }
 
-        private static bool PopulateListKeyMap(
-            List<Scene3DShaderDraw> list,
-            Dictionary<(int ItemIndex, int MaterialKey, int MeshKey), int> map)
+        private void SortHdrpDecalsWithSourceIndices()
         {
-            var span = CollectionsMarshal.AsSpan(list);
-            for (int i = 0; i < span.Length; i++)
+            int count = _hdrpDecals.Count;
+            if (count <= 1)
             {
-                ref readonly var d = ref span[i];
-                if (!map.TryAdd((d.ItemIndex, d.MaterialKey, d.MeshKey), i))
+                return;
+            }
+
+            _hdrpDecalSortPairsScratch.Clear();
+            if (_hdrpDecalSortPairsScratch.Capacity < count)
+            {
+                _hdrpDecalSortPairsScratch.Capacity = count;
+            }
+            for (int i = 0; i < count; i++)
+            {
+                _hdrpDecalSortPairsScratch.Add((_hdrpDecals[i], _hdrpDecalsSrcIdxScratch[i]));
+            }
+            _hdrpDecalSortPairsScratch.Sort((a, b) =>
+            {
+                int cmp = CompareDecals(a.Draw, b.Draw);
+                return cmp != 0 ? cmp : a.SrcIdx.CompareTo(b.SrcIdx);
+            });
+            for (int i = 0; i < count; i++)
+            {
+                var pair = _hdrpDecalSortPairsScratch[i];
+                _hdrpDecals[i] = pair.Draw;
+                _hdrpDecalsSrcIdxScratch[i] = pair.SrcIdx;
+                _unifiedSourceSlots[pair.SrcIdx].PrimarySlot = i;
+            }
+            _hdrpDecalSortPairsScratch.Clear();
+        }
+
+        private void RebuildUnifiedIncrementalKeyMaps()
+        {
+            _unifiedIncrementalKeyMapValid = false;
+            ApplyPrimarySlots(_opaqueLinearSrcIdxScratch);
+            ApplyPrimarySlots(_opaqueDeferredSrcIdxScratch);
+            ApplyPrimarySlots(_builtinDeferredSrcIdxScratch);
+            ApplyPrimarySlots(_hdrpDeferredSrcIdxScratch);
+            ApplyPrimarySlots(_opaqueGammaSrcIdxScratch);
+            ApplyPrimarySlots(_transparentSrcIdxScratch);
+            ApplyPrimarySlots(_hdrpDecalsSrcIdxScratch);
+
+            var shadowSrc = CollectionsMarshal.AsSpan(_shadowCastersSrcIdxScratch);
+            for (int i = 0; i < shadowSrc.Length; i++)
+            {
+                _unifiedSourceSlots[shadowSrc[i]].ShadowCasterSlot = i;
+            }
+            var hdrpShadowSrc = CollectionsMarshal.AsSpan(_hdrpShadowCastersSrcIdxScratch);
+            for (int i = 0; i < hdrpShadowSrc.Length; i++)
+            {
+                _unifiedSourceSlots[hdrpShadowSrc[i]].HdrpShadowCasterSlot = i;
+            }
+            _unifiedIncrementalKeyMapValid = true;
+
+            void ApplyPrimarySlots(List<int> srcList)
+            {
+                var span = CollectionsMarshal.AsSpan(srcList);
+                for (int i = 0; i < span.Length; i++)
                 {
-                    return false;
+                    _unifiedSourceSlots[span[i]].PrimarySlot = i;
                 }
             }
+        }
+
+        private void PatchUnifiedSlotLists(
+            int srcIdx,
+            in Scene3DShaderDraw origNext,
+            in Scene3DShaderDraw placedNext,
+            bool transformChanged,
+            ref bool anyOpaqueOrShadowTransformChanged,
+            ref bool anyTransparentChanged)
+        {
+            ref readonly var slots = ref _unifiedSourceSlots[srcIdx];
+            int primarySlot = slots.PrimarySlot;
+            if (primarySlot >= 0)
+            {
+                switch (slots.PrimaryBucket)
+                {
+                    case UnifiedPrimaryBucket.OpaqueLinear:
+                        _opaqueLinearScratch[primarySlot] = placedNext;
+                        if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
+                        break;
+                    case UnifiedPrimaryBucket.OpaqueDeferred:
+                        _opaqueDeferredScratch[primarySlot] = placedNext;
+                        if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
+                        break;
+                    case UnifiedPrimaryBucket.BuiltinDeferred:
+                        _builtinDeferredScratch[primarySlot] = placedNext;
+                        if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
+                        break;
+                    case UnifiedPrimaryBucket.HdrpDeferred:
+                        _hdrpDeferredScratch[primarySlot] = placedNext;
+                        if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
+                        break;
+                    case UnifiedPrimaryBucket.OpaqueGamma:
+                        _opaqueGammaScratch[primarySlot] = placedNext;
+                        if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
+                        break;
+                    case UnifiedPrimaryBucket.Transparent:
+                        _transparentScratch[primarySlot] = placedNext;
+                        anyTransparentChanged = true;
+                        break;
+                    case UnifiedPrimaryBucket.HdrpDecal:
+                        _hdrpDecals[primarySlot] = placedNext;
+                        if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
+                        break;
+                    case UnifiedPrimaryBucket.UrpDBufferMeshDecal:
+                        _urpDBufferMeshDecalsScratch[primarySlot] = placedNext;
+                        if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
+                        break;
+                    case UnifiedPrimaryBucket.UrpGBufferMeshDecal:
+                        _urpGBufferMeshDecalsScratch[primarySlot] = placedNext;
+                        if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
+                        break;
+                    case UnifiedPrimaryBucket.UrpScreenSpaceMeshDecal:
+                        _urpScreenSpaceMeshDecalsScratch[primarySlot] = placedNext;
+                        if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
+                        break;
+                    case UnifiedPrimaryBucket.UrpEmissiveMeshDecal:
+                        _urpEmissiveMeshDecalsScratch[primarySlot] = placedNext;
+                        if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
+                        break;
+                    case UnifiedPrimaryBucket.PlanarOnly:
+                        _planarOnlyScratch[primarySlot] = placedNext;
+                        if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
+                        break;
+                }
+            }
+
+            if (slots.ShadowCasterSlot >= 0)
+            {
+                _shadowCastersScratch[slots.ShadowCasterSlot] = origNext;
+                if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
+            }
+            if (slots.HdrpShadowCasterSlot >= 0)
+            {
+                _hdrpShadowCastersScratch[slots.HdrpShadowCasterSlot] = origNext;
+                if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
+            }
+            if (slots.VisibleSlot >= 0)
+            {
+                _visibleScratch[slots.VisibleSlot] = placedNext;
+            }
+            if (slots.UrpPostDeferredAddSlot >= 0)
+            {
+                _urpPostDeferredAddScratch[slots.UrpPostDeferredAddSlot] = placedNext;
+            }
+            if (slots.HdrpDistortionSlot >= 0)
+            {
+                _hdrpDistortionScratch[slots.HdrpDistortionSlot] = placedNext;
+            }
+        }
+
+        private bool ApplyCameraRelativeFogIncrementalUpdate(
+            NumericsVector3 eye,
+            float far)
+        {
+            if (!_unifiedIncrementalKeyMapValid)
+            {
+                UnifiedIncrementalRejectionsMapUnavailable++;
+                return false;
+            }
+            if (MathF.Sign(_unifiedCacheFar - 1f) != MathF.Sign(far - 1f))
+            {
+                UnifiedIncrementalRejectionsHandednessFlip++;
+                return false;
+            }
+
+            bool anyOpaqueOrShadowTransformChanged = false;
+            bool anyTransparentChanged = false;
+            var fogSpan = CollectionsMarshal.AsSpan(_unifiedCameraRelativeFogSourceIndices);
+            for (int f = 0; f < fogSpan.Length; f++)
+            {
+                int srcIdx = fogSpan[f];
+                ref readonly var orig = ref _unifiedCacheDraws[srcIdx];
+                if (orig.HeightFog?.CameraRelativeBasis is not { } fogBasis)
+                {
+                    continue;
+                }
+                var placed = PlaceHeightFog(in orig, fogBasis, eye, far);
+                PatchUnifiedSlotLists(srcIdx, in orig, in placed, transformChanged: true,
+                    ref anyOpaqueOrShadowTransformChanged, ref anyTransparentChanged);
+            }
+
+            if (anyTransparentChanged && _transparentScratch.Count > 1)
+            {
+                SortTransparentScratchWithSourceIndices();
+            }
+            if (anyOpaqueOrShadowTransformChanged)
+            {
+                _urpSplitCacheVersion = -1;
+                _staticAnimSplitCacheVersion = -1;
+                _staticAnimSplitForUrpSplitVersion = -1;
+                _unifiedTransformUpdateSeq++;
+            }
+            _unifiedCacheEye = eye;
+            _unifiedCacheFar = far;
             return true;
         }
 
         private bool TryApplyIncrementalUnifiedTransformUpdate(
             IReadOnlyList<Scene3DShaderDraw> draws,
-            long? drawListRevision)
+            long? drawListRevision,
+            bool enableFog,
+            NumericsVector3 eye,
+            float far,
+            bool camRelFogDirty)
         {
-            if (!_unifiedIncrementalKeyMapValid || _transparentScratch.Count > 0)
+            UnifiedIncrementalUpdateAttempts++;
+            if (!_unifiedIncrementalKeyMapValid)
             {
+                UnifiedIncrementalRejectionsMapUnavailable++;
+                return false;
+            }
+            if (camRelFogDirty && MathF.Sign(_unifiedCacheFar - 1f) != MathF.Sign(far - 1f))
+            {
+                UnifiedIncrementalRejectionsHandednessFlip++;
                 return false;
             }
 
             _unifiedDirtySourceIndicesScratch.Clear();
-            bool anyTransformChanged = false;
             var cached = _unifiedCacheDraws.AsSpan(0, _unifiedCacheDrawCount);
 
             for (int i = 0; i < _unifiedCacheDrawCount; i++)
@@ -534,67 +783,80 @@ internal sealed partial class ShaderPreviewRenderer
                 {
                     continue;
                 }
-                if (!IsTransformOrViewDepthOnlyChange(in prev, in next, out bool txChanged))
+                if (!IsTransformOrViewDepthOnlyChange(in prev, in next, out _, out bool handednessFlipped))
                 {
                     _unifiedDirtySourceIndicesScratch.Clear();
+                    if (handednessFlipped)
+                        UnifiedIncrementalRejectionsHandednessFlip++;
+                    else
+                        UnifiedIncrementalRejectionsNonTransformChange++;
                     return false;
-                }
-                if (txChanged)
-                {
-                    anyTransformChanged = true;
                 }
                 _unifiedDirtySourceIndicesScratch.Add(i);
             }
 
-            if (_unifiedDirtySourceIndicesScratch.Count == 0)
-            {
-                _unifiedCacheDrawListRevision = drawListRevision;
-                _unifiedCacheSourceRef = draws;
-                return true;
-            }
-
-            if (!anyTransformChanged)
-            {
-                for (int k = 0; k < _unifiedDirtySourceIndicesScratch.Count; k++)
-                {
-                    int srcIdx = _unifiedDirtySourceIndicesScratch[k];
-                    _unifiedCacheDraws[srcIdx] = draws[srcIdx];
-                }
-                _unifiedCacheDrawListRevision = drawListRevision;
-                _unifiedCacheSourceRef = draws;
-                return true;
-            }
+            bool anyOpaqueOrShadowTransformChanged = false;
+            bool anyTransparentChanged = false;
 
             for (int k = 0; k < _unifiedDirtySourceIndicesScratch.Count; k++)
             {
                 int srcIdx = _unifiedDirtySourceIndicesScratch[k];
-                var next = draws[srcIdx];
-                var key = (next.ItemIndex, next.MaterialKey, next.MeshKey);
-                if (_unifiedOpaqueLinearIndexByKey.TryGetValue(key, out int opIdx))
+                var origNext = draws[srcIdx];
+                ref readonly var prev = ref cached[srcIdx];
+                bool txChanged = prev.WorldUnity != origNext.WorldUnity
+                    || prev.WorldCenterUnity != origNext.WorldCenterUnity
+                    || prev.WorldBoundsExtentUnity != origNext.WorldBoundsExtentUnity
+                    || prev.LightmapScaleOffset != origNext.LightmapScaleOffset
+                    || prev.DynamicLightmapScaleOffset != origNext.DynamicLightmapScaleOffset;
+                var placedNext = (enableFog && origNext.HeightFog?.CameraRelativeBasis is { } fb)
+                    ? PlaceHeightFog(in origNext, fb, eye, far)
+                    : origNext;
+                if (enableFog && origNext.HeightFog?.CameraRelativeBasis != null && camRelFogDirty)
                 {
-                    _opaqueLinearScratch[opIdx] = next;
+                    txChanged = true;
                 }
-                if (_unifiedShadowCasterIndexByKey.TryGetValue(key, out int scIdx))
-                {
-                    _shadowCastersScratch[scIdx] = next;
-                }
-                if (_unifiedHdrpShadowCasterIndexByKey.TryGetValue(key, out int hscIdx))
-                {
-                    _hdrpShadowCastersScratch[hscIdx] = next;
-                }
-                if (_unifiedVisibleIndexByKey.TryGetValue(key, out int visIdx))
-                {
-                    _visibleScratch[visIdx] = next;
-                }
-                _unifiedCacheDraws[srcIdx] = next;
+                PatchUnifiedSlotLists(srcIdx, in origNext, in placedNext, txChanged,
+                    ref anyOpaqueOrShadowTransformChanged, ref anyTransparentChanged);
+                _unifiedCacheDraws[srcIdx] = origNext;
             }
 
-            _urpSplitCacheVersion = -1;
-            _staticAnimSplitCacheVersion = -1;
-            _staticAnimSplitForUrpSplitVersion = -1;
-            _unifiedTransformUpdateSeq++;
+            if (camRelFogDirty)
+            {
+                var fogSpan = CollectionsMarshal.AsSpan(_unifiedCameraRelativeFogSourceIndices);
+                for (int f = 0; f < fogSpan.Length; f++)
+                {
+                    int srcIdx = fogSpan[f];
+                    ref readonly var orig = ref _unifiedCacheDraws[srcIdx];
+                    if (orig.HeightFog?.CameraRelativeBasis is not { } fogBasis)
+                    {
+                        continue;
+                    }
+                    var placed = PlaceHeightFog(in orig, fogBasis, eye, far);
+                    PatchUnifiedSlotLists(srcIdx, in orig, in placed, transformChanged: true,
+                        ref anyOpaqueOrShadowTransformChanged, ref anyTransparentChanged);
+                }
+            }
+
+            if (anyTransparentChanged && _transparentScratch.Count > 1)
+            {
+                SortTransparentScratchWithSourceIndices();
+            }
+
+            if (anyOpaqueOrShadowTransformChanged)
+            {
+                _urpSplitCacheVersion = -1;
+                _staticAnimSplitCacheVersion = -1;
+                _staticAnimSplitForUrpSplitVersion = -1;
+                _unifiedTransformUpdateSeq++;
+            }
+
+            _unifiedCacheEye = eye;
+            _unifiedCacheFar = far;
             _unifiedCacheDrawListRevision = drawListRevision;
             _unifiedCacheSourceRef = draws;
+            UnifiedIncrementalUpdateHits++;
+            LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.IncrementalUpdate;
+            LastFrameUsedIncrementalSceneUpdate = true;
             return true;
         }
 
@@ -857,24 +1119,41 @@ internal sealed partial class ShaderPreviewRenderer
                 || _unifiedCacheUsesBindlessMdi != UsesBindlessMdi
                 || _unifiedCacheUsesInstancing != UsesInstancedDrawing)
             {
+                if (_unifiedCacheValid)
+                {
+                    UnifiedIncrementalRejectionsCacheInvalid++;
+                }
                 return false;
             }
-            if (_unifiedCacheHasCameraRelativeFog && (_unifiedCacheEye != eye || _unifiedCacheFar != far))
-            {
-                return false;
-            }
+
+            bool camRelFogDirty = _unifiedCacheHasCameraRelativeFog
+                && (_unifiedCacheEye != eye || _unifiedCacheFar != far);
+
             if (drawListRevision.HasValue
                 && _unifiedCacheDrawListRevision.HasValue
                 && drawListRevision.Value == _unifiedCacheDrawListRevision.Value
                 && ReferenceEquals(draws, _unifiedCacheSourceRef))
             {
-                return true;
+                if (!camRelFogDirty)
+                {
+                    LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.ExactCacheHit;
+                    return true;
+                }
+                UnifiedIncrementalUpdateAttempts++;
+                if (ApplyCameraRelativeFogIncrementalUpdate(eye, far))
+                {
+                    UnifiedIncrementalUpdateHits++;
+                    LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.IncrementalUpdate;
+                    LastFrameUsedIncrementalSceneUpdate = true;
+                    return true;
+                }
+                return false;
             }
             var cached = _unifiedCacheDraws.AsSpan(0, _unifiedCacheDrawCount);
+            bool allEqual = true;
             if (draws is List<Scene3DShaderDraw> drawList)
             {
                 var span = CollectionsMarshal.AsSpan(drawList);
-                bool allEqual = true;
                 for (int i = 0; i < span.Length; i++)
                 {
                     if (span[i] != cached[i])
@@ -883,12 +1162,9 @@ internal sealed partial class ShaderPreviewRenderer
                         break;
                     }
                 }
-                if (allEqual) return true;
-                return TryApplyIncrementalUnifiedTransformUpdate(draws, drawListRevision);
             }
-            if (draws is Scene3DShaderDraw[] drawArray)
+            else if (draws is Scene3DShaderDraw[] drawArray)
             {
-                bool allEqual = true;
                 for (int i = 0; i < drawArray.Length; i++)
                 {
                     if (drawArray[i] != cached[i])
@@ -897,20 +1173,37 @@ internal sealed partial class ShaderPreviewRenderer
                         break;
                     }
                 }
-                if (allEqual) return true;
-                return TryApplyIncrementalUnifiedTransformUpdate(draws, drawListRevision);
             }
-            bool equal = true;
-            for (int i = 0; i < draws.Count; i++)
+            else
             {
-                if (draws[i] != cached[i])
+                for (int i = 0; i < draws.Count; i++)
                 {
-                    equal = false;
-                    break;
+                    if (draws[i] != cached[i])
+                    {
+                        allEqual = false;
+                        break;
+                    }
                 }
             }
-            if (equal) return true;
-            return TryApplyIncrementalUnifiedTransformUpdate(draws, drawListRevision);
+
+            if (allEqual)
+            {
+                if (!camRelFogDirty)
+                {
+                    LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.ExactCacheHit;
+                    return true;
+                }
+                UnifiedIncrementalUpdateAttempts++;
+                if (ApplyCameraRelativeFogIncrementalUpdate(eye, far))
+                {
+                    UnifiedIncrementalUpdateHits++;
+                    LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.IncrementalUpdate;
+                    LastFrameUsedIncrementalSceneUpdate = true;
+                    return true;
+                }
+                return false;
+            }
+            return TryApplyIncrementalUnifiedTransformUpdate(draws, drawListRevision, options.EnableFog, eye, far, camRelFogDirty);
         }
 
         private Scene3DShaderFrame RenderUnifiedScene(
@@ -930,6 +1223,7 @@ internal sealed partial class ShaderPreviewRenderer
         {
             using (_device.EnterContextScope())
             {
+                SwitchTimingPhase(FrameTimingPhase.Preparation);
                 long preparationStart = Stopwatch.GetTimestamp();
                 options = options with
                 {
@@ -952,8 +1246,8 @@ internal sealed partial class ShaderPreviewRenderer
                 height = Math.Clamp(height, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
                 _readback.UpdateReadbackStorage(width, height, options);
                 EnsureTargets(width, height, unifiedMode: true);
-                if (_highlightMask.IsValid && options.Highlights is not { Count: > 0 })
-                    ReleaseHighlightPlusResources();
+                if (options.Highlights is not { Count: > 0 })
+                    TickHighlightIdleRetention();
                 bool unifiedTargetWasUninitialized = _initializedUnifiedTarget != _target;
                 _initializedUnifiedTarget = _target;
                 var (vpX, vpY, vpW, vpH, isSubRect) = ResolveCameraViewport(sceneLighting, width, height);
@@ -1009,6 +1303,8 @@ internal sealed partial class ShaderPreviewRenderer
                 bool instanceByMaterial;
                 bool multiplePbrMeshes = false;
                 bool hasCameraRelativeFog = false;
+                var hdrpAuxTextures = HdrpAuxiliaryTextureMask.None;
+                var hdrpShadowVariants = HdrpShadowBufferVariants.None;
 
                 bool hdrpEnvironment = sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
                 if (_unifiedCacheHdrpEnvironment == hdrpEnvironment
@@ -1038,6 +1334,8 @@ internal sealed partial class ShaderPreviewRenderer
                     nativeLinearCount = _unifiedCacheNativeLinearCount;
                     instanceByMaterial = _unifiedCacheInstanceByMaterial;
                     multiplePbrMeshes = _unifiedCacheMultiplePbrMeshes;
+                    hdrpAuxTextures = _unifiedCacheHdrpAuxTextures;
+                    hdrpShadowVariants = _unifiedCacheHdrpShadowVariants;
                     _hasHdrpForwardDepthEqual = _unifiedCacheHasHdrpForwardDepthEqual;
                     _hasHdrpDeferredDepthEqual = _unifiedCacheHasHdrpDeferredDepthEqual;
                     _hasHdrpDeferredRequiresPrepass = _unifiedCacheHasHdrpDeferredRequiresPrepass;
@@ -1048,6 +1346,11 @@ internal sealed partial class ShaderPreviewRenderer
                 }
                 else
                 {
+                    if (_unifiedCacheValid && _unifiedCacheHdrpEnvironment != hdrpEnvironment)
+                    {
+                        UnifiedIncrementalRejectionsCacheInvalid++;
+                    }
+                    LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.FullRebuild;
                     long materialPrepStart = Stopwatch.GetTimestamp();
                     BeginFrameResidencyTracking();
                     _visibleScratch.Clear();
@@ -1064,6 +1367,16 @@ internal sealed partial class ShaderPreviewRenderer
                     _urpEmissiveMeshDecalsScratch.Clear();
                     _hdrpDecals.Clear();
                     _hdrpDistortionScratch.Clear();
+                    _opaqueLinearSrcIdxScratch.Clear();
+                    _opaqueDeferredSrcIdxScratch.Clear();
+                    _builtinDeferredSrcIdxScratch.Clear();
+                    _hdrpDeferredSrcIdxScratch.Clear();
+                    _opaqueGammaSrcIdxScratch.Clear();
+                    _shadowCastersSrcIdxScratch.Clear();
+                    _hdrpShadowCastersSrcIdxScratch.Clear();
+                    _transparentSrcIdxScratch.Clear();
+                    _hdrpDecalsSrcIdxScratch.Clear();
+                    _unifiedCameraRelativeFogSourceIndices.Clear();
                     _hdrpDecalSettings = null;
                     _hasHdrpForwardDepthEqual = false;
                     _hasHdrpDeferredDepthEqual = false;
@@ -1098,16 +1411,32 @@ internal sealed partial class ShaderPreviewRenderer
                     int nonSharedVisiblePbrMaterials = 0;
                     int nonSharedOpaqueCount = 0;
                     var pbrCasters = hdrpEnvironment ? _hdrpShadowCastersScratch : _shadowCastersScratch;
+                    var pbrCasterSrcIndices = hdrpEnvironment ? _hdrpShadowCastersSrcIdxScratch : _shadowCastersSrcIdxScratch;
 
                     if (_unifiedCacheDraws.Length < draws.Count)
                     {
                         Array.Resize(ref _unifiedCacheDraws, GrowCapacity(_unifiedCacheDraws.Length, draws.Count, 128));
+                    }
+                    if (_unifiedSourceSlots.Length < draws.Count)
+                    {
+                        Array.Resize(ref _unifiedSourceSlots, GrowCapacity(_unifiedSourceSlots.Length, draws.Count, 128));
                     }
 
                     for (int i = 0; i < draws.Count; i++)
                     {
                         var origDraw = draws[i];
                         _unifiedCacheDraws[i] = origDraw;
+                        ref var srcSlot = ref _unifiedSourceSlots[i];
+                        srcSlot = new UnifiedSourceSlotMap
+                        {
+                            PrimaryBucket = UnifiedPrimaryBucket.None,
+                            PrimarySlot = -1,
+                            ShadowCasterSlot = -1,
+                            HdrpShadowCasterSlot = -1,
+                            VisibleSlot = -1,
+                            UrpPostDeferredAddSlot = -1,
+                            HdrpDistortionSlot = -1
+                        };
                         var d = origDraw;
                         if (d.HeightFog?.CameraRelativeBasis != null)
                         {
@@ -1120,6 +1449,8 @@ internal sealed partial class ShaderPreviewRenderer
 
                         if (d.PlanarPassOnly)
                         {
+                            srcSlot.PrimaryBucket = UnifiedPrimaryBucket.PlanarOnly;
+                            srcSlot.PrimarySlot = _planarOnlyScratch.Count;
                             _planarOnlyScratch.Add(d);
                             continue;
                         }
@@ -1140,6 +1471,7 @@ internal sealed partial class ShaderPreviewRenderer
                             if (options.EnableShadows && d.CastShadows != 0 && (!fbMat.Transparent || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly))
                             {
                                 pbrCasters.Add(d);
+                                pbrCasterSrcIndices.Add(i);
                             }
 
                             if (d.ShadowPassOnly || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly)
@@ -1152,10 +1484,15 @@ internal sealed partial class ShaderPreviewRenderer
                             anyLitDraw |= fbMat.IsLit;
                             anyRefractiveDraw |= fbMat.Transparent && IsRefractiveFallbackMaterial(fbMat);
                             if (options.EnableShadows && d.ReceiveShadows != 0)
+                            {
+                                srcSlot.VisibleSlot = _visibleScratch.Count;
                                 _visibleScratch.Add(d);
+                            }
                             if (fbMat.Transparent)
                             {
+                                srcSlot.PrimaryBucket = UnifiedPrimaryBucket.Transparent;
                                 _transparentScratch.Add(d);
+                                _transparentSrcIdxScratch.Add(i);
                             }
                             else
                             {
@@ -1187,7 +1524,9 @@ internal sealed partial class ShaderPreviewRenderer
                                 }
                                 anyOpaqueLit |= fbMat.IsLit;
                                 hasAnimatedOpaque |= d.HeightFog != null || _denseMeshes[meshSlot].IsMutableVertexStreams;
+                                srcSlot.PrimaryBucket = UnifiedPrimaryBucket.OpaqueLinear;
                                 _opaqueLinearScratch.Add(d);
+                                _opaqueLinearSrcIdxScratch.Add(i);
                             }
                         }
                         else
@@ -1210,11 +1549,13 @@ internal sealed partial class ShaderPreviewRenderer
                                     && (!mat.Transparent || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly))
                                 {
                                     _hdrpShadowCastersScratch.Add(d);
+                                    _hdrpShadowCastersSrcIdxScratch.Add(i);
                                 }
                             }
                             else if (options.EnableShadows && d.CastShadows != 0 && (!mat.Transparent || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly))
                             {
                                 _shadowCastersScratch.Add(d);
+                                _shadowCastersSrcIdxScratch.Add(i);
                             }
 
                             if (d.ShadowPassOnly || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly)
@@ -1236,6 +1577,7 @@ internal sealed partial class ShaderPreviewRenderer
                                 if (d.HeightFog.CameraRelativeBasis is { } fogBasis)
                                 {
                                     d = PlaceHeightFog(in d, fogBasis, eye, far);
+                                    _unifiedCameraRelativeFogSourceIndices.Add(i);
                                 }
                             }
                             else if (mat.RequiresHeightFogController)
@@ -1244,7 +1586,10 @@ internal sealed partial class ShaderPreviewRenderer
                             }
 
                             if (options.EnableShadows && d.ReceiveShadows != 0)
+                            {
+                                srcSlot.VisibleSlot = _visibleScratch.Count;
                                 _visibleScratch.Add(d);
+                            }
                             anyForwardPlusMaterial |= mat.UsesForwardPlusBuffers;
                             anyHdrpMaterial |= mat.Scene.PipelineKind == RenderPipelineKind.Hdrp;
                             anySrpMaterial |= mat.Scene.UniversalPipeline || mat.Scene.PipelineKind != RenderPipelineKind.BuiltIn;
@@ -1252,6 +1597,8 @@ internal sealed partial class ShaderPreviewRenderer
                             anyUrpSamplesCameraNormals |= mat.UsesUrpCameraNormals;
                             depthViews |= mat.DepthViews;
                             needsProbeAtlas |= mat.UsesProbeAtlas;
+                            hdrpAuxTextures |= mat.HdrpAuxiliaryTextures;
+                            hdrpShadowVariants |= mat.HdrpShadowVariants;
                             if (!mat.IsHdrpDistortionOnly && !mat.Transparent && mat.RequiresHdrpDepthPrepass)
                             {
                                 if (mat.CanUseSinglePassHdrpGBuffer)
@@ -1267,22 +1614,48 @@ internal sealed partial class ShaderPreviewRenderer
                                 || (mat.Transparent && mat.HasCameraTextures);
                             if (mat.IsHdrpDistortionOnly)
                             {
+                                srcSlot.HdrpDistortionSlot = _hdrpDistortionScratch.Count;
                                 _hdrpDistortionScratch.Add(d);
                             }
                             else
                             {
                                 if (mat.HdrpDistortionPass != null)
                                 {
+                                    srcSlot.HdrpDistortionSlot = _hdrpDistortionScratch.Count;
                                     _hdrpDistortionScratch.Add(d);
                                 }
                                 if (mat.IsHdrpMeshDecal)
+                                {
+                                    srcSlot.PrimaryBucket = UnifiedPrimaryBucket.HdrpDecal;
                                     _hdrpDecals.Add(d);
+                                    _hdrpDecalsSrcIdxScratch.Add(i);
+                                }
                                 else if (mat.IsUrpMeshDecal)
                                 {
-                                    if (mat.IsUrpDBufferMeshDecal) _urpDBufferMeshDecalsScratch.Add(d);
-                                    else if (mat.IsUrpGBufferMeshDecal) _urpGBufferMeshDecalsScratch.Add(d);
-                                    else if (mat.IsUrpScreenSpaceMeshDecal) _urpScreenSpaceMeshDecalsScratch.Add(d);
-                                    else if (mat.IsUrpEmissiveOnlyMeshDecal) _urpEmissiveMeshDecalsScratch.Add(d);
+                                    if (mat.IsUrpDBufferMeshDecal)
+                                    {
+                                        srcSlot.PrimaryBucket = UnifiedPrimaryBucket.UrpDBufferMeshDecal;
+                                        srcSlot.PrimarySlot = _urpDBufferMeshDecalsScratch.Count;
+                                        _urpDBufferMeshDecalsScratch.Add(d);
+                                    }
+                                    else if (mat.IsUrpGBufferMeshDecal)
+                                    {
+                                        srcSlot.PrimaryBucket = UnifiedPrimaryBucket.UrpGBufferMeshDecal;
+                                        srcSlot.PrimarySlot = _urpGBufferMeshDecalsScratch.Count;
+                                        _urpGBufferMeshDecalsScratch.Add(d);
+                                    }
+                                    else if (mat.IsUrpScreenSpaceMeshDecal)
+                                    {
+                                        srcSlot.PrimaryBucket = UnifiedPrimaryBucket.UrpScreenSpaceMeshDecal;
+                                        srcSlot.PrimarySlot = _urpScreenSpaceMeshDecalsScratch.Count;
+                                        _urpScreenSpaceMeshDecalsScratch.Add(d);
+                                    }
+                                    else if (mat.IsUrpEmissiveOnlyMeshDecal)
+                                    {
+                                        srcSlot.PrimaryBucket = UnifiedPrimaryBucket.UrpEmissiveMeshDecal;
+                                        srcSlot.PrimarySlot = _urpEmissiveMeshDecalsScratch.Count;
+                                        _urpEmissiveMeshDecalsScratch.Add(d);
+                                    }
                                     if (mat.HasCameraTextures)
                                     {
                                         anyOpaqueSamplesCamera = true;
@@ -1291,7 +1664,9 @@ internal sealed partial class ShaderPreviewRenderer
                                 }
                                 else if (mat.Transparent)
                                 {
+                                    srcSlot.PrimaryBucket = UnifiedPrimaryBucket.Transparent;
                                     _transparentScratch.Add(d);
+                                    _transparentSrcIdxScratch.Add(i);
                                     if (mat.HasCameraTextures) anyTransparentSamplesCamera = true;
                                 }
                                 else if (mat.IsDeferredGBuffer)
@@ -1299,14 +1674,27 @@ internal sealed partial class ShaderPreviewRenderer
                                     bool isAnimDef = d.HeightFog != null || mat.Scene.IsAnimated || _denseMeshes[meshSlot].IsMutableVertexStreams || mat.Scene.Geometry == ShaderPreviewGeometry.Particles;
                                     hasAnimatedOpaque |= isAnimDef;
                                     hasAnimatedDeferredOpaque |= isAnimDef;
-                                    var deferredTargetList = mat.Scene.PipelineKind == RenderPipelineKind.Hdrp
-                                        ? _hdrpDeferredScratch
-                                        : mat.Scene.PipelineKind == RenderPipelineKind.BuiltIn
-                                            ? _builtinDeferredScratch
-                                            : _opaqueDeferredScratch;
-                                    deferredTargetList.Add(d);
+                                    if (mat.Scene.PipelineKind == RenderPipelineKind.Hdrp)
+                                    {
+                                        srcSlot.PrimaryBucket = UnifiedPrimaryBucket.HdrpDeferred;
+                                        _hdrpDeferredScratch.Add(d);
+                                        _hdrpDeferredSrcIdxScratch.Add(i);
+                                    }
+                                    else if (mat.Scene.PipelineKind == RenderPipelineKind.BuiltIn)
+                                    {
+                                        srcSlot.PrimaryBucket = UnifiedPrimaryBucket.BuiltinDeferred;
+                                        _builtinDeferredScratch.Add(d);
+                                        _builtinDeferredSrcIdxScratch.Add(i);
+                                    }
+                                    else
+                                    {
+                                        srcSlot.PrimaryBucket = UnifiedPrimaryBucket.OpaqueDeferred;
+                                        _opaqueDeferredScratch.Add(d);
+                                        _opaqueDeferredSrcIdxScratch.Add(i);
+                                    }
                                     if (mat.Scene.PipelineKind == RenderPipelineKind.Urp && mat.PostDeferredAddPasses is { Length: > 0 })
                                     {
+                                        srcSlot.UrpPostDeferredAddSlot = _urpPostDeferredAddScratch.Count;
                                         _urpPostDeferredAddScratch.Add(d);
                                     }
                                     if (mat.HasCameraTextures)
@@ -1322,7 +1710,9 @@ internal sealed partial class ShaderPreviewRenderer
                                 else if (mat.IsLinear)
                                 {
                                     hasAnimatedOpaque |= d.HeightFog != null || mat.Scene.IsAnimated || _denseMeshes[meshSlot].IsMutableVertexStreams || mat.Scene.Geometry == ShaderPreviewGeometry.Particles;
+                                    srcSlot.PrimaryBucket = UnifiedPrimaryBucket.OpaqueLinear;
                                     _opaqueLinearScratch.Add(d);
+                                    _opaqueLinearSrcIdxScratch.Add(i);
                                     nativeLinearCount++;
                                     anyHdrpForwardAo |= mat.UsesHdrpAmbientOcclusion;
                                     if (mat.HasCameraTextures)
@@ -1343,7 +1733,9 @@ internal sealed partial class ShaderPreviewRenderer
                                 else
                                 {
                                     hasAnimatedOpaque |= d.HeightFog != null || mat.Scene.IsAnimated || _denseMeshes[meshSlot].IsMutableVertexStreams || mat.Scene.Geometry == ShaderPreviewGeometry.Particles;
+                                    srcSlot.PrimaryBucket = UnifiedPrimaryBucket.OpaqueGamma;
                                     _opaqueGammaScratch.Add(d);
+                                    _opaqueGammaSrcIdxScratch.Add(i);
                                     if (mat.HasCameraTextures)
                                     {
                                         anyOpaqueSamplesCamera = true;
@@ -1364,31 +1756,34 @@ internal sealed partial class ShaderPreviewRenderer
                     if (!hdrpEnvironment && anyHdrpMaterial)
                     {
                         // The material can identify HDRP even when the scene has no pipeline metadata.
-                        foreach (ref readonly var caster in CollectionsMarshal.AsSpan(_shadowCastersScratch))
+                        var shadowCastersSpan = CollectionsMarshal.AsSpan(_shadowCastersScratch);
+                        var shadowSrcSpan = CollectionsMarshal.AsSpan(_shadowCastersSrcIdxScratch);
+                        for (int sc = 0; sc < shadowCastersSpan.Length; sc++)
                         {
-                            if (caster.IsFallbackPbr)
+                            if (shadowCastersSpan[sc].IsFallbackPbr)
                             {
-                                _hdrpShadowCastersScratch.Add(caster);
+                                _hdrpShadowCastersScratch.Add(shadowCastersSpan[sc]);
+                                _hdrpShadowCastersSrcIdxScratch.Add(shadowSrcSpan[sc]);
                             }
                         }
                     }
                     LastFrameMaterialPrepMilliseconds = Stopwatch.GetElapsedTime(materialPrepStart).TotalMilliseconds;
                     long sortBatchStart = Stopwatch.GetTimestamp();
-                    SortOpaqueDrawsRadix(_shadowCastersScratch, isShadowPass: true);
-                    SortOpaqueDrawsRadix(_hdrpShadowCastersScratch, isShadowPass: true);
+                    SortOpaqueDrawsRadix(_shadowCastersScratch, isShadowPass: true, srcIndices: _shadowCastersSrcIdxScratch);
+                    SortOpaqueDrawsRadix(_hdrpShadowCastersScratch, isShadowPass: true, srcIndices: _hdrpShadowCastersSrcIdxScratch);
                     // Compare per-object data with the transform table and one constant buffer per material.
                     long instancedOpaqueCount = multiplePbrMeshes ? nonSharedOpaqueCount : totalPbrOpaqueCount;
                     long instancedVisibleMaterials = multiplePbrMeshes ? nonSharedVisiblePbrMaterials : visiblePbrMaterials;
                     instanceByMaterial = canInstanceByMaterial &&
                         instancedOpaqueCount * (FallbackMdiDrawData.SizeInBytes - FallbackInstanceData.SizeInBytes) >
                         instancedVisibleMaterials * AlignCbRingSize(FallbackObjectCb.SizeInBytes);
-                    SortOpaqueDrawsRadix(_opaqueLinearScratch, instanceByMaterial: instanceByMaterial && !multiplePbrMeshes);
-                    SortOpaqueDrawsRadix(_opaqueDeferredScratch);
-                    SortOpaqueDrawsRadix(_builtinDeferredScratch);
-                    SortOpaqueDrawsRadix(_hdrpDeferredScratch);
-                    SortOpaqueDrawsRadix(_opaqueGammaScratch);
-                    if (_transparentScratch.Count > 1) _transparentScratch.Sort(_transparentSortComparison);
-                    if (_hdrpDecals.Count > 1) _hdrpDecals.Sort(_decalSortComparison);
+                    SortOpaqueDrawsRadix(_opaqueLinearScratch, instanceByMaterial: instanceByMaterial && !multiplePbrMeshes, srcIndices: _opaqueLinearSrcIdxScratch);
+                    SortOpaqueDrawsRadix(_opaqueDeferredScratch, srcIndices: _opaqueDeferredSrcIdxScratch);
+                    SortOpaqueDrawsRadix(_builtinDeferredScratch, srcIndices: _builtinDeferredSrcIdxScratch);
+                    SortOpaqueDrawsRadix(_hdrpDeferredScratch, srcIndices: _hdrpDeferredSrcIdxScratch);
+                    SortOpaqueDrawsRadix(_opaqueGammaScratch, srcIndices: _opaqueGammaSrcIdxScratch);
+                    SortTransparentScratchWithSourceIndices();
+                    SortHdrpDecalsWithSourceIndices();
                     LastFrameSortAndBatchMilliseconds = Stopwatch.GetElapsedTime(sortBatchStart).TotalMilliseconds;
 
                     _unifiedCacheDrawCount = draws.Count;
@@ -1430,6 +1825,8 @@ internal sealed partial class ShaderPreviewRenderer
                     _unifiedCacheNativeLinearCount = nativeLinearCount;
                     _unifiedCacheInstanceByMaterial = instanceByMaterial;
                     _unifiedCacheMultiplePbrMeshes = multiplePbrMeshes;
+                    _unifiedCacheHdrpAuxTextures = hdrpAuxTextures;
+                    _unifiedCacheHdrpShadowVariants = hdrpShadowVariants;
                     _unifiedCacheHasHdrpForwardDepthEqual = _hasHdrpForwardDepthEqual;
                     _unifiedCacheHasHdrpDeferredDepthEqual = _hasHdrpDeferredDepthEqual;
                     _unifiedCacheHasHdrpDeferredRequiresPrepass = _hasHdrpDeferredRequiresPrepass;
@@ -1459,7 +1856,7 @@ internal sealed partial class ShaderPreviewRenderer
                 LastFramePreparationMilliseconds = Stopwatch.GetElapsedTime(preparationStart).TotalMilliseconds;
 
                 var rendered = _readback.AcquireViewportIndices() ?? AcquireRenderedSet();
-                double prepWaitMs = profiler?.WaitMilliseconds ?? 0.0;
+                SwitchTimingPhase(FrameTimingPhase.CommandRecord);
                 long drawStart = Stopwatch.GetTimestamp();
                 profiler?.BeginDraw();
 
@@ -1664,7 +2061,10 @@ internal sealed partial class ShaderPreviewRenderer
                 // 3. Prepare Fallback PBR Frame CB once if any fallback draw exists
                 if (anyFallbackDraw)
                 {
-                    PrepareFallbackSceneFrameCb(frameCtx);
+                    using (BeginTimingPhase(FrameTimingPhase.BufferUpload))
+                    {
+                        PrepareFallbackSceneFrameCb(frameCtx);
+                    }
                 }
 
                 bool gpuCullActive = IsGpuOcclusionCullingActive(options);
@@ -1693,13 +2093,23 @@ internal sealed partial class ShaderPreviewRenderer
                     InvalidateGpuOcclusionHistory();
                 }
 
+                bool litAo = ssaoAllowed && frameCtx.HasHdrpLitDraws && IsHdrpSsaoActive(frameCtx);
+                frameCtx.HdrpLitContactShadows = frameCtx.HasHdrpLitDraws && options.EnableShadows
+                    && frameCtx.HasHdrpVolumeState
+                    && frameCtx.HdrpVolumeState.ContactShadows is { Enable: true, Opacity: > 1e-4f, Length: > 1e-4f };
+                bool forwardAo = litAo || (ssaoAllowed && anyHdrpForwardAo && IsHdrpSsaoActive(frameCtx));
+                bool needPostPrepassFullDepth = forwardAo || frameCtx.HdrpLitContactShadows;
+                bool renderedForwardFullDepth = false;
+                bool renderedDeferredFullDepth = false;
+
                 if (frameCtx.IsHdrpScene)
                 {
                     LastUrpDepthPrepassRan = false;
                     frameCtx.UrpDepthPrepassReady = false;
                     frameCtx.UrpSplitCameraTextureOpaques = false;
                     ExecuteHdrpCustomPassesAtPoint(0, frameCtx, rendered, token);
-                    RenderHdrpPrepass(_opaqueLinearScratch, frameCtx, rendered, token);
+                    RenderHdrpPrepass(_opaqueLinearScratch, frameCtx, rendered, token,
+                        needPostPrepassFullDepth, out renderedForwardFullDepth, out renderedDeferredFullDepth);
                 }
                 else
                 {
@@ -1717,26 +2127,37 @@ internal sealed partial class ShaderPreviewRenderer
                         token);
                 }
 
-                bool litAo = ssaoAllowed && frameCtx.HasHdrpLitDraws && IsHdrpSsaoActive(frameCtx);
-                frameCtx.HdrpLitContactShadows = frameCtx.HasHdrpLitDraws && options.EnableShadows
-                    && frameCtx.HasHdrpVolumeState
-                    && frameCtx.HdrpVolumeState.ContactShadows is { Enable: true, Opacity: > 1e-4f, Length: > 1e-4f };
-                bool forwardAo = litAo || (ssaoAllowed && anyHdrpForwardAo && IsHdrpSsaoActive(frameCtx));
-                if (forwardAo || frameCtx.HdrpLitContactShadows)
+                if (needPostPrepassFullDepth)
                 {
-                    bool prevFullPrepass = _hdrpDecalFullPrepass;
-                    _hdrpDecalFullPrepass = true;
-                    if (gpuCullActive)
+                    bool needRemainingForward = !renderedForwardFullDepth && _opaqueLinearScratch.Count > 0;
+                    bool needRemainingDeferred = !renderedDeferredFullDepth && _hdrpDeferredScratch.Count > 0;
+                    if (needRemainingForward || needRemainingDeferred)
                     {
-                        DrawOpaqueListGpuCulled(default, _opaqueLinearScratch, frameCtx, rendered, token, depthOnly: true);
-                        DrawOpaqueListGpuCulled(default, _hdrpDeferredScratch, frameCtx, rendered, token, depthOnly: true);
+                        bool prevFullPrepass = _hdrpDecalFullPrepass;
+                        _hdrpDecalFullPrepass = true;
+                        try
+                        {
+                            if (gpuCullActive)
+                            {
+                                if (needRemainingForward)
+                                    DrawOpaqueListGpuCulled(default, _opaqueLinearScratch, frameCtx, rendered, token, depthOnly: true);
+                                if (needRemainingDeferred)
+                                    DrawOpaqueListGpuCulled(default, _hdrpDeferredScratch, frameCtx, rendered, token, depthOnly: true);
+                            }
+                            else
+                            {
+                                if (needRemainingForward)
+                                    DrawGeometryList(_opaqueLinearScratch, frameCtx, rendered, token, default, depthOnly: true);
+                                if (needRemainingDeferred)
+                                    DrawGeometryList(_hdrpDeferredScratch, frameCtx, rendered, token, default, depthOnly: true);
+                            }
+                            LastFrameHdrpDepthPrepassCount++;
+                        }
+                        finally
+                        {
+                            _hdrpDecalFullPrepass = prevFullPrepass;
+                        }
                     }
-                    else
-                    {
-                        DrawGeometryList(_opaqueLinearScratch, frameCtx, rendered, token, default, depthOnly: true);
-                        DrawGeometryList(_hdrpDeferredScratch, frameCtx, rendered, token, default, depthOnly: true);
-                    }
-                    _hdrpDecalFullPrepass = prevFullPrepass;
                     if (frameCtx.HasHdrpLitDraws)
                         DrawHdrpLitDepth(frameCtx, token);
                     if (forwardAo)
@@ -1750,8 +2171,8 @@ internal sealed partial class ShaderPreviewRenderer
                 frameCtx.HdrpLitSsr = ssrAllowed && anyOpaqueLit && frameCtx.HasHdrpLitDraws && frameCtx.AdvancedPostFx.HasSsr;
                 if (frameCtx.HdrpLitSsr)
                     PrepareLitSsr(frameCtx);
-                else if (_litSsrTargets != null)
-                    ReleaseLitSsrTargets();
+                else
+                    TickLitSsrIdleRetention();
                 if (litAo || frameCtx.HdrpLitContactShadows || (frameCtx.HasHdrpLitDraws &&
                     (frameCtx.HdrpFog.Enabled || frameCtx.HdrpAutoExposureActive || frameCtx.PlanarReflectionReady || frameCtx.HdrpLitSsr)))
                     PrepareHdrpLitScreen(frameCtx);
@@ -2241,8 +2662,8 @@ internal sealed partial class ShaderPreviewRenderer
 
                 if (frameCtx.HdrpSubsurfaceActive)
                     RenderHdrpSubsurface(frameCtx);
-                else if (_subsurfaceTargets != null)
-                    ReleaseSubsurfaceTargets();
+                else
+                    TickSubsurfaceIdleRetention();
 
                 // 5.7 Optional Post-Opaque Advanced Effects: APV Spatial SH, Planar Reflection Composite, SSR, Volumetric Fog
                 bool needPostOpaqueApv = frameCtx.ApvActive
@@ -2299,14 +2720,31 @@ internal sealed partial class ShaderPreviewRenderer
                 // Optional GPU copy for refractive transparents/water, HDRP pyramids/normal buffer/motion vectors, or explicit URP opaque/depth texture requirements
                 if (frameCtx.IsHdrpScene)
                 {
-                    BuildHdrpNormalBuffer(frameCtx);
-                    BuildHdrpDepthPyramid(frameCtx);
+                    var activeHdrpAux = hdrpAuxTextures | CollectActiveHdrpCustomPassAuxiliaryTextures(frameCtx, afterOpaqueOnly: true);
+                    bool needNormal2D = (activeHdrpAux & HdrpAuxiliaryTextureMask.NormalBuffer2D) != 0;
+                    bool needNormalArray = (activeHdrpAux & HdrpAuxiliaryTextureMask.NormalBufferArray) != 0;
+                    if (needNormal2D || needNormalArray)
+                    {
+                        BuildHdrpNormalBuffer(frameCtx, needArray: needNormalArray);
+                    }
+
+                    bool needDepth2D = (activeHdrpAux & HdrpAuxiliaryTextureMask.DepthPyramid2D) != 0;
+                    bool needDepthArray = (activeHdrpAux & HdrpAuxiliaryTextureMask.DepthPyramidArray) != 0;
+                    if (needDepth2D || needDepthArray)
+                    {
+                        BuildHdrpDepthPyramid(frameCtx, needArray: needDepthArray);
+                    }
+
                     RenderHdrpMotionVectors(frameCtx, token);
                     ExecuteHdrpCustomPassesAtPoint(5, frameCtx, rendered, token);
-                    if (anyTransparentSamplesCamera || _transparentScratch.Count > 0 || _hdrpCustomPassOrdered.Count > 0)
+
+                    bool needColor2D = (activeHdrpAux & HdrpAuxiliaryTextureMask.ColorPyramid2D) != 0;
+                    bool needColorArray = (activeHdrpAux & HdrpAuxiliaryTextureMask.ColorPyramidArray) != 0;
+                    if (needColor2D || needColorArray)
                     {
-                        BuildHdrpColorPyramid(frameCtx);
+                        BuildHdrpColorPyramid(frameCtx, needArray: needColorArray);
                     }
+
                     ExecuteHdrpCustomPassesAtPoint(7, frameCtx, rendered, token);
                     ExecuteHdrpCustomPassesAtPoint(6, frameCtx, rendered, token);
                     ExecuteHdrpCustomPassesAtPoint(4, frameCtx, rendered, token);
@@ -2428,9 +2866,14 @@ internal sealed partial class ShaderPreviewRenderer
                     LastFramePostProcessingMilliseconds = Stopwatch.GetElapsedTime(postProcessingStart).TotalMilliseconds;
                     long skipCopyStart = Stopwatch.GetTimestamp();
                     profiler?.BeginOutput();
-                    Half[]? skippedHdr = options.CaptureHdrPixels
-                        ? _readback.ReadRawHdrPixelsCopy(_target, width, height)
-                        : null;
+                    Half[]? skippedHdr = null;
+                    if (options.CaptureHdrPixels)
+                    {
+                        using (BeginTimingPhase(FrameTimingPhase.ReadbackCopy))
+                        {
+                            skippedHdr = _readback.ReadRawHdrPixelsCopy(_target, width, height);
+                        }
+                    }
                     nint skippedSharedHandle = 0;
                     int skippedSlot = -1;
                     byte[] skippedPixels = Array.Empty<byte>();
@@ -2444,7 +2887,6 @@ internal sealed partial class ShaderPreviewRenderer
                             skippedGlSlot = glSkip.AcquirePresentation(width, height);
                             SetExternalPresentTarget(skippedGlSlot.Target);
                         }
-                        long presentSkipStart = (options.UseSharedPresent || HasExternalPresentTarget) ? Stopwatch.GetTimestamp() : 0;
                         skippedPixels = ExecuteGpuAcesTonemapAndPresent(
                             _target,
                             width,
@@ -2456,10 +2898,6 @@ internal sealed partial class ShaderPreviewRenderer
                             out skippedSharedHandle,
                             out skippedSlot,
                             passThroughGamma: false);
-                        if (presentSkipStart != 0)
-                        {
-                            LastFramePresentMilliseconds = Stopwatch.GetElapsedTime(presentSkipStart).TotalMilliseconds;
-                        }
                         if (profiler is { NeedsOutputEnd: true })
                         {
                             profiler.EndOutputWithoutTransfer();
@@ -2471,26 +2909,17 @@ internal sealed partial class ShaderPreviewRenderer
                         {
                             profiler.EndOutputWithoutTransfer();
                         }
-                        long submitSkipStart = Stopwatch.GetTimestamp();
-                        if (_device is D3D11PreviewDevice d3d11Skip && LastFrameInstancedInstanceCount > FallbackInstanceData.MaxInstances)
-                            d3d11Skip.Flush();
-                        else
-                            _device.SubmitOffscreenFrame();
-                        LastFrameSubmitMilliseconds = Stopwatch.GetElapsedTime(submitSkipStart).TotalMilliseconds;
+                        using (BeginTimingPhase(FrameTimingPhase.Submit))
+                        {
+                            if (_device is D3D11PreviewDevice d3d11Skip && LastFrameInstancedInstanceCount > FallbackInstanceData.MaxInstances)
+                                d3d11Skip.Flush();
+                            else
+                                _device.SubmitOffscreenFrame();
+                        }
                     }
                     LastFrameFinalCopyMilliseconds = Stopwatch.GetElapsedTime(skipCopyStart).TotalMilliseconds;
                     LastFrameGpuMetrics = profiler?.Complete();
-                    if (profiler != null)
-                    {
-                        LastFrameWaitMilliseconds = profiler.LastRecordedWaitMilliseconds;
-                        LastFrameCpuCopyMilliseconds = profiler.LastRecordedCpuCopyMilliseconds;
-                        LastFrameSynchronousReadMilliseconds = profiler.LastRecordedSynchronousReadMilliseconds;
-                    }
-                    double drawStageWaitSkipMs = Math.Max(0.0, LastFrameWaitMilliseconds - prepWaitMs);
-                    LastFrameRecordMilliseconds = Math.Max(0.0,
-                        (LastFrameDrawMilliseconds + LastFramePostProcessingMilliseconds + LastFrameFinalCopyMilliseconds)
-                        - LastFrameSubmitMilliseconds - drawStageWaitSkipMs - LastFrameCpuCopyMilliseconds
-                        - LastFrameSynchronousReadMilliseconds - LastFramePresentMilliseconds);
+                    FinalizeFrameTimingBreakdown(profiler);
                     return new Scene3DShaderFrame(
                         Width: width,
                         Height: height,
@@ -2734,7 +3163,10 @@ internal sealed partial class ShaderPreviewRenderer
                 if (options.CaptureHdrPixels)
                 {
                     _device.ClearBindings();
-                    hdrPixels = _readback.ReadRawHdrPixelsCopy(spatialHdr, width, height);
+                    using (BeginTimingPhase(FrameTimingPhase.ReadbackCopy))
+                    {
+                        hdrPixels = _readback.ReadRawHdrPixelsCopy(spatialHdr, width, height);
+                    }
                 }
 
                 OpenGlPreviewDevice.PresentSlot? openGlSlot = null;
@@ -2835,18 +3267,11 @@ internal sealed partial class ShaderPreviewRenderer
                         RenderGpuUiOverlayPassIfActive(finalTarget.Texture, width, height, frameCtx);
                         sharedHandle = finalTarget.SharedHandle;
                         presentSlotIndex = finalTarget.Slot;
-                        long presentOverlayStart = (options.UseSharedPresent || HasExternalPresentTarget) ? Stopwatch.GetTimestamp() : 0;
-                        presentPixels = _readback.CompletePresentation(finalTarget.Texture, width, height,
-                            options.RequireCpuReadback, options.ReuseReadbackBuffer);
-                        if (presentOverlayStart != 0)
-                        {
-                            LastFramePresentMilliseconds = Stopwatch.GetElapsedTime(presentOverlayStart).TotalMilliseconds;
-                        }
+                        presentPixels = CompletePresentationTimed(finalTarget.Texture, width, height, options);
                     }
                 }
                 else
                 {
-                    long presentMainStart = (options.UseSharedPresent || HasExternalPresentTarget) ? Stopwatch.GetTimestamp() : 0;
                     presentPixels = frameCtx.HasHdrpVolumeState
                         ? ExecuteGpuHdrpTonemapAndPresent(
                             spatialHdr,
@@ -2879,10 +3304,6 @@ internal sealed partial class ShaderPreviewRenderer
                                 out sharedHandle,
                                 out presentSlotIndex,
                                 passThroughGamma: pureGammaNoTonemap);
-                    if (presentMainStart != 0)
-                    {
-                        LastFramePresentMilliseconds = Stopwatch.GetElapsedTime(presentMainStart).TotalMilliseconds;
-                    }
                 }
                 float[] depthBuffer = CaptureDiagnosticDepthBufferIfRequested(frameCtx, in projection, options);
                 int[]? objectIdBuffer = null;
@@ -2898,12 +3319,13 @@ internal sealed partial class ShaderPreviewRenderer
                     {
                         profiler.EndOutputWithoutTransfer();
                     }
-                    long submitStart = Stopwatch.GetTimestamp();
-                    if (_device is D3D11PreviewDevice d3d11 && LastFrameInstancedInstanceCount > FallbackInstanceData.MaxInstances)
-                        d3d11.Flush();
-                    else
-                        _device.SubmitOffscreenFrame();
-                    LastFrameSubmitMilliseconds = Stopwatch.GetElapsedTime(submitStart).TotalMilliseconds;
+                    using (BeginTimingPhase(FrameTimingPhase.Submit))
+                    {
+                        if (_device is D3D11PreviewDevice d3d11 && LastFrameInstancedInstanceCount > FallbackInstanceData.MaxInstances)
+                            d3d11.Flush();
+                        else
+                            _device.SubmitOffscreenFrame();
+                    }
                 }
                 else if (profiler is { NeedsOutputEnd: true })
                 {
@@ -2911,17 +3333,7 @@ internal sealed partial class ShaderPreviewRenderer
                 }
                 LastFrameFinalCopyMilliseconds = Stopwatch.GetElapsedTime(finalCopyStart).TotalMilliseconds;
                 LastFrameGpuMetrics = profiler?.Complete();
-                if (profiler != null)
-                {
-                    LastFrameWaitMilliseconds = profiler.LastRecordedWaitMilliseconds;
-                    LastFrameCpuCopyMilliseconds = profiler.LastRecordedCpuCopyMilliseconds;
-                    LastFrameSynchronousReadMilliseconds = profiler.LastRecordedSynchronousReadMilliseconds;
-                }
-                double drawStageWaitMs = Math.Max(0.0, LastFrameWaitMilliseconds - prepWaitMs);
-                LastFrameRecordMilliseconds = Math.Max(0.0,
-                    (LastFrameDrawMilliseconds + LastFramePostProcessingMilliseconds + LastFrameFinalCopyMilliseconds)
-                    - LastFrameSubmitMilliseconds - drawStageWaitMs - LastFrameCpuCopyMilliseconds
-                    - LastFrameSynchronousReadMilliseconds - LastFramePresentMilliseconds);
+                FinalizeFrameTimingBreakdown(profiler);
 
                 _prevFrameViewProj = frameCtx.ViewProj;
                 _prevFrameEye = frameCtx.Eye;

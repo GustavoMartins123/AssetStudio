@@ -265,6 +265,7 @@ internal sealed partial class ShaderPreviewRenderer
             _hdrpDirectionalShadowDataBufferBytes = 0;
             _hdrpDirectionalShadowDataBuffer104 = default;
             _hdrpDirectionalShadowDataBuffer104Bytes = 0;
+            _hdrpDirShadowData80Version = -1;
             _hdrpDirShadowData104Version = -1;
             _hdrpDirShadowDataUploadedHash = 0;
             _hdrpDirShadowDataUploadedBytes = 0;
@@ -273,6 +274,7 @@ internal sealed partial class ShaderPreviewRenderer
             _hdrpShadowDatasBuffer240 = default;
             _hdrpShadowDatasBuffer240Bytes = 0;
             _hdrpShadowDatasSlotCount = 0;
+            _hdrpShadowDatas208Version = -1;
             _hdrpShadowDatas240Version = -1;
             _hdrpShadowDatasUploadedHash = 0;
             _hdrpShadowDatasUploadedBytes = 0;
@@ -280,6 +282,7 @@ internal sealed partial class ShaderPreviewRenderer
             _hdrpDirShadowCached = false;
             _hdrpDirShadowDynamicHash = 0;
             _hdrpDirShadowDynamicCount = 0;
+            _hdrpDirShadowDynamicHasTimeAnimated = false;
             Array.Clear(_hdrpCascadeCache);
             Array.Clear(_hdrpPunctualTileSlots);
             _hdrpShadowCastersScratch.Clear();

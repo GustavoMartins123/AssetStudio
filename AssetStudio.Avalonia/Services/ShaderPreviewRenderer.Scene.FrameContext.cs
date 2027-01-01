@@ -529,17 +529,11 @@ internal sealed partial class ShaderPreviewRenderer
 
             if ((anyForwardPlusMaterial || urpForwardPlusActive) && (options.UnifiedMode || ctx.HasDynamicAdditionalLights))
             {
-                UploadForwardPlusStructuredBuffers(ctx.PackedAdditionalLinear);
-                UploadOrResizeMutableStructuredBuffer(
-                    ref _dynamicForwardPlusZBinSb4,
-                    ref _dynamicForwardPlusZBinSb4ByteLen,
-                    ctx.PackedAdditionalLinear.ZBinBufferBytes,
-                    stride: 4);
-                UploadOrResizeMutableStructuredBuffer(
-                    ref _dynamicForwardPlusTileSb4,
-                    ref _dynamicForwardPlusTileSb4ByteLen,
-                    ctx.PackedAdditionalLinear.TileBufferBytes,
-                    stride: 4);
+                using (BeginTimingPhase(FrameTimingPhase.BufferUpload))
+                {
+                    UploadForwardPlusStructuredBuffers(ctx.PackedAdditionalLinear);
+                    UploadForwardPlusStructuredBuffers4(ctx.PackedAdditionalLinear);
+                }
             }
 
             bool isHdrp = anyHdrpMaterial || sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;

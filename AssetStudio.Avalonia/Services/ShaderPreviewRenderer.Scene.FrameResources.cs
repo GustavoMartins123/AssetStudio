@@ -54,10 +54,10 @@ internal sealed partial class ShaderPreviewRenderer
 
             ReleaseGBufferTargets();
             var usage = PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource;
-            _gbuffer0 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[0], usage));
-            _gbuffer1 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[1], usage | PreviewTextureUsage.CopySource));
-            _gbuffer2 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[2], usage));
-            _gbuffer3 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[3], usage));
+            _gbuffer0 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[0], usage) { OptimizedClearColor = System.Numerics.Vector4.Zero });
+            _gbuffer1 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[1], usage | PreviewTextureUsage.CopySource) { OptimizedClearColor = System.Numerics.Vector4.Zero });
+            _gbuffer2 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[2], usage) { OptimizedClearColor = new System.Numerics.Vector4(-2f, -2f, -2f, -2f) });
+            _gbuffer3 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[3], usage) { OptimizedClearColor = System.Numerics.Vector4.Zero });
             _device.TagTextureCategory(_gbuffer0, GpuMemoryCategory.RenderTargets);
             _device.TagTextureCategory(_gbuffer1, GpuMemoryCategory.RenderTargets);
             _device.TagTextureCategory(_gbuffer2, GpuMemoryCategory.RenderTargets);
@@ -78,7 +78,10 @@ internal sealed partial class ShaderPreviewRenderer
                 width,
                 height,
                 PreviewTextureFormat.Rgba8Unorm,
-                PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource)
+            {
+                OptimizedClearColor = System.Numerics.Vector4.One
+            });
             _device.TagTextureCategory(_urpGbuffer5, GpuMemoryCategory.RenderTargets);
         }
 
@@ -226,6 +229,16 @@ internal sealed partial class ShaderPreviewRenderer
                 _depthCopy = _frameTargets.DepthCopy;
                 _opaqueCopyVersion++;
                 _builtinGammaOpaqueCopyVersion = -1;
+                if (_subsurfaceTargets != null && (_subsurfaceWidth != width || _subsurfaceHeight != height))
+                    ReleaseSubsurfaceTargets();
+                if (_litSsrTargets != null && (_ssrWidth != width || _ssrHeight != height))
+                    ReleaseLitSsrTargets();
+                if (_highlightMask.IsValid && (_highlightWidth != width || _highlightHeight != height))
+                    ReleaseHighlightPlusResources();
+                if ((_hdrpColorPyramid.IsValid && (_hdrpColorPyramidWidth != width || _hdrpColorPyramidHeight != height))
+                    || (_hdrpDepthPyramid.IsValid && (_hdrpDepthPyramidWidth != width || _hdrpDepthPyramidHeight != height))
+                    || (_hdrpNormalBuffer.IsValid && (_hdrpNormalBufferWidth != width || _hdrpNormalBufferHeight != height)))
+                    ReleaseHdrpAuxiliaryRenderTargets();
             }
             EnsureDecalTargets();
         }

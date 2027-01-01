@@ -1215,8 +1215,7 @@ internal sealed partial class ShaderPreviewRenderer
                     }
                     finally
                     {
-                        _device.UnmapDynamicBuffer(_cbRingBuffer);
-                        _cbRingOffset = writeOffset;
+                        EndCbRingChunkMap(startOffset, writeOffset);
                     }
                 }
 

@@ -208,7 +208,24 @@ public static partial class VisualPerformanceBenchmark
             long RootCbvCalls, long RootCbvReuses, long RootConstantCalls,
             long LegacyBarrierCount, long LegacyBarrierGroups, long TableCacheHits,
             long MultiDrawIndirectCalls, long MultiDrawIndirectCountCalls, long IndirectCommandsExecuted,
-            int BindlessActiveViewSlots);
+            int BindlessActiveViewSlots,
+            long DescriptorsCreated = 0,
+            long DescriptorsCreatedDelta = 0,
+            long PersistentSrvTableHits = 0,
+            long PersistentSrvTableHitsDelta = 0,
+            long PersistentSrvTableMisses = 0,
+            long PersistentSrvTableEvictions = 0,
+            int PersistentSrvActiveTables = 0,
+            long ParallelRecordPasses = 0,
+            long ParallelRecordPassesDelta = 0,
+            long ParallelDrawPacketsRecorded = 0,
+            long ParallelDrawPacketsRecordedDelta = 0,
+            long ParallelCommandListsSubmitted = 0,
+            long ParallelWorkerListsDelta = 0,
+            int ParallelActiveWorkers = 0,
+            double ParallelCaptureMillisecondsDelta = 0.0,
+            double ParallelRecordMillisecondsDelta = 0.0,
+            double ParallelJoinMillisecondsDelta = 0.0);
 
         private struct BufferedFrameSample
         {
@@ -299,6 +316,9 @@ public static partial class VisualPerformanceBenchmark
         private int _gpuDuplicateFrameIds;
         private int _gc0Start, _gc1Start, _gc2Start;
         private long _d3d12PsoStart, _d3d12HeapSwitchStart, _d3d12DynUploadStart;
+        private long _d3d12DescriptorsCreatedStart, _d3d12PersistentSrvHitsStart;
+        private long _d3d12ParallelPassesStart, _d3d12ParallelPacketsStart, _d3d12ParallelListsStart, _d3d12ParallelWorkerSumStart;
+        private double _d3d12ParallelCaptureMsStart, _d3d12ParallelRecordMsStart, _d3d12ParallelJoinMsStart;
         private long _peakRam, _peakTracked, _allocationStart, _processAllocationStart;
         private long? _peakDriver;
         private long _sampleLoopStartTicks, _sampleLoopEndTicks;
@@ -544,6 +564,15 @@ public static partial class VisualPerformanceBenchmark
                     _d3d12PsoStart = dx.PipelineCreations;
                     _d3d12HeapSwitchStart = dx.DescriptorHeapSwitches;
                     _d3d12DynUploadStart = dx.DynamicUploadCreations;
+                    _d3d12DescriptorsCreatedStart = dx.DescriptorsCreated;
+                    _d3d12PersistentSrvHitsStart = dx.PersistentSrvTableHits;
+                    _d3d12ParallelPassesStart = dx.ParallelRecordPasses;
+                    _d3d12ParallelPacketsStart = dx.ParallelDrawPacketsRecorded;
+                    _d3d12ParallelListsStart = dx.ParallelCommandListsSubmitted;
+                    _d3d12ParallelWorkerSumStart = dx.ParallelActiveWorkerSum;
+                    _d3d12ParallelCaptureMsStart = dx.ParallelCaptureMilliseconds;
+                    _d3d12ParallelRecordMsStart = dx.ParallelRecordMilliseconds;
+                    _d3d12ParallelJoinMsStart = dx.ParallelJoinMilliseconds;
                 }
             }
             return Stopwatch.GetTimestamp();
@@ -650,6 +679,18 @@ public static partial class VisualPerformanceBenchmark
                     sample.PsoCreated = dx.PipelineCreations > _d3d12PsoStart;
                     sample.HeapSwitch = dx.DescriptorHeapSwitches > _d3d12HeapSwitchStart;
                     sample.DynamicUploadCreated = dx.DynamicUploadCreations > _d3d12DynUploadStart;
+                    long parallelPassesDelta = Math.Max(0L, dx.ParallelRecordPasses - _d3d12ParallelPassesStart);
+                    long parallelPacketsDelta = Math.Max(0L, dx.ParallelDrawPacketsRecorded - _d3d12ParallelPacketsStart);
+                    long parallelListsDelta = Math.Max(0L, dx.ParallelCommandListsSubmitted - _d3d12ParallelListsStart);
+                    long parallelWorkerSumDelta = Math.Max(0L, dx.ParallelActiveWorkerSum - _d3d12ParallelWorkerSumStart);
+                    int parallelActiveWorkers = parallelPassesDelta > 0
+                        ? Math.Max(dx.PeakParallelActiveWorkersInSubmission, (int)Math.Round((double)parallelWorkerSumDelta / parallelPassesDelta))
+                        : 0;
+                    double parallelCaptureMsDelta = Math.Max(0.0, dx.ParallelCaptureMilliseconds - _d3d12ParallelCaptureMsStart);
+                    double parallelRecordMsDelta = Math.Max(0.0, dx.ParallelRecordMilliseconds - _d3d12ParallelRecordMsStart);
+                    double parallelJoinMsDelta = Math.Max(0.0, dx.ParallelJoinMilliseconds - _d3d12ParallelJoinMsStart);
+                    long descriptorsCreatedDelta = Math.Max(0L, dx.DescriptorsCreated - _d3d12DescriptorsCreatedStart);
+                    long persistentSrvHitsDelta = Math.Max(0L, dx.PersistentSrvTableHits - _d3d12PersistentSrvHitsStart);
                     sample.D3D12 = new D3D12FrameCounters(
                         dx.Generation, dx.LastSubmission, dx.PipelineCreations, dx.PipelineHits, dx.PipelineLibraryHits,
                         dx.PipelineCreationMilliseconds, dx.PipelineLibraryMilliseconds,
@@ -660,7 +701,24 @@ public static partial class VisualPerformanceBenchmark
                         dx.RootCbvCalls, dx.RootCbvReuses, dx.RootConstantCalls,
                         dx.LegacyBarrierCount, dx.LegacyBarrierGroups, dx.TableCacheHits,
                         dx.MultiDrawIndirectCalls, dx.MultiDrawIndirectCountCalls, dx.IndirectCommandsExecuted,
-                        dx.BindlessActiveViewSlots);
+                        dx.BindlessActiveViewSlots,
+                        DescriptorsCreated: dx.DescriptorsCreated,
+                        DescriptorsCreatedDelta: descriptorsCreatedDelta,
+                        PersistentSrvTableHits: dx.PersistentSrvTableHits,
+                        PersistentSrvTableHitsDelta: persistentSrvHitsDelta,
+                        PersistentSrvTableMisses: dx.PersistentSrvTableMisses,
+                        PersistentSrvTableEvictions: dx.PersistentSrvTableEvictions,
+                        PersistentSrvActiveTables: dx.PersistentSrvActiveTables,
+                        ParallelRecordPasses: dx.ParallelRecordPasses,
+                        ParallelRecordPassesDelta: parallelPassesDelta,
+                        ParallelDrawPacketsRecorded: dx.ParallelDrawPacketsRecorded,
+                        ParallelDrawPacketsRecordedDelta: parallelPacketsDelta,
+                        ParallelCommandListsSubmitted: dx.ParallelCommandListsSubmitted,
+                        ParallelWorkerListsDelta: parallelListsDelta,
+                        ParallelActiveWorkers: parallelActiveWorkers,
+                        ParallelCaptureMillisecondsDelta: parallelCaptureMsDelta,
+                        ParallelRecordMillisecondsDelta: parallelRecordMsDelta,
+                        ParallelJoinMillisecondsDelta: parallelJoinMsDelta);
                 }
 
                 if (isFull)
@@ -891,6 +949,9 @@ public static partial class VisualPerformanceBenchmark
             List<double> prep = [], matPrep = [], sortBatch = [], culling = [], instancing = [];
             List<double> draw = [], post = [], finalCopy = [], record = [], submit = [], wait = [], present = [], cpuCopy = [];
             List<double> gpuDraw = [], gpuPost = [], gpuOutput = [], gpuTransfer = [], gpuWait = [];
+            List<double> parallelCapture = [], parallelRecord = [], parallelJoin = [];
+            long totalParallelPasses = 0, totalParallelPackets = 0, totalParallelWorkerLists = 0;
+            int maxParallelActiveWorkers = 0;
             for (int i = 0; i < _bufferedSamples.Count; i++)
             {
                 var s = _bufferedSamples[i];
@@ -912,6 +973,20 @@ public static partial class VisualPerformanceBenchmark
                     wait.Add(s.WaitMs);
                     present.Add(s.PresentMs);
                     cpuCopy.Add(s.CpuCopyMs);
+                    if (s.D3D12 is { } d12)
+                    {
+                        totalParallelPasses += d12.ParallelRecordPassesDelta;
+                        totalParallelPackets += d12.ParallelDrawPacketsRecordedDelta;
+                        totalParallelWorkerLists += d12.ParallelWorkerListsDelta;
+                        if (d12.ParallelActiveWorkers > maxParallelActiveWorkers)
+                            maxParallelActiveWorkers = d12.ParallelActiveWorkers;
+                        if (d12.ParallelRecordPassesDelta > 0)
+                        {
+                            parallelCapture.Add(d12.ParallelCaptureMillisecondsDelta);
+                            parallelRecord.Add(d12.ParallelRecordMillisecondsDelta);
+                            parallelJoin.Add(d12.ParallelJoinMillisecondsDelta);
+                        }
+                    }
                 }
                 if (s.GpuSampleMs.HasValue)
                 {
@@ -998,7 +1073,17 @@ public static partial class VisualPerformanceBenchmark
                     gpuWaitMs = FrameDistribution(gpuWait),
                     gpuMatchedSamples = gpu.Count,
                     gpuDuplicateFrameIds = _gpuDuplicateFrameIds,
-                    missingGpuSamples = wall.Count - gpu.Count
+                    missingGpuSamples = wall.Count - gpu.Count,
+                    parallelRecording = Request.Backend == ShaderPreviewBackendKind.Direct3D12 ? new
+                    {
+                        totalPasses = totalParallelPasses,
+                        totalDrawPackets = totalParallelPackets,
+                        totalWorkerLists = totalParallelWorkerLists,
+                        maxActiveWorkers = maxParallelActiveWorkers,
+                        captureMs = FrameDistribution(parallelCapture),
+                        recordMs = FrameDistribution(parallelRecord),
+                        joinMs = FrameDistribution(parallelJoin)
+                    } : null
                 },
                 tailAnalysis = BuildTailAnalysis(_bufferedSamples),
                 sampledPeakWorkingSet = _peakRam, sampledPeakDeviceBytes = _peakTracked,

@@ -30,12 +30,13 @@ internal sealed partial class ShaderPreviewRenderer
         private GpuTextureHandle[]? _litSsrTargets;
         private GpuTextureHandle[]? _subsurfaceSsrTargets;
         private GpuTextureHandle[]? _ssrDepthLevels;
-        private GpuTextureHandle _ssrColorPyramid;
-        private int _ssrColorPyramidWidth;
-        private int _ssrColorPyramidHeight;
-        private int _ssrColorPyramidMipCount;
         private int _ssrWidth;
         private int _ssrHeight;
+        private int _litSsrIdleFrames;
+        private long _ssrDepthLevelsFrameId = -1;
+        private bool _ssrDepthLevelsReversedZ;
+        private int _ssrDepthLevelsSourceWidth;
+        private int _ssrDepthLevelsSourceHeight;
         private GpuGraphicsPipelineHandle _litSsrPipeline;
         private GpuGraphicsPipelineHandle _ssrDepthPipeline;
         private GpuBufferHandle _litSsrCb;
@@ -51,35 +52,7 @@ internal sealed partial class ShaderPreviewRenderer
 
         private GpuTextureHandle EnsureSsrColorPyramid(GpuTextureHandle source, int width, int height, out int mipCount)
         {
-            int w = Math.Max(1, width);
-            int h = Math.Max(1, height);
-            if (!_ssrColorPyramid.IsValid || _ssrColorPyramidWidth != w || _ssrColorPyramidHeight != h)
-            {
-                ReleaseTexture(_ssrColorPyramid);
-                _ssrColorPyramid = _device.CreateTexture(new PreviewTextureDesc(
-                    Width: w,
-                    Height: h,
-                    Format: PreviewTextureFormat.Rgba16Float,
-                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination | PreviewTextureUsage.CopySource,
-                    GenerateMips: true));
-                _device.TagTextureCategory(_ssrColorPyramid, GpuMemoryCategory.ReflectionResources);
-                _ssrColorPyramidWidth = w;
-                _ssrColorPyramidHeight = h;
-                _ssrColorPyramidMipCount = PreviewTextureFormatInfo.ComputeFullMipCount(w, h);
-            }
-            _device.CopySubresource(source, 0, 0, _ssrColorPyramid, 0, 0);
-            _device.GenerateTextureMips(_ssrColorPyramid);
-            mipCount = _ssrColorPyramidMipCount;
-            return _ssrColorPyramid;
-        }
-
-        private void ReleaseSsrColorPyramid()
-        {
-            ReleaseTexture(_ssrColorPyramid);
-            _ssrColorPyramid = default;
-            _ssrColorPyramidWidth = 0;
-            _ssrColorPyramidHeight = 0;
-            _ssrColorPyramidMipCount = 0;
+            return PopulateSharedColorPyramid(source, width, height, _frameContext.FrameId, _targetColorMutationVersion, out mipCount, needArray: false, callerIsSsr: true);
         }
 
         private bool IsRoughPlanarReceiver(in Scene3DShaderDraw draw, Vec3 low, Vec3 high, Scene3DPlanarReflectionProbe probe)
@@ -164,18 +137,34 @@ internal sealed partial class ShaderPreviewRenderer
                 }
 
                 // The finest level is the current depth attachment. Each reduction keeps the nearest surface.
+                const PreviewTextureUsage depthLevelUsage = usage | PreviewTextureUsage.CopySource;
                 _ssrDepthLevels = new GpuTextureHandle[4];
                 int w = _ssrWidth, h = _ssrHeight;
                 for (int i = 0; i < _ssrDepthLevels.Length; i++)
                 {
                     w = (w + 1) / 2;
                     h = (h + 1) / 2;
-                    _ssrDepthLevels[i] = _device.CreateTexture(new PreviewTextureDesc(w, h, PreviewTextureFormat.R32Float, usage));
+                    _ssrDepthLevels[i] = _device.CreateTexture(new PreviewTextureDesc(w, h, PreviewTextureFormat.R32Float, depthLevelUsage));
                     _device.TagTextureCategory(_ssrDepthLevels[i], GpuMemoryCategory.ReflectionResources);
                 }
             }
             // A zero smoothness marks pixels outside Lit geometry. Other attachments are read only for valid receivers.
+            _litSsrIdleFrames = 0;
             _device.ClearColor(_litSsrTargets[0], Vec4.Zero);
+        }
+
+        private void TickLitSsrIdleRetention()
+        {
+            if (_litSsrTargets == null)
+            {
+                _litSsrIdleFrames = 0;
+                return;
+            }
+            _litSsrIdleFrames++;
+            if (GpuBufferGrowthPolicy.ShouldShrinkOversized(1L, 0L, _litSsrIdleFrames))
+            {
+                ReleaseLitSsrTargets();
+            }
         }
 
         private void RenderLitSsr(SceneFrameContext frame)
@@ -190,6 +179,7 @@ internal sealed partial class ShaderPreviewRenderer
             {
                 colorPyramid = _hdrpColorPyramid;
                 colorMipCount = Math.Max(1, _hdrpColorPyramidMipCount);
+                LastFrameHdrpSsrSharedColorPyramid = true;
             }
             else
             {
@@ -241,6 +231,10 @@ internal sealed partial class ShaderPreviewRenderer
                 _device.ClearBindings();
                 depth = levels[level];
             }
+            _ssrDepthLevelsFrameId = frame.FrameId;
+            _ssrDepthLevelsReversedZ = reversedZ;
+            _ssrDepthLevelsSourceWidth = frame.Width;
+            _ssrDepthLevelsSourceHeight = frame.Height;
 
             _device.SetRenderPass(new PreviewRenderPassDesc(_opaqueCopy.Image, default, _litSsrPipeline, 0, 0, frame.Width, frame.Height));
             _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
@@ -259,6 +253,7 @@ internal sealed partial class ShaderPreviewRenderer
             _target = _opaqueCopy.Image;
             _opaqueCopy = _opaqueCopy with { Image = source };
             _opaqueCopyVersion++;
+            MarkTargetColorMutated();
             LastSsrSceneInputs = new ScreenSpaceReflectionSceneInputs(
                 targets[0], true, 0f, true, _depthTexture, new(frame.Width, frame.Height, levels.Length + 1, reversedZ),
                 default, false, 0f, _motionTracker.ActiveCamera.PreviousViewProj);
@@ -275,11 +270,15 @@ internal sealed partial class ShaderPreviewRenderer
             if (_ssrDepthLevels != null)
                 foreach (var target in _ssrDepthLevels)
                     ReleaseTexture(target);
-            ReleaseSsrColorPyramid();
             _litSsrTargets = null;
             _subsurfaceSsrTargets = null;
             _ssrDepthLevels = null;
             _ssrWidth = _ssrHeight = 0;
+            _litSsrIdleFrames = 0;
+            _ssrDepthLevelsFrameId = -1;
+            _ssrDepthLevelsReversedZ = false;
+            _ssrDepthLevelsSourceWidth = 0;
+            _ssrDepthLevelsSourceHeight = 0;
         }
 
         private void DisposeLitSsr()

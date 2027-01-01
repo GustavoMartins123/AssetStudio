@@ -501,23 +501,30 @@ internal sealed partial class ShaderPreviewRenderer
             }
         }
 
-        internal static void ApplyOpaqueDrawOrder(Span<Scene3DShaderDraw> draws, Span<OpaqueDrawSortEntry> entries)
+        internal static void ApplyOpaqueDrawOrder(
+            Span<Scene3DShaderDraw> draws,
+            Span<OpaqueDrawSortEntry> entries,
+            Span<int> srcIndices = default)
         {
+            bool hasSrcIndices = srcIndices.Length == draws.Length;
             for (int i = 0; i < draws.Length; i++)
             {
                 int source = entries[i].Index;
                 if (source == i) continue;
 
                 var first = draws[i];
+                int firstSrc = hasSrcIndices ? srcIndices[i] : 0;
                 int destination = i;
                 do
                 {
                     draws[destination] = draws[source];
+                    if (hasSrcIndices) srcIndices[destination] = srcIndices[source];
                     entries[destination] = new OpaqueDrawSortEntry(0, 0, destination);
                     destination = source;
                     source = entries[destination].Index;
                 } while (source != i);
                 draws[destination] = first;
+                if (hasSrcIndices) srcIndices[destination] = firstSrc;
                 entries[destination] = new OpaqueDrawSortEntry(0, 0, destination);
             }
         }
@@ -855,7 +862,11 @@ internal sealed partial class ShaderPreviewRenderer
             }
         }
 
-        private void SortOpaqueDrawsRadix(List<Scene3DShaderDraw> list, bool isShadowPass = false, bool instanceByMaterial = false)
+        private void SortOpaqueDrawsRadix(
+            List<Scene3DShaderDraw> list,
+            bool isShadowPass = false,
+            bool instanceByMaterial = false,
+            List<int>? srcIndices = null)
         {
             int count = list.Count;
             if (count <= 1)
@@ -903,7 +914,7 @@ internal sealed partial class ShaderPreviewRenderer
                 return;
             }
 
-            ApplyOpaqueDrawOrder(span, entries);
+            ApplyOpaqueDrawOrder(span, entries, srcIndices != null ? CollectionsMarshal.AsSpan(srcIndices) : default);
         }
 
         internal static void ApplyDrawOrder(Span<Scene3DShaderDraw> draws, Span<DrawSortEntry> entries)
@@ -1586,6 +1597,13 @@ internal sealed partial class ShaderPreviewRenderer
             return _device.MapDynamicBuffer(_cbRingBuffer, noOverwrite);
         }
 
+        private void EndCbRingChunkMap(int startOffset, int writeOffset)
+        {
+            int writtenBytes = writeOffset > startOffset ? writeOffset - startOffset : 0;
+            _device.UnmapDynamicBuffer(_cbRingBuffer, writtenBytes);
+            _cbRingOffset = writeOffset;
+        }
+
         private void EnsureStagePerDrawBaseDataFresh(
             ShaderPreviewScene scene,
             CompiledPass compiledPass,
@@ -1785,7 +1803,6 @@ internal sealed partial class ShaderPreviewRenderer
 
                     var slice = new CbRingSlice(offset, alignedLen);
                     AppendChunkSlice(slice);
-                    _gpuProfiler?.RecordUpload(rawLen);
                     LastFrameCbRingSliceCount++;
                     if (seenSharedCount >= _packSeenShared.Length)
                     {
@@ -1831,7 +1848,6 @@ internal sealed partial class ShaderPreviewRenderer
                 }
 
                 AppendChunkSlice(new CbRingSlice(privOffset, privAlignedLen));
-                _gpuProfiler?.RecordUpload(privRawLen);
                 LastFrameCbRingSliceCount++;
             }
         }
@@ -1914,7 +1930,6 @@ internal sealed partial class ShaderPreviewRenderer
             ringWriteOffset += alignedLen;
             Unsafe.WriteUnaligned((void*)(mappedBase + offset), value);
             var slice = new CbRingSlice(offset, alignedLen);
-            _gpuProfiler?.RecordUpload(rawLen);
             LastFrameCbRingSliceCount++;
             return slice;
         }

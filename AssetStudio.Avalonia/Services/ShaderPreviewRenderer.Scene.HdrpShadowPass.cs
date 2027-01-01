@@ -32,6 +32,10 @@ internal sealed partial class ShaderPreviewRenderer
             LastFrameHdrpShadowCascadeRedraws = 0;
             LastFrameHdrpShadowCascadeCacheHits = 0;
             LastFrameHdrpShadowDrawCount = 0;
+            LastFrameHdrpPunctualTileCacheHits = 0;
+            LastFrameHdrpPunctualStaticRedraws = 0;
+            LastFrameHdrpShadowBufferUploadMask = HdrpShadowBufferVariants.None;
+            LastFrameHdrpShadowBufferUploadCount = 0;
 
             bool hasWalkCaster = HasActiveWalkAvatarShadowCaster;
             if (!frameCtx.Options.EnableShadows || (_hdrpShadowCastersScratch.Count == 0 && !hasWalkCaster))
@@ -61,6 +65,7 @@ internal sealed partial class ShaderPreviewRenderer
             ulong allDynamicCastersHash = 14695981039346656037UL;
             int allStaticCasterCount = 0;
             int allDynamicCasterCount = 0;
+            bool allDynamicHasTimeAnimated = false;
             bool structuralChange = _hdrpShadowLbvhCount != casterCount;
             int dirtyBoundsCount = 0;
             var casterDraws = CollectionsMarshal.AsSpan(_hdrpShadowCastersScratch);
@@ -81,7 +86,7 @@ internal sealed partial class ShaderPreviewRenderer
                 else if (TryGetMaterial(item.MaterialKey, out var mat))
                 {
                     matRev = mat.ShadowRevision;
-                    animatedMat = mat.Scene.IsAnimated;
+                    animatedMat = mat.HasTimeAnimatedShadowCaster;
                 }
                 else
                 {
@@ -161,7 +166,7 @@ internal sealed partial class ShaderPreviewRenderer
 
                 var center = 0.5f * (minW + maxW);
                 var extent = 0.5f * (maxW - minW);
-                _hdrpCasterBoundsScratch[i] = new HdrpCasterBounds(minW, maxW, center, extent, item.Layer, isDynamic);
+                _hdrpCasterBoundsScratch[i] = new HdrpCasterBounds(minW, maxW, center, extent, item.Layer, isDynamic, animatedMat);
                 _hdrpShadowMinsScratch[i] = minW;
                 _hdrpShadowMaxsScratch[i] = maxW;
                 allCastersHash = (allCastersHash ^ itemHash) * fnvPrime;
@@ -169,6 +174,7 @@ internal sealed partial class ShaderPreviewRenderer
                 {
                     allDynamicCasterCount++;
                     allDynamicCastersHash = (allDynamicCastersHash ^ itemHash) * fnvPrime;
+                    allDynamicHasTimeAnimated |= animatedMat;
                 }
                 else
                 {
@@ -342,7 +348,8 @@ internal sealed partial class ShaderPreviewRenderer
                         && ((allDynamicCasterCount == 0 && _hdrpDirShadowDynamicCount == 0)
                             || (_hdrpDirShadowDynamicCount == allDynamicCasterCount
                                 && _hdrpDirShadowDynamicHash == allDynamicCastersHash
-                                && _hdrpDirShadowLastTime == frameCtx.Time));
+                                && ((!allDynamicHasTimeAnimated && !_hdrpDirShadowDynamicHasTimeAnimated)
+                                    || _hdrpDirShadowLastTime == frameCtx.Time)));
 
                     if (dirCacheHit)
                     {
@@ -373,6 +380,7 @@ internal sealed partial class ShaderPreviewRenderer
                         _hdrpDirShadowLastTime = frameCtx.Time;
                         _hdrpDirShadowDynamicHash = allDynamicCastersHash;
                         _hdrpDirShadowDynamicCount = allDynamicCasterCount;
+                        _hdrpDirShadowDynamicHasTimeAnimated = allDynamicHasTimeAnimated;
                         _hdrpDirShadowCachedHasWalkAvatar = hasWalkCaster;
                         _hdrpDirShadowCachedWalkAvatarKey = walkDirKey;
                     }
@@ -578,7 +586,16 @@ internal sealed partial class ShaderPreviewRenderer
                 _hdrpTileCamera = (frameCtx.ViewProj, frameCtx.Eye, frameCtx.Width, frameCtx.Height, true, _hdrpCookieAtlasVersion);
             }
 
-            PreUploadHdrpShadowBuffers(hasDirShadow, totalShadowSlots);
+            var requiredShadowVariants = _unifiedCacheHdrpShadowVariants
+                | CollectActiveHdrpCustomPassShadowVariants(frameCtx);
+            if (_hdrpDeferredScratch.Count > 0)
+            {
+                requiredShadowVariants |= HdrpShadowBufferVariants.Directional104 | HdrpShadowBufferVariants.ShadowDatas208;
+            }
+            using (BeginTimingPhase(FrameTimingPhase.BufferUpload))
+            {
+                PreUploadHdrpShadowBuffers(hasDirShadow, totalShadowSlots, requiredShadowVariants);
+            }
 
             PrepareHdrpDirectionalLights(frameCtx);
         }

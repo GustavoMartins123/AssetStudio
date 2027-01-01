@@ -54,9 +54,40 @@ internal sealed partial class ShaderPreviewRenderer
         private bool _hasHdrpDeferredRequiresPrepass;
         private bool _hdrpSinglePassGBufferActive;
         internal bool LastFrameSkippedHdrpDepthPrepass { get; private set; }
+        internal bool LastFrameHdrpNormalBufferBuilt { get; private set; }
+        internal bool LastFrameHdrpDepthPyramidBuilt { get; private set; }
+        internal bool LastFrameHdrpColorPyramidBuilt { get; private set; }
+        internal int LastFrameHdrpDepthPrepassCount { get; private set; }
+        internal bool LastFrameHdrpSsrSharedColorPyramid { get; private set; }
+        internal int LastFrameHdrpSsrSharedDepthLevels { get; private set; }
+        internal int LastFrameHdrpAuxiliaryPassCount { get; private set; }
+        internal double LastFrameHdrpAuxiliaryCpuMilliseconds { get; private set; }
         private Scene3DHdrpFrameSettings? _hdrpDecalSettings;
         private GpuTextureHandle _hdrpLightLayerTarget;
         private readonly GpuTextureHandle[] _hdrpGBufferExtra = new GpuTextureHandle[3];
+        private long _targetColorMutationVersion;
+        private long _hdrpColorPyramidBuiltFrameId = -1;
+        private long _hdrpColorPyramidBuiltTargetVersion = -1;
+        private GpuTextureHandle _hdrpColorPyramidSource;
+        private bool _hdrpColorPyramidBuiltBySsr;
+
+        private void MarkTargetColorMutated() => _targetColorMutationVersion++;
+
+        private void SortHdrpDecalsPreservingSourceIndices()
+        {
+            if (_hdrpDecals.Count <= 1)
+            {
+                return;
+            }
+            if (_hdrpDecalsSrcIdxScratch.Count == _hdrpDecals.Count)
+            {
+                SortHdrpDecalsWithSourceIndices();
+            }
+            else
+            {
+                _hdrpDecals.Sort(_decalSortComparison);
+            }
+        }
 
         private void AllocateLightLayerTarget(int width, int height)
         {
@@ -67,10 +98,26 @@ internal sealed partial class ShaderPreviewRenderer
             _hdrpGBufferExtra[2] = _hdrpLightLayerTarget;
         }
 
-        private void RenderHdrpPrepass(List<Scene3DShaderDraw> forward, SceneFrameContext frame, BitsetReadOnlySet rendered, CancellationToken token)
+        private void RenderHdrpPrepass(
+            List<Scene3DShaderDraw> forward,
+            SceneFrameContext frame,
+            BitsetReadOnlySet rendered,
+            CancellationToken token) =>
+            RenderHdrpPrepass(forward, frame, rendered, token, requireFullOpaqueDepth: false, out _, out _);
+
+        private void RenderHdrpPrepass(
+            List<Scene3DShaderDraw> forward,
+            SceneFrameContext frame,
+            BitsetReadOnlySet rendered,
+            CancellationToken token,
+            bool requireFullOpaqueDepth,
+            out bool renderedForwardFullDepth,
+            out bool renderedDeferredFullDepth)
         {
             _hdrpSinglePassGBufferActive = false;
             LastFrameSkippedHdrpDepthPrepass = false;
+            renderedForwardFullDepth = false;
+            renderedDeferredFullDepth = false;
 
             var effectiveHdrp = frame.ResolvedHdrpFrameSettings ?? _hdrpDecalSettings ?? frame.SceneLighting?.Environment?.HdrpSettings;
             if (effectiveHdrp is { Decals: true, DecalBufferCount: 3 or 4 } hdrp)
@@ -99,7 +146,7 @@ internal sealed partial class ShaderPreviewRenderer
                 // Exact 6-plane camera frustum + convex eye-to-decal-volume ray-AABB cull for prepass geometry.
                 Span<Vec4> frustumPlanes = stackalloc Vec4[6];
                 SceneVisibility.ExtractFrustumPlanes6(in frame.ViewProj, IsReversedZProjection(in frame.RenderProjection), frustumPlanes);
-                bool useRayBoxCull = !PipelineUniformContext.IsOrthographic(frame.RenderProjection);
+                bool useRayBoxCull = !requireFullOpaqueDepth && !PipelineUniformContext.IsOrthographic(frame.RenderProjection);
                 var unionRayMin = frame.Eye;
                 var unionRayMax = frame.Eye;
                 if (useRayBoxCull)
@@ -130,6 +177,12 @@ internal sealed partial class ShaderPreviewRenderer
 
                 DrawHdrpDecalBufferPrepass(forward, frame, token, useDecalLayers, frustumPlanes, useRayBoxCull, unionRayMin, unionRayMax);
                 DrawHdrpDecalBufferPrepass(_hdrpDeferredScratch, frame, token, useDecalLayers, frustumPlanes, useRayBoxCull, unionRayMin, unionRayMax);
+                LastFrameHdrpDepthPrepassCount++;
+                if (!useRayBoxCull)
+                {
+                    renderedForwardFullDepth = true;
+                    renderedDeferredFullDepth = true;
+                }
 
                 _device.ClearBindings();
                 CopyCameraDepth(CameraDepthViews.Texture2DArray);
@@ -145,7 +198,7 @@ internal sealed partial class ShaderPreviewRenderer
                 DrawVisibleHdrpDecalProjectors(frame, token);
                 if (_hdrpDecals.Count > 0)
                 {
-                    if (_hdrpDecals.Count > 1) _hdrpDecals.Sort(_decalSortComparison);
+                    SortHdrpDecalsPreservingSourceIndices();
                     DrawGeometryList(_hdrpDecals, frame, rendered, token, _hdrpDBuffer[0], _hdrpDBuffer[1], _hdrpDecalExtra);
                 }
                 _device.ClearBindings();
@@ -155,7 +208,7 @@ internal sealed partial class ShaderPreviewRenderer
             frame.HdrpDecalPrepassActive = false;
             bool ssaoActive = IsHdrpSsaoActive(frame);
             bool hasMeshDecals = _hdrpDecals.Count > 0;
-            bool allowSinglePass = !hasMeshDecals && !ssaoActive && !_hasHdrpForwardDepthEqual && !ForceHdrpDepthPrepass;
+            bool allowSinglePass = !hasMeshDecals && !ssaoActive && !_hasHdrpForwardDepthEqual && !ForceHdrpDepthPrepass && !requireFullOpaqueDepth;
             if (allowSinglePass && _hasHdrpDeferredDepthEqual)
             {
                 _hdrpSinglePassGBufferActive = true;
@@ -169,33 +222,66 @@ internal sealed partial class ShaderPreviewRenderer
             bool anyDepthEqual = _hasHdrpForwardDepthEqual
                 || _hasHdrpDeferredRequiresPrepass
                 || (_hasHdrpDeferredDepthEqual && !_hdrpSinglePassGBufferActive);
-            if (!hasMeshDecals && !anyDepthEqual) return;
+            if (!hasMeshDecals && !anyDepthEqual && !requireFullOpaqueDepth) return;
             PrepareHdrpDecalCuller(frame);
-            if (anyDepthEqual || _hdrpDecalFullPrepass || _hdrpDecalBounds.Count > 0)
+            bool prevFullPrepass = _hdrpDecalFullPrepass;
+            if (requireFullOpaqueDepth)
             {
-                bool gpuCullActive = IsGpuOcclusionCullingActive(frame.Options);
-                if (_hasHdrpForwardDepthEqual || _hdrpDecalFullPrepass || _hdrpDecalBounds.Count > 0)
+                _hdrpDecalFullPrepass = true;
+            }
+            try
+            {
+                if (requireFullOpaqueDepth || anyDepthEqual || _hdrpDecalFullPrepass || _hdrpDecalBounds.Count > 0)
                 {
-                    if (gpuCullActive)
+                    bool gpuCullActive = IsGpuOcclusionCullingActive(frame.Options);
+                    bool ranDepthPass = false;
+                    if (requireFullOpaqueDepth || _hasHdrpForwardDepthEqual || _hdrpDecalFullPrepass || _hdrpDecalBounds.Count > 0)
                     {
-                        DrawOpaqueListGpuCulled(default, forward, frame, rendered, token, depthOnly: true);
+                        if (forward.Count > 0)
+                        {
+                            if (gpuCullActive)
+                            {
+                                DrawOpaqueListGpuCulled(default, forward, frame, rendered, token, depthOnly: true);
+                            }
+                            else
+                            {
+                                DrawGeometryList(forward, frame, rendered, token, default, depthOnly: true);
+                            }
+                            ranDepthPass = true;
+                        }
+                        if (requireFullOpaqueDepth || _hdrpDecalFullPrepass)
+                        {
+                            renderedForwardFullDepth = true;
+                        }
                     }
-                    else
+                    if (_hdrpDeferredScratch.Count > 0)
                     {
-                        DrawGeometryList(forward, frame, rendered, token, default, depthOnly: true);
+                        if (gpuCullActive)
+                        {
+                            DrawOpaqueListGpuCulled(default, _hdrpDeferredScratch, frame, rendered, token, depthOnly: true);
+                        }
+                        else
+                        {
+                            DrawGeometryList(_hdrpDeferredScratch, frame, rendered, token, default, depthOnly: true);
+                        }
+                        ranDepthPass = true;
                     }
-                }
-                if (gpuCullActive)
-                {
-                    DrawOpaqueListGpuCulled(default, _hdrpDeferredScratch, frame, rendered, token, depthOnly: true);
-                }
-                else
-                {
-                    DrawGeometryList(_hdrpDeferredScratch, frame, rendered, token, default, depthOnly: true);
+                    if (requireFullOpaqueDepth || _hdrpDecalFullPrepass)
+                    {
+                        renderedDeferredFullDepth = true;
+                    }
+                    if (ranDepthPass)
+                    {
+                        LastFrameHdrpDepthPrepassCount++;
+                    }
                 }
             }
+            finally
+            {
+                _hdrpDecalFullPrepass = prevFullPrepass;
+            }
             if (!hasMeshDecals) return;
-            if (_hdrpDecals.Count > 1) _hdrpDecals.Sort(_decalSortComparison);
+            SortHdrpDecalsPreservingSourceIndices();
             _device.ClearBindings();
             _decalBufferDirty = true;
             DrawGeometryList(_hdrpDecals, frame, rendered, token, _hdrpDBuffer[0], _hdrpDBuffer[1], _hdrpDecalExtra);
@@ -369,9 +455,12 @@ internal sealed partial class ShaderPreviewRenderer
             if (_decalWidth == width && _decalHeight == height && _decalFormats == formats) return;
             ReleaseHdrpDBuffer();
             for (int i = 0; i < formats.Length; i++)
-                _hdrpDBuffer[i] = _device.CreateTexture(new(width, height, formats[i],
+                _hdrpDBuffer[i] = _device.CreateTexture(new PreviewTextureDesc(width, height, formats[i],
                     PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
-                    Dimension: ShaderPreviewTextureDimension.Texture2DArray, Srgb: i == 0));
+                    Dimension: ShaderPreviewTextureDimension.Texture2DArray, Srgb: i == 0)
+                {
+                    OptimizedClearColor = HdrpDecalClear[i]
+                });
             _hdrpDecalExtra = _hdrpDBuffer[2..formats.Length];
             _decalWidth = width;
             _decalHeight = height;
@@ -391,20 +480,6 @@ internal sealed partial class ShaderPreviewRenderer
 
         private static readonly PreviewTextureFormat[] HdrpMotionVectorsFormats = [PreviewTextureFormat.Rgba16Float];
 
-        private static readonly byte[] HdrpColorPyramidDownsamplePsBytecode = Convert.FromBase64String(
-            "RFhCQ44/TEcOxC9VqUGM5XnjQ1cBAAAARAQAAAUAAAA0AAAA0AAAACgBAABcAQAAyAMAAFJERUaUAAAAAAAAAAAAAAACAAAAHAAAAAAE//8AgQAAbAAAAFwAAAAD" +
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAEAAAABAAAAaAAAAAIAAAAFAAAABAAAAP////8AAAAAAQAAAA0AAABMaW5lYXJDbGFtcABTcmMATWljcm9zb2Z0IChSKSBITFNM" +
-            "IFNoYWRlciBDb21waWxlciAxMC4xAElTR05QAAAAAgAAAAgAAAA4AAAAAAAAAAEAAAADAAAAAAAAAA8AAABEAAAAAAAAAAAAAAADAAAAAQAAAAMDAABTVl9Qb3Np" +
-            "dGlvbgBURVhDT09SRACrq6tPU0dOLAAAAAEAAAAIAAAAIAAAAAAAAAAAAAAAAwAAAAAAAAAPAAAAU1ZfVGFyZ2V0AKurU0hEUmQCAABAAAAAmQAAAFoAAAMAYBAA" +
-            "AAAAAFgYAAQAcBAAAAAAAFVVAABiEAADMhAQAAEAAABlAAAD8iAQAAAAAABoAAACBAAAAD0QAAfyABAAAAAAAAFAAAAAAAAARn4QAAAAAABWAAAFMgAQAAAAAABG" +
-            "ABAAAAAAADQAAAoyABAAAAAAAEYAEAAAAAAAAkAAAAAAgD8AAIA/AAAAAAAAAAAOAAAKMgAQAAAAAAACQAAAAACAPgAAgD4AAAAAAAAAAEYAEAAAAAAANgAABsIA" +
-            "EAAAAAAAVgEQgEEAAAAAAAAAAAAAB/IAEAABAAAAhgcQAAAAAABGFBAAAQAAAEgAAAvyABAAAgAAAEYAEAABAAAARn4QAAAAAAAAYBAAAAAAAAFAAAAAAAAASAAA" +
-            "C/IAEAABAAAA5goQAAEAAABGfhAAAAAAAABgEAAAAAAAAUAAAAAAAAAAAAAIwgAQAAAAAAAGBBCAQQAAAAAAAAAGFBAAAQAAAAAAAAcyABAAAAAAAEYAEAAAAAAARh" +
-            "AQAAEAAABIAAAL8gAQAAMAAABGABAAAAAAAEZ+EAAAAAAAAGAQAAAAAAABQAAAAAAAAEgAAAvyABAAAAAAAOYKEAAAAAAARn4QAAAAAAAAYBAAAAAAAAFAAAAAAA" +
-            "AAAAAAB/IAEAAAAAAARg4QAAIAAABGDhAAAAAAAAAAAAfyABAAAAAAAEYOEAABAAAARg4QAAAAAAAAAAAH8gAQAAAAAABGDhAAAwAAAEYOEAAAAAAAOAAACvIgEAAA" +
-            "AAAARg4QAAAAAAACQAAAAACAPgAAgD4AAIA+AACAPj4AAAFTVEFUdAAAABEAAAAEAAAAAAAAAAIAAAAKAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
-            "AAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
-
         private static readonly byte[] HdrpDepthPyramidReducePsBytecode = Convert.FromBase64String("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");
 
         private GpuTextureHandle _hdrpColorPyramid;
@@ -414,7 +489,6 @@ internal sealed partial class ShaderPreviewRenderer
         private int _hdrpColorPyramidHeight;
         private int _hdrpColorPyramidMipCount;
         private Vec4 _hdrpColorPyramidPrevUvScaleLimit = Vec4.One;
-        private GpuGraphicsPipelineHandle _hdrpColorPyramidDownsamplePipeline;
 
         private GpuTextureHandle _hdrpDepthPyramid;
         private GpuTextureHandle _hdrpDepthPyramidArray;
@@ -530,49 +604,74 @@ internal sealed partial class ShaderPreviewRenderer
             return mat.Passes[0];
         }
 
-        private void EnsureHdrpColorPyramidResources(int width, int height)
+        private void EnsureHdrpColorPyramidResources(int width, int height, bool needArray)
         {
-            if (!_hdrpColorPyramidDownsamplePipeline.IsValid)
-            {
-                _hdrpColorPyramidDownsamplePipeline = CreateFullscreenEffectPipeline(HdrpColorPyramidDownsamplePsBytecode);
-            }
-            if (_hdrpColorPyramid.IsValid && _hdrpColorPyramidWidth == width && _hdrpColorPyramidHeight == height)
-            {
-                return;
-            }
-
-            ReleaseHdrpColorPyramidTargets();
-            int mipCount = PreviewTextureFormatInfo.ComputeFullMipCount(Math.Max(1, width), Math.Max(1, height));
+            int w = Math.Max(1, width);
+            int h = Math.Max(1, height);
+            int mipCount = PreviewTextureFormatInfo.ComputeFullMipCount(w, h);
             var usage = PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination | PreviewTextureUsage.CopySource;
-            _hdrpColorPyramid = _device.CreateTexture(new PreviewTextureDesc(
-                width, height, PreviewTextureFormat.Rgba16Float, usage,
-                MipLevels: mipCount, ArraySize: 1));
-            _hdrpColorPyramidArray = _device.CreateTexture(new PreviewTextureDesc(
-                width, height, PreviewTextureFormat.Rgba16Float, usage,
-                Dimension: ShaderPreviewTextureDimension.Texture2DArray,
-                MipLevels: mipCount, ArraySize: 1));
-            _device.TagTextureCategory(_hdrpColorPyramid, GpuMemoryCategory.RenderTargets);
-            _device.TagTextureCategory(_hdrpColorPyramidArray, GpuMemoryCategory.RenderTargets);
 
-            _hdrpColorPyramidScratch = new GpuTextureHandle[Math.Max(0, mipCount - 1)];
-            int mw = width;
-            int mh = height;
-            for (int mip = 1; mip < mipCount; mip++)
+            if (!_hdrpColorPyramid.IsValid || _hdrpColorPyramidWidth != w || _hdrpColorPyramidHeight != h)
             {
-                mw = Math.Max(1, mw >> 1);
-                mh = Math.Max(1, mh >> 1);
-                _hdrpColorPyramidScratch[mip - 1] = _device.CreateTexture(new PreviewTextureDesc(
-                    mw, mh, PreviewTextureFormat.Rgba16Float, usage));
-                _device.TagTextureCategory(_hdrpColorPyramidScratch[mip - 1], GpuMemoryCategory.RenderTargets);
+                ReleaseHdrpColorPyramidTargets();
+                _hdrpColorPyramid = _device.CreateTexture(new PreviewTextureDesc(
+                    w, h, PreviewTextureFormat.Rgba16Float, usage,
+                    MipLevels: mipCount, ArraySize: 1, GenerateMips: mipCount > 1));
+                _device.TagTextureCategory(_hdrpColorPyramid, GpuMemoryCategory.RenderTargets);
+                _hdrpColorPyramidWidth = w;
+                _hdrpColorPyramidHeight = h;
+                _hdrpColorPyramidMipCount = mipCount;
+                _hdrpColorPyramidPrevUvScaleLimit = new Vec4(1f, 1f, 1f - 0.5f / w, 1f - 0.5f / h);
             }
 
-            _hdrpColorPyramidWidth = width;
-            _hdrpColorPyramidHeight = height;
-            _hdrpColorPyramidMipCount = mipCount;
-            _hdrpColorPyramidPrevUvScaleLimit = new Vec4(1f, 1f, 1f - 0.5f / width, 1f - 0.5f / height);
+            if (needArray && !_hdrpColorPyramidArray.IsValid)
+            {
+                _hdrpColorPyramidArray = _device.CreateTexture(new PreviewTextureDesc(
+                    w, h, PreviewTextureFormat.Rgba16Float, usage,
+                    Dimension: ShaderPreviewTextureDimension.Texture2DArray,
+                    MipLevels: mipCount, ArraySize: 1));
+                _device.TagTextureCategory(_hdrpColorPyramidArray, GpuMemoryCategory.RenderTargets);
+            }
         }
 
-        private void EnsureHdrpDepthPyramidResources(int width, int height)
+        private GpuTextureHandle PopulateSharedColorPyramid(
+            GpuTextureHandle source,
+            int width,
+            int height,
+            long frameId,
+            long targetVersion,
+            out int mipCount,
+            bool needArray = false,
+            bool callerIsSsr = false)
+        {
+            int w = Math.Max(1, width);
+            int h = Math.Max(1, height);
+            EnsureHdrpColorPyramidResources(w, h, needArray);
+            mipCount = _hdrpColorPyramidMipCount;
+            if (_hdrpColorPyramidBuiltFrameId == frameId
+                && _hdrpColorPyramidBuiltTargetVersion == targetVersion
+                && _hdrpColorPyramidSource == source)
+            {
+                if (callerIsSsr || _hdrpColorPyramidBuiltBySsr)
+                {
+                    LastFrameHdrpSsrSharedColorPyramid = true;
+                }
+                return _hdrpColorPyramid;
+            }
+
+            _device.CopySubresource(source, 0, 0, _hdrpColorPyramid, 0, 0);
+            if (_hdrpColorPyramidMipCount > 1)
+            {
+                _device.GenerateTextureMips(_hdrpColorPyramid);
+            }
+            _hdrpColorPyramidBuiltFrameId = frameId;
+            _hdrpColorPyramidBuiltTargetVersion = targetVersion;
+            _hdrpColorPyramidSource = source;
+            _hdrpColorPyramidBuiltBySsr = callerIsSsr;
+            return _hdrpColorPyramid;
+        }
+
+        private void EnsureHdrpDepthPyramidResources(int width, int height, bool needArray)
         {
             if (!_hdrpDepthCopyPipeline.IsValid)
             {
@@ -594,110 +693,135 @@ internal sealed partial class ShaderPreviewRenderer
                     VertexStride: 0,
                     ColorTargetFormats: [PreviewTextureFormat.R32Float]));
             }
-            if (_hdrpDepthPyramid.IsValid && _hdrpDepthPyramidWidth == width && _hdrpDepthPyramidHeight == height)
-            {
-                return;
-            }
 
-            ReleaseHdrpDepthPyramidTargets();
-            int mipCount = PreviewTextureFormatInfo.ComputeFullMipCount(Math.Max(1, width), Math.Max(1, height));
+            int w = Math.Max(1, width);
+            int h = Math.Max(1, height);
+            int mipCount = PreviewTextureFormatInfo.ComputeFullMipCount(w, h);
             var usage = PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination | PreviewTextureUsage.CopySource;
-            _hdrpDepthPyramid = _device.CreateTexture(new PreviewTextureDesc(
-                width, height, PreviewTextureFormat.R32Float, usage,
-                MipLevels: mipCount, ArraySize: 1));
-            _hdrpDepthPyramidArray = _device.CreateTexture(new PreviewTextureDesc(
-                width, height, PreviewTextureFormat.R32Float, usage,
-                Dimension: ShaderPreviewTextureDimension.Texture2DArray,
-                MipLevels: mipCount, ArraySize: 1));
-            _device.TagTextureCategory(_hdrpDepthPyramid, GpuMemoryCategory.RenderTargets);
-            _device.TagTextureCategory(_hdrpDepthPyramidArray, GpuMemoryCategory.RenderTargets);
 
-            _hdrpDepthPyramidScratch = new GpuTextureHandle[mipCount];
-            int mw = width;
-            int mh = height;
-            for (int mip = 0; mip < mipCount; mip++)
+            if (!_hdrpDepthPyramid.IsValid || _hdrpDepthPyramidWidth != w || _hdrpDepthPyramidHeight != h)
             {
-                _hdrpDepthPyramidScratch[mip] = _device.CreateTexture(new PreviewTextureDesc(
-                    mw, mh, PreviewTextureFormat.R32Float, usage));
-                _device.TagTextureCategory(_hdrpDepthPyramidScratch[mip], GpuMemoryCategory.RenderTargets);
-                mw = Math.Max(1, mw >> 1);
-                mh = Math.Max(1, mh >> 1);
+                ReleaseHdrpDepthPyramidTargets();
+                _hdrpDepthPyramid = _device.CreateTexture(new PreviewTextureDesc(
+                    w, h, PreviewTextureFormat.R32Float, usage,
+                    MipLevels: mipCount, ArraySize: 1));
+                _device.TagTextureCategory(_hdrpDepthPyramid, GpuMemoryCategory.RenderTargets);
+
+                _hdrpDepthPyramidScratch = new GpuTextureHandle[mipCount];
+                int mw = w;
+                int mh = h;
+                for (int mip = 0; mip < mipCount; mip++)
+                {
+                    _hdrpDepthPyramidScratch[mip] = _device.CreateTexture(new PreviewTextureDesc(
+                        mw, mh, PreviewTextureFormat.R32Float, usage));
+                    _device.TagTextureCategory(_hdrpDepthPyramidScratch[mip], GpuMemoryCategory.RenderTargets);
+                    mw = Math.Max(1, mw >> 1);
+                    mh = Math.Max(1, mh >> 1);
+                }
+
+                _hdrpDepthPyramidWidth = w;
+                _hdrpDepthPyramidHeight = h;
+                _hdrpDepthPyramidMipCount = mipCount;
             }
 
-            _hdrpDepthPyramidWidth = width;
-            _hdrpDepthPyramidHeight = height;
-            _hdrpDepthPyramidMipCount = mipCount;
+            if (needArray && !_hdrpDepthPyramidArray.IsValid)
+            {
+                _hdrpDepthPyramidArray = _device.CreateTexture(new PreviewTextureDesc(
+                    w, h, PreviewTextureFormat.R32Float, usage,
+                    Dimension: ShaderPreviewTextureDimension.Texture2DArray,
+                    MipLevels: mipCount, ArraySize: 1));
+                _device.TagTextureCategory(_hdrpDepthPyramidArray, GpuMemoryCategory.RenderTargets);
+            }
         }
 
-        private void EnsureHdrpNormalBufferResources(int width, int height)
+        private void EnsureHdrpNormalBufferResources(int width, int height, bool needArray)
         {
-            if (_hdrpNormalBuffer.IsValid && _hdrpNormalBufferWidth == width && _hdrpNormalBufferHeight == height)
-            {
-                return;
-            }
-
-            ReleaseTexture(_hdrpNormalBuffer);
-            ReleaseTexture(_hdrpNormalBufferArray);
             var usage = PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination;
-            _hdrpNormalBuffer = _device.CreateTexture(new PreviewTextureDesc(
-                width, height, PreviewTextureFormat.Rgba8Unorm, usage | PreviewTextureUsage.CopySource));
-            _hdrpNormalBufferArray = _device.CreateTexture(new PreviewTextureDesc(
-                width, height, PreviewTextureFormat.Rgba8Unorm, usage,
-                Dimension: ShaderPreviewTextureDimension.Texture2DArray, ArraySize: 1));
-            _device.TagTextureCategory(_hdrpNormalBuffer, GpuMemoryCategory.RenderTargets);
-            _device.TagTextureCategory(_hdrpNormalBufferArray, GpuMemoryCategory.RenderTargets);
-            _hdrpNormalBufferWidth = width;
-            _hdrpNormalBufferHeight = height;
+            var neutralClear = new Vec4(0.5f, 0.5f, 0.5f, 0.5f);
+
+            if (!_hdrpNormalBuffer.IsValid || _hdrpNormalBufferWidth != width || _hdrpNormalBufferHeight != height)
+            {
+                ReleaseTexture(_hdrpNormalBuffer);
+                ReleaseTexture(_hdrpNormalBufferArray);
+                _hdrpNormalBufferArray = default;
+                _hdrpNormalBuffer = _device.CreateTexture(new PreviewTextureDesc(
+                    width, height, PreviewTextureFormat.Rgba8Unorm, usage | PreviewTextureUsage.CopySource)
+                {
+                    OptimizedClearColor = neutralClear
+                });
+                _device.TagTextureCategory(_hdrpNormalBuffer, GpuMemoryCategory.RenderTargets);
+                _hdrpNormalBufferWidth = width;
+                _hdrpNormalBufferHeight = height;
+            }
+
+            if (needArray && !_hdrpNormalBufferArray.IsValid)
+            {
+                _hdrpNormalBufferArray = _device.CreateTexture(new PreviewTextureDesc(
+                    width, height, PreviewTextureFormat.Rgba8Unorm, usage,
+                    Dimension: ShaderPreviewTextureDimension.Texture2DArray, ArraySize: 1)
+                {
+                    OptimizedClearColor = neutralClear
+                });
+                _device.TagTextureCategory(_hdrpNormalBufferArray, GpuMemoryCategory.RenderTargets);
+            }
         }
 
-        private void BuildHdrpNormalBuffer(SceneFrameContext frameCtx)
+        private void BuildHdrpNormalBuffer(SceneFrameContext frameCtx, bool needArray)
         {
-            EnsureHdrpNormalBufferResources(frameCtx.Width, frameCtx.Height);
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            EnsureHdrpNormalBufferResources(frameCtx.Width, frameCtx.Height, needArray);
             _device.ClearBindings();
             if (_gbuffer1.IsValid && _gbufferWidth == frameCtx.Width && _gbufferHeight == frameCtx.Height
                 && (_lastDeferredGBufferLayouts & DeferredGBufferLayouts.Hdrp) != 0)
             {
                 _device.CopyColor(_gbuffer1, _hdrpNormalBuffer, resolveMultisample: false);
-                _device.CopySubresource(_hdrpNormalBuffer, 0, 0, _hdrpNormalBufferArray, 0, 0);
+                if (needArray)
+                {
+                    _device.CopySubresource(_hdrpNormalBuffer, 0, 0, _hdrpNormalBufferArray, 0, 0);
+                }
             }
             else
             {
                 var neutral = new Vec4(0.5f, 0.5f, 0.5f, 0.5f);
                 _device.ClearColor(_hdrpNormalBuffer, neutral);
-                _device.ClearColor(_hdrpNormalBufferArray, neutral);
+                if (needArray)
+                {
+                    _device.ClearColor(_hdrpNormalBufferArray, neutral);
+                }
             }
             frameCtx.HdrpNormalBufferReady = true;
+            LastFrameHdrpNormalBufferBuilt = true;
+            LastFrameHdrpAuxiliaryPassCount++;
+            LastFrameHdrpAuxiliaryCpuMilliseconds += System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         }
 
-        private void BuildHdrpColorPyramid(SceneFrameContext frameCtx)
+        private void BuildHdrpColorPyramid(SceneFrameContext frameCtx, bool needArray)
         {
             if (!_target.IsValid)
             {
                 return;
             }
 
-            EnsureHdrpColorPyramidResources(frameCtx.Width, frameCtx.Height);
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
             _device.ClearBindings();
-            _device.CopySubresource(_target, 0, 0, _hdrpColorPyramid, 0, 0);
-            _device.CopySubresource(_target, 0, 0, _hdrpColorPyramidArray, 0, 0);
-
-            var prev = _target;
-            int mw = frameCtx.Width;
-            int mh = frameCtx.Height;
-            for (int mip = 1; mip < _hdrpColorPyramidMipCount; mip++)
+            bool alreadyBuilt = _hdrpColorPyramid.IsValid
+                && _hdrpColorPyramidWidth == frameCtx.Width
+                && _hdrpColorPyramidHeight == frameCtx.Height
+                && _hdrpColorPyramidBuiltFrameId == frameCtx.FrameId
+                && _hdrpColorPyramidBuiltTargetVersion == _targetColorMutationVersion
+                && _hdrpColorPyramidSource == _target;
+            PopulateSharedColorPyramid(_target, frameCtx.Width, frameCtx.Height, frameCtx.FrameId, _targetColorMutationVersion, out _, needArray);
+            if (!alreadyBuilt)
             {
-                mw = Math.Max(1, mw >> 1);
-                mh = Math.Max(1, mh >> 1);
-                var scratch = _hdrpColorPyramidScratch[mip - 1];
-                _device.SetRenderPass(new PreviewRenderPassDesc(scratch, default, _hdrpColorPyramidDownsamplePipeline, 0, 0, mw, mh));
-                _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, prev);
-                _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, EnsureLinearClampSampler());
-                _device.DrawVertices(3);
-                _device.ClearBindings();
-                _device.CopySubresource(scratch, 0, 0, _hdrpColorPyramid, mip, 0);
-                _device.CopySubresource(scratch, 0, 0, _hdrpColorPyramidArray, mip, 0);
-                prev = scratch;
+                LastFrameHdrpAuxiliaryPassCount++;
+            }
+
+            if (needArray)
+            {
+                for (int mip = 0; mip < _hdrpColorPyramidMipCount; mip++)
+                {
+                    _device.CopySubresource(_hdrpColorPyramid, mip, 0, _hdrpColorPyramidArray, mip, 0);
+                }
             }
 
             var currentUvScaleLimit = new Vec4(1f, 1f, 1f - 0.5f / frameCtx.Width, 1f - 0.5f / frameCtx.Height);
@@ -706,16 +830,19 @@ internal sealed partial class ShaderPreviewRenderer
             frameCtx.HdrpColorPyramidUvScaleAndLimitCurrent = currentUvScaleLimit;
             _hdrpColorPyramidPrevUvScaleLimit = currentUvScaleLimit;
             frameCtx.HdrpColorPyramidReady = true;
+            LastFrameHdrpColorPyramidBuilt = true;
+            LastFrameHdrpAuxiliaryCpuMilliseconds += System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         }
 
-        private void BuildHdrpDepthPyramid(SceneFrameContext frameCtx)
+        private void BuildHdrpDepthPyramid(SceneFrameContext frameCtx, bool needArray)
         {
             if (!_depthTexture.IsValid)
             {
                 return;
             }
 
-            EnsureHdrpDepthPyramidResources(frameCtx.Width, frameCtx.Height);
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            EnsureHdrpDepthPyramidResources(frameCtx.Width, frameCtx.Height, needArray);
             _device.ClearBindings();
             var mip0 = _hdrpDepthPyramidScratch[0];
             _device.SetRenderPass(new PreviewRenderPassDesc(mip0, default, _hdrpDepthCopyPipeline, 0, 0, frameCtx.Width, frameCtx.Height));
@@ -724,15 +851,43 @@ internal sealed partial class ShaderPreviewRenderer
             _device.DrawVertices(3);
             _device.ClearBindings();
             _device.CopySubresource(mip0, 0, 0, _hdrpDepthPyramid, 0, 0);
-            _device.CopySubresource(mip0, 0, 0, _hdrpDepthPyramidArray, 0, 0);
+            if (needArray)
+            {
+                _device.CopySubresource(mip0, 0, 0, _hdrpDepthPyramidArray, 0, 0);
+            }
+            LastFrameHdrpAuxiliaryPassCount++;
+
+            bool canShareSsrDepth = _ssrDepthLevels != null
+                && _ssrDepthLevelsFrameId == frameCtx.FrameId
+                && _ssrDepthLevelsReversedZ
+                && _ssrDepthLevelsSourceWidth == frameCtx.Width
+                && _ssrDepthLevelsSourceHeight == frameCtx.Height;
 
             var prev = mip0;
             int mw = frameCtx.Width;
             int mh = frameCtx.Height;
             for (int mip = 1; mip < _hdrpDepthPyramidMipCount; mip++)
             {
+                int prevW = mw;
+                int prevH = mh;
                 mw = Math.Max(1, mw >> 1);
                 mh = Math.Max(1, mh >> 1);
+                if (canShareSsrDepth && mip <= _ssrDepthLevels!.Length
+                    && (prevW & 1) == 0 && (prevH & 1) == 0
+                    && _ssrDepthLevels[mip - 1].IsValid)
+                {
+                    var ssrLevel = _ssrDepthLevels[mip - 1];
+                    _device.CopySubresource(ssrLevel, 0, 0, _hdrpDepthPyramid, mip, 0);
+                    if (needArray)
+                    {
+                        _device.CopySubresource(ssrLevel, 0, 0, _hdrpDepthPyramidArray, mip, 0);
+                    }
+                    prev = ssrLevel;
+                    LastFrameHdrpSsrSharedDepthLevels++;
+                    continue;
+                }
+
+                canShareSsrDepth = false;
                 var scratch = _hdrpDepthPyramidScratch[mip];
                 _device.SetRenderPass(new PreviewRenderPassDesc(scratch, default, _hdrpDepthPyramidReducePipeline, 0, 0, mw, mh));
                 _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
@@ -740,12 +895,104 @@ internal sealed partial class ShaderPreviewRenderer
                 _device.DrawVertices(3);
                 _device.ClearBindings();
                 _device.CopySubresource(scratch, 0, 0, _hdrpDepthPyramid, mip, 0);
-                _device.CopySubresource(scratch, 0, 0, _hdrpDepthPyramidArray, mip, 0);
+                if (needArray)
+                {
+                    _device.CopySubresource(scratch, 0, 0, _hdrpDepthPyramidArray, mip, 0);
+                }
                 prev = scratch;
+                LastFrameHdrpAuxiliaryPassCount++;
             }
 
             frameCtx.HdrpDepthPyramidScale = new Vec4(frameCtx.Width, frameCtx.Height, 1f / frameCtx.Width, 1f / frameCtx.Height);
             frameCtx.HdrpDepthPyramidReady = true;
+            LastFrameHdrpDepthPyramidBuilt = true;
+            LastFrameHdrpAuxiliaryCpuMilliseconds += System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        }
+
+        private HdrpAuxiliaryTextureMask CollectActiveHdrpCustomPassAuxiliaryTextures(
+            SceneFrameContext frameCtx,
+            bool afterOpaqueOnly)
+        {
+            if (_hdrpCustomPassOrdered.Count == 0)
+            {
+                return HdrpAuxiliaryTextureMask.None;
+            }
+
+            var mask = HdrpAuxiliaryTextureMask.None;
+            var descriptors = frameCtx.SceneLighting?.Environment?.HdrpCustomPasses;
+            for (int idx = 0; idx < _hdrpCustomPassOrdered.Count; idx++)
+            {
+                var entry = _hdrpCustomPassOrdered[idx];
+                if (afterOpaqueOnly && entry.InjectionPoint == 0)
+                {
+                    continue;
+                }
+                if (!TryGetMaterial(entry.MaterialKey, out var mat) || mat.Passes.Length == 0)
+                {
+                    continue;
+                }
+
+                if (descriptors != null)
+                {
+                    bool inactive = false;
+                    for (int d = 0; d < descriptors.Count; d++)
+                    {
+                        var candidate = descriptors[d];
+                        if (candidate != null && candidate.InjectionPoint == entry.InjectionPoint && candidate.OrderIndex == entry.OrderIndex)
+                        {
+                            inactive = !candidate.IsActive;
+                            break;
+                        }
+                    }
+                    if (inactive)
+                    {
+                        continue;
+                    }
+                }
+
+                mask |= mat.HdrpAuxiliaryTextures;
+            }
+            return mask;
+        }
+
+        private HdrpShadowBufferVariants CollectActiveHdrpCustomPassShadowVariants(SceneFrameContext frameCtx)
+        {
+            if (_hdrpCustomPassOrdered.Count == 0)
+            {
+                return HdrpShadowBufferVariants.None;
+            }
+
+            var mask = HdrpShadowBufferVariants.None;
+            var descriptors = frameCtx.SceneLighting?.Environment?.HdrpCustomPasses;
+            for (int idx = 0; idx < _hdrpCustomPassOrdered.Count; idx++)
+            {
+                var entry = _hdrpCustomPassOrdered[idx];
+                if (!TryGetMaterial(entry.MaterialKey, out var mat) || mat.Passes.Length == 0)
+                {
+                    continue;
+                }
+
+                if (descriptors != null)
+                {
+                    bool inactive = false;
+                    for (int d = 0; d < descriptors.Count; d++)
+                    {
+                        var candidate = descriptors[d];
+                        if (candidate != null && candidate.InjectionPoint == entry.InjectionPoint && candidate.OrderIndex == entry.OrderIndex)
+                        {
+                            inactive = !candidate.IsActive;
+                            break;
+                        }
+                    }
+                    if (inactive)
+                    {
+                        continue;
+                    }
+                }
+
+                mask |= mat.HdrpShadowVariants;
+            }
+            return mask;
         }
 
         private void RenderHdrpMotionVectors(SceneFrameContext frameCtx, CancellationToken token)
@@ -785,13 +1032,20 @@ internal sealed partial class ShaderPreviewRenderer
             {
                 ReleaseTexture(_hdrpMotionVectorsTexture);
                 ReleaseTexture(_hdrpMotionVectorsArray);
+                var motionClear = new Vec4(1e4f, 1e4f, 0f, -1f);
                 _hdrpMotionVectorsTexture = _device.CreateTexture(new PreviewTextureDesc(
                     frameCtx.Width, frameCtx.Height, PreviewTextureFormat.Rgba16Float,
-                    PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource));
+                    PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource)
+                {
+                    OptimizedClearColor = motionClear
+                });
                 _hdrpMotionVectorsArray = _device.CreateTexture(new PreviewTextureDesc(
                     frameCtx.Width, frameCtx.Height, PreviewTextureFormat.Rgba16Float,
                     PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
-                    Dimension: ShaderPreviewTextureDimension.Texture2DArray, ArraySize: 1));
+                    Dimension: ShaderPreviewTextureDimension.Texture2DArray, ArraySize: 1)
+                {
+                    OptimizedClearColor = motionClear
+                });
                 _device.TagTextureCategory(_hdrpMotionVectorsTexture, GpuMemoryCategory.RenderTargets);
                 _device.TagTextureCategory(_hdrpMotionVectorsArray, GpuMemoryCategory.RenderTargets);
                 _hdrpMotionVectorsWidth = frameCtx.Width;
@@ -1017,6 +1271,7 @@ internal sealed partial class ShaderPreviewRenderer
                             _device.DrawIndexed(_hdrpCustomPassQuadMesh.Count, ResolveDrawStartIndex(in _hdrpCustomPassQuadMesh));
                         }
                         _device.ClearBindings();
+                        MarkTargetColorMutated();
                     }
                     else
                     {
@@ -1029,6 +1284,7 @@ internal sealed partial class ShaderPreviewRenderer
                         DrawCustomPassList(_hdrpDeferredScratch);
                         DrawCustomPassList(_transparentScratch);
                         _device.ClearBindings();
+                        MarkTargetColorMutated();
 
                         void DrawCustomPassList(List<Scene3DShaderDraw> list)
                         {
@@ -1084,7 +1340,7 @@ internal sealed partial class ShaderPreviewRenderer
             if (_hdrpColorPyramid.IsValid)
             {
                 long pyramidBytes = EstimateMipChainBytes(_hdrpColorPyramidWidth, _hdrpColorPyramidHeight, _hdrpColorPyramidMipCount, 8L);
-                long scratchBytes = _hdrpColorPyramidMipCount > 1
+                long scratchBytes = _hdrpColorPyramidScratch.Length > 0 && _hdrpColorPyramidMipCount > 1
                     ? pyramidBytes - (long)_hdrpColorPyramidWidth * _hdrpColorPyramidHeight * 8L
                     : 0L;
                 total += pyramidBytes + (_hdrpColorPyramidArray.IsValid ? pyramidBytes : 0L) + scratchBytes;
@@ -1121,6 +1377,10 @@ internal sealed partial class ShaderPreviewRenderer
             _hdrpColorPyramidWidth = 0;
             _hdrpColorPyramidHeight = 0;
             _hdrpColorPyramidMipCount = 0;
+            _hdrpColorPyramidBuiltFrameId = -1;
+            _hdrpColorPyramidBuiltTargetVersion = -1;
+            _hdrpColorPyramidSource = default;
+            _hdrpColorPyramidBuiltBySsr = false;
         }
 
         private void ReleaseHdrpDepthPyramidTargets()
@@ -1137,6 +1397,25 @@ internal sealed partial class ShaderPreviewRenderer
             _hdrpDepthPyramidWidth = 0;
             _hdrpDepthPyramidHeight = 0;
             _hdrpDepthPyramidMipCount = 0;
+        }
+
+        private GpuTextureHandle _hdrpFallback2DArray;
+
+        private GpuTextureHandle EnsureHdrpFallback2DArray()
+        {
+            if (!_hdrpFallback2DArray.IsValid)
+            {
+                ReadOnlySpan<byte> zeroPixel = stackalloc byte[4];
+                _hdrpFallback2DArray = _device.CreateTexture(
+                    new PreviewTextureDesc(
+                        1, 1, PreviewTextureFormat.Rgba8Unorm,
+                        PreviewTextureUsage.ShaderResource,
+                        Dimension: ShaderPreviewTextureDimension.Texture2DArray,
+                        ArraySize: 1),
+                    zeroPixel);
+                _device.TagTextureCategory(_hdrpFallback2DArray, GpuMemoryCategory.Textures);
+            }
+            return _hdrpFallback2DArray;
         }
 
         private void ReleaseHdrpAuxiliaryRenderTargets()
@@ -1160,12 +1439,12 @@ internal sealed partial class ShaderPreviewRenderer
         private void DisposeHdrpAuxiliaryResources()
         {
             ReleaseHdrpAuxiliaryRenderTargets();
+            ReleaseTexture(_hdrpFallback2DArray);
+            _hdrpFallback2DArray = default;
             ReleaseHdrpAutoExposureCurveResources();
-            ReleaseGraphicsPipeline(_hdrpColorPyramidDownsamplePipeline);
             ReleaseGraphicsPipeline(_hdrpDepthCopyPipeline);
             ReleaseGraphicsPipeline(_hdrpDepthPyramidReducePipeline);
             ReleaseGraphicsPipeline(_ssrDepthPipeline);
-            _hdrpColorPyramidDownsamplePipeline = default;
             _hdrpDepthCopyPipeline = default;
             _hdrpDepthPyramidReducePipeline = default;
             _ssrDepthPipeline = default;

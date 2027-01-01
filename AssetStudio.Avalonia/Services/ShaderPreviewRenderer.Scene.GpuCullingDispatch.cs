@@ -246,8 +246,7 @@ internal sealed partial class ShaderPreviewRenderer
                     }
                     finally
                     {
-                        _device.UnmapDynamicBuffer(_cbRingBuffer);
-                        _cbRingOffset = writeOffset;
+                        EndCbRingChunkMap(startOffset, writeOffset);
                     }
                 }
             }
@@ -409,8 +408,7 @@ internal sealed partial class ShaderPreviewRenderer
                     }
                     finally
                     {
-                        _device.UnmapDynamicBuffer(_cbRingBuffer);
-                        _cbRingOffset = writeOffset;
+                        EndCbRingChunkMap(ringStartOffset, writeOffset);
                     }
                 }
             }
@@ -516,8 +514,7 @@ internal sealed partial class ShaderPreviewRenderer
                     }
                     finally
                     {
-                        _device.UnmapDynamicBuffer(_cbRingBuffer);
-                        _cbRingOffset = writeOffset;
+                        EndCbRingChunkMap(startOffset, writeOffset);
                     }
                 }
             }

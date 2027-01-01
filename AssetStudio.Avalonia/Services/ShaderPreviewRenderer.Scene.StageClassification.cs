@@ -95,7 +95,7 @@ internal sealed partial class ShaderPreviewRenderer
                         ? DynamicTextureKind.HdrpColorPyramidArray
                         : DynamicTextureKind.HdrpColorPyramid;
                 }
-                if (name == "_DepthTexture")
+                if (name is "_DepthTexture" or "_DepthPyramidTexture")
                 {
                     return dimension == ShaderPreviewTextureDimension.Texture2DArray
                         ? DynamicTextureKind.HdrpDepthPyramidArray

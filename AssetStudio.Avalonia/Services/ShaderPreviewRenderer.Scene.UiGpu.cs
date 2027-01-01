@@ -166,7 +166,11 @@ internal sealed partial class ShaderPreviewRenderer
                 Height: height,
                 Format: PreviewTextureFormat.Depth32Float,
                 Usage: PreviewTextureUsage.DepthStencil,
-                IncludeStencil: true));
+                IncludeStencil: true)
+            {
+                OptimizedClearDepth = 1f,
+                OptimizedClearStencil = 0
+            });
             _device.TagTextureCategory(_uiOverlayStencilTex, GpuMemoryCategory.RenderTargets);
             _uiOverlayStencilWidth = width;
             _uiOverlayStencilHeight = height;

@@ -338,6 +338,28 @@ internal sealed partial class ShaderPreviewRenderer
             public bool UsesForwardPlusBuffers { get; } = usesForwardPlusBuffers;
         }
 
+        [Flags]
+        private enum HdrpAuxiliaryTextureMask : byte
+        {
+            None = 0,
+            NormalBuffer2D = 1 << 0,
+            NormalBufferArray = 1 << 1,
+            DepthPyramid2D = 1 << 2,
+            DepthPyramidArray = 1 << 3,
+            ColorPyramid2D = 1 << 4,
+            ColorPyramidArray = 1 << 5
+        }
+
+        [Flags]
+        internal enum HdrpShadowBufferVariants : byte
+        {
+            None = 0,
+            Directional80 = 1 << 0,
+            Directional104 = 1 << 1,
+            ShadowDatas208 = 1 << 2,
+            ShadowDatas240 = 1 << 3
+        }
+
         private sealed class CompiledPass(
             ShaderPreviewDraw operation,
             ShaderPreviewDraw frameDraw,
@@ -523,6 +545,78 @@ internal sealed partial class ShaderPreviewRenderer
                         if (textures[i].DynamicKind >= first && textures[i].DynamicKind <= last) return true;
                     }
                     return false;
+                }
+            }
+
+            public HdrpAuxiliaryTextureMask CollectHdrpAuxiliaryTextures()
+            {
+                var mask = HdrpAuxiliaryTextureMask.None;
+                AccumulateStage(Vertex, ref mask);
+                AccumulateStage(Fragment, ref mask);
+                if (Geometry != null) AccumulateStage(Geometry, ref mask);
+                if (Hull != null) AccumulateStage(Hull, ref mask);
+                if (Domain != null) AccumulateStage(Domain, ref mask);
+                return mask;
+
+                static void AccumulateStage(CompiledStage stage, ref HdrpAuxiliaryTextureMask acc)
+                {
+                    var textures = stage.Textures;
+                    for (int i = 0; i < textures.Length; i++)
+                    {
+                        switch (textures[i].DynamicKind)
+                        {
+                            case DynamicTextureKind.HdrpNormalBuffer:
+                                acc |= HdrpAuxiliaryTextureMask.NormalBuffer2D;
+                                break;
+                            case DynamicTextureKind.HdrpNormalBufferArray:
+                                acc |= HdrpAuxiliaryTextureMask.NormalBufferArray;
+                                break;
+                            case DynamicTextureKind.HdrpDepthPyramid:
+                                acc |= HdrpAuxiliaryTextureMask.DepthPyramid2D;
+                                break;
+                            case DynamicTextureKind.HdrpDepthPyramidArray:
+                                acc |= HdrpAuxiliaryTextureMask.DepthPyramidArray;
+                                break;
+                            case DynamicTextureKind.HdrpColorPyramid:
+                                acc |= HdrpAuxiliaryTextureMask.ColorPyramid2D;
+                                break;
+                            case DynamicTextureKind.HdrpColorPyramidArray:
+                                acc |= HdrpAuxiliaryTextureMask.ColorPyramidArray;
+                                break;
+                        }
+                    }
+                }
+            }
+
+            public HdrpShadowBufferVariants CollectHdrpShadowBufferVariants()
+            {
+                var mask = HdrpShadowBufferVariants.None;
+                AccumulateStage(Vertex, ref mask);
+                AccumulateStage(Fragment, ref mask);
+                if (Geometry != null) AccumulateStage(Geometry, ref mask);
+                if (Hull != null) AccumulateStage(Hull, ref mask);
+                if (Domain != null) AccumulateStage(Domain, ref mask);
+                return mask;
+
+                static void AccumulateStage(CompiledStage stage, ref HdrpShadowBufferVariants acc)
+                {
+                    var buffers = stage.StructuredBuffers;
+                    for (int i = 0; i < buffers.Length; i++)
+                    {
+                        ref readonly var sb = ref buffers[i];
+                        if (sb.DynamicKind == DynamicStructuredKind.HdrpDirectionalShadowData)
+                        {
+                            acc |= sb.DeclaredStride == HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14
+                                ? HdrpShadowBufferVariants.Directional104
+                                : HdrpShadowBufferVariants.Directional80;
+                        }
+                        else if (sb.DynamicKind == DynamicStructuredKind.HdrpShadowDatas)
+                        {
+                            acc |= sb.DeclaredStride == HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17
+                                ? HdrpShadowBufferVariants.ShadowDatas240
+                                : HdrpShadowBufferVariants.ShadowDatas208;
+                        }
+                    }
                 }
             }
         }

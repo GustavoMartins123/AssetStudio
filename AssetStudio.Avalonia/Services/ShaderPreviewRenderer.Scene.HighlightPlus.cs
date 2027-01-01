@@ -16,8 +16,23 @@ internal sealed partial class ShaderPreviewRenderer
         private readonly List<List<(List<Scene3DShaderDraw> List, int Index)>> _highlightDraws = new();
         private GpuTextureHandle _highlightMask;
         private int _highlightWidth, _highlightHeight;
+        private int _highlightIdleFrames;
         private GpuBufferHandle _highlightObjectCb, _highlightCompositeCb;
         private GpuGraphicsPipelineHandle _highlightAlpha, _highlightAdditive;
+
+        private void TickHighlightIdleRetention()
+        {
+            if (!_highlightMask.IsValid)
+            {
+                _highlightIdleFrames = 0;
+                return;
+            }
+            _highlightIdleFrames++;
+            if (GpuBufferGrowthPolicy.ShouldShrinkOversized(1L, 0L, _highlightIdleFrames))
+            {
+                ReleaseHighlightPlusResources();
+            }
+        }
 
         private void ReleaseHighlightPlusResources()
         {
@@ -30,6 +45,7 @@ internal sealed partial class ShaderPreviewRenderer
             _highlightObjectCb = _highlightCompositeCb = default;
             _highlightAlpha = _highlightAdditive = default;
             _highlightWidth = _highlightHeight = 0;
+            _highlightIdleFrames = 0;
             _highlightDraws.Clear();
             _highlightGroups.Clear();
         }
@@ -50,6 +66,7 @@ internal sealed partial class ShaderPreviewRenderer
                 if (_highlightGroups.Count == 0)
                     return;
 
+                _highlightIdleFrames = 0;
                 _device.ClearBindings();
                 if (!_highlightMask.IsValid || _highlightWidth != frame.Width || _highlightHeight != frame.Height)
                 {

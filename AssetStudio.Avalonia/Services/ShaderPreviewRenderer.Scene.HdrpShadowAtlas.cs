@@ -28,7 +28,8 @@ internal sealed partial class ShaderPreviewRenderer
             Vec3 Center,
             Vec3 Extent,
             int Layer,
-            bool IsAnimated);
+            bool IsAnimated,
+            bool IsTimeAnimated);
 
         private readonly record struct HdrpPunctualCandidate(
             int VisibleIndex,
@@ -98,6 +99,7 @@ internal sealed partial class ShaderPreviewRenderer
             public int StaticCasterCount;
             public ulong DynamicCasterHash;
             public int DynamicCasterCount;
+            public bool DynamicHasTimeAnimated;
             public bool HasStaticBackup;
             public bool ContainsWalkAvatar;
             public ulong WalkAvatarKey;
@@ -124,6 +126,7 @@ internal sealed partial class ShaderPreviewRenderer
             public int StaticCasterCount;
             public ulong DynamicCastersHash;
             public int DynamicCasterCount;
+            public bool DynamicHasTimeAnimated;
             public bool HasStaticBackup;
             public bool ContainsWalkAvatar;
             public ulong WalkAvatarKey;
@@ -162,6 +165,7 @@ internal sealed partial class ShaderPreviewRenderer
         private readonly HdrpCascadeCacheEntry[] _hdrpCascadeCache = new HdrpCascadeCacheEntry[4];
         private readonly bool[] _hdrpCascadeCacheHitScratch = new bool[4];
         private readonly bool[] _hdrpCascadeDynamicOnlyScratch = new bool[4];
+        private readonly bool[] _hdrpCascadeDynamicTimeAnimatedScratch = new bool[4];
         private readonly ulong[] _hdrpCascadeStaticHashScratch = new ulong[4];
         private readonly ulong[] _hdrpCascadeDynamicHashScratch = new ulong[4];
         private readonly ulong[] _hdrpCascadeWalkKeyScratch = new ulong[4];
@@ -177,6 +181,11 @@ internal sealed partial class ShaderPreviewRenderer
         internal int LastFrameHdrpShadowCascadeRedraws { get; private set; }
         internal int LastFrameHdrpShadowCascadeCacheHits { get; private set; }
         internal int LastFrameHdrpShadowDrawCount { get; private set; }
+        internal int LastFrameHdrpPunctualTileCacheHits { get; private set; }
+        internal int LastFrameHdrpPunctualStaticRedraws { get; private set; }
+        internal HdrpShadowBufferVariants LastFrameHdrpShadowBufferUploadMask { get; private set; }
+        internal int LastFrameHdrpShadowBufferUploadCount { get; private set; }
+        private bool[] _hdrpPunctualTileDynamicTimeAnimated = [];
         private readonly Dictionary<string, Vec4> _sharedHdrpShadowCasterFrameValues = new(StringComparer.Ordinal);
         private readonly Dictionary<(LegacyShaderPreviewPass Pass, ShaderPreviewCull Cull, bool FrontCcw, int SlopeBiasQuarter, PreviewVertexLayoutKind Layout), (GpuGraphicsPipelineHandle Pipeline, bool KeepFragment)> _hdrpShadowCasterPipelines = new();
         private readonly List<HdrpPunctualCandidate> _hdrpPunctualCandidatesScratch = new();
@@ -210,6 +219,7 @@ internal sealed partial class ShaderPreviewRenderer
         private GpuBufferHandle _hdrpDirectionalShadowDataBuffer104;
         private int _hdrpDirectionalShadowDataBuffer104Bytes;
         private long _hdrpDirShadowDataVersion;
+        private long _hdrpDirShadowData80Version = -1;
         private long _hdrpDirShadowData104Version = -1;
         private ulong _hdrpDirShadowDataUploadedHash;
         private int _hdrpDirShadowDataUploadedBytes;
@@ -220,6 +230,7 @@ internal sealed partial class ShaderPreviewRenderer
         private int _hdrpShadowDatasBuffer240Bytes;
         private int _hdrpShadowDatasSlotCount;
         private long _hdrpShadowDatasVersion;
+        private long _hdrpShadowDatas208Version = -1;
         private long _hdrpShadowDatas240Version = -1;
         private ulong _hdrpShadowDatasUploadedHash;
         private int _hdrpShadowDatasUploadedBytes;
@@ -237,34 +248,27 @@ internal sealed partial class ShaderPreviewRenderer
             return hash;
         }
 
-        private void PreUploadHdrpShadowBuffers(bool hasDirShadow, int totalShadowSlots)
+        private void PreUploadHdrpShadowBuffers(bool hasDirShadow, int totalShadowSlots, HdrpShadowBufferVariants requiredVariants)
         {
             if (hasDirShadow)
             {
                 ulong dirHash = ComputeBufferFnv1a64(_hdrpDirectionalShadowDataScratch);
-                bool dirDirty = !_hdrpDirectionalShadowDataBuffer.IsValid
-                    || _hdrpDirShadowDataUploadedBytes != _hdrpDirectionalShadowDataScratch.Length
+                bool dirChanged = _hdrpDirShadowDataUploadedBytes != _hdrpDirectionalShadowDataScratch.Length
                     || _hdrpDirShadowDataUploadedHash != dirHash;
-                if (dirDirty)
+                if (dirChanged)
                 {
-                    var dirSpan = _hdrpDirectionalShadowDataScratch.AsSpan(0, HdrpRenderPipelineProvider.DirectionalShadowDataStride);
-                    UploadOrResizeMutableStructuredBuffer(
-                        ref _hdrpDirectionalShadowDataBuffer,
-                        ref _hdrpDirectionalShadowDataBufferBytes,
-                        dirSpan,
-                        HdrpRenderPipelineProvider.DirectionalShadowDataStride);
                     _hdrpDirShadowDataUploadedHash = dirHash;
                     _hdrpDirShadowDataUploadedBytes = _hdrpDirectionalShadowDataScratch.Length;
                     _hdrpDirShadowDataVersion++;
                 }
-                if (!_hdrpDirectionalShadowDataBuffer104.IsValid || _hdrpDirShadowData104Version != _hdrpDirShadowDataVersion)
+
+                if ((requiredVariants & HdrpShadowBufferVariants.Directional80) != 0)
                 {
-                    UploadOrResizeMutableStructuredBuffer(
-                        ref _hdrpDirectionalShadowDataBuffer104,
-                        ref _hdrpDirectionalShadowDataBuffer104Bytes,
-                        _hdrpDirectionalShadowDataScratch,
-                        HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14);
-                    _hdrpDirShadowData104Version = _hdrpDirShadowDataVersion;
+                    _ = GetOrUpdateHdrpDirectionalShadowDataBuffer(HdrpRenderPipelineProvider.DirectionalShadowDataStride);
+                }
+                if ((requiredVariants & HdrpShadowBufferVariants.Directional104) != 0)
+                {
+                    _ = GetOrUpdateHdrpDirectionalShadowDataBuffer(HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14);
                 }
             }
 
@@ -273,23 +277,22 @@ internal sealed partial class ShaderPreviewRenderer
                 int byteCount = totalShadowSlots * HdrpRenderPipelineProvider.HdShadowDataStride;
                 var shadowSpan = _hdrpShadowDatasScratch.AsSpan(0, byteCount);
                 ulong shadowHash = ComputeBufferFnv1a64(shadowSpan);
-                bool shadowDirty = !_hdrpShadowDatasBuffer.IsValid
-                    || _hdrpShadowDatasSlotCount != totalShadowSlots
+                bool shadowChanged = _hdrpShadowDatasSlotCount != totalShadowSlots
                     || _hdrpShadowDatasUploadedBytes != byteCount
                     || _hdrpShadowDatasUploadedHash != shadowHash;
-                if (shadowDirty)
+                if (shadowChanged)
                 {
-                    UploadOrResizeMutableStructuredBuffer(
-                        ref _hdrpShadowDatasBuffer,
-                        ref _hdrpShadowDatasBufferBytes,
-                        shadowSpan,
-                        HdrpRenderPipelineProvider.HdShadowDataStride);
                     _hdrpShadowDatasSlotCount = totalShadowSlots;
                     _hdrpShadowDatasUploadedHash = shadowHash;
                     _hdrpShadowDatasUploadedBytes = byteCount;
                     _hdrpShadowDatasVersion++;
                 }
-                if (!_hdrpShadowDatasBuffer240.IsValid || _hdrpShadowDatas240Version != _hdrpShadowDatasVersion)
+
+                if ((requiredVariants & HdrpShadowBufferVariants.ShadowDatas208) != 0)
+                {
+                    _ = GetOrUpdateHdrpShadowDatasBuffer(HdrpRenderPipelineProvider.HdShadowDataStride);
+                }
+                if ((requiredVariants & HdrpShadowBufferVariants.ShadowDatas240) != 0)
                 {
                     _ = GetOrUpdateHdrpShadowDatasBuffer(HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17);
                 }
@@ -341,6 +344,7 @@ internal sealed partial class ShaderPreviewRenderer
             Array.Resize(ref _hdrpPunctualFaceZAxes, newCap);
             Array.Resize(ref _hdrpPunctualAssignedTile, newCap);
             Array.Resize(ref _hdrpPunctualTileHasDynamic, newCap);
+            Array.Resize(ref _hdrpPunctualTileDynamicTimeAnimated, newCap);
             Array.Resize(ref _hdrpPunctualTileNeedsStatic, newCap);
             Array.Resize(ref _hdrpPunctualTileCacheHit, newCap);
             _hdrpPunctualSlotCapacity = newCap;
@@ -350,6 +354,19 @@ internal sealed partial class ShaderPreviewRenderer
         {
             if (declaredStride != HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14)
             {
+                if (_hdrpDirectionalShadowDataBuffer.IsValid && _hdrpDirShadowData80Version == _hdrpDirShadowDataVersion)
+                {
+                    return _hdrpDirectionalShadowDataBuffer;
+                }
+                var dirSpan = _hdrpDirectionalShadowDataScratch.AsSpan(0, HdrpRenderPipelineProvider.DirectionalShadowDataStride);
+                UploadOrResizeMutableStructuredBuffer(
+                    ref _hdrpDirectionalShadowDataBuffer,
+                    ref _hdrpDirectionalShadowDataBufferBytes,
+                    dirSpan,
+                    HdrpRenderPipelineProvider.DirectionalShadowDataStride);
+                _hdrpDirShadowData80Version = _hdrpDirShadowDataVersion;
+                LastFrameHdrpShadowBufferUploadMask |= HdrpShadowBufferVariants.Directional80;
+                LastFrameHdrpShadowBufferUploadCount++;
                 return _hdrpDirectionalShadowDataBuffer;
             }
             if (_hdrpDirectionalShadowDataBuffer104.IsValid && _hdrpDirShadowData104Version == _hdrpDirShadowDataVersion)
@@ -362,6 +379,8 @@ internal sealed partial class ShaderPreviewRenderer
                 _hdrpDirectionalShadowDataScratch,
                 HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14);
             _hdrpDirShadowData104Version = _hdrpDirShadowDataVersion;
+            LastFrameHdrpShadowBufferUploadMask |= HdrpShadowBufferVariants.Directional104;
+            LastFrameHdrpShadowBufferUploadCount++;
             return _hdrpDirectionalShadowDataBuffer104;
         }
 
@@ -369,6 +388,20 @@ internal sealed partial class ShaderPreviewRenderer
         {
             if (declaredStride != HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17)
             {
+                if (_hdrpShadowDatasBuffer.IsValid && _hdrpShadowDatas208Version == _hdrpShadowDatasVersion)
+                {
+                    return _hdrpShadowDatasBuffer;
+                }
+                int count208 = Math.Max(1, _hdrpShadowDatasSlotCount);
+                EnsureHdrpShadowDataCapacity(count208);
+                UploadOrResizeMutableStructuredBuffer(
+                    ref _hdrpShadowDatasBuffer,
+                    ref _hdrpShadowDatasBufferBytes,
+                    _hdrpShadowDatasScratch.AsSpan(0, count208 * HdrpRenderPipelineProvider.HdShadowDataStride),
+                    HdrpRenderPipelineProvider.HdShadowDataStride);
+                _hdrpShadowDatas208Version = _hdrpShadowDatasVersion;
+                LastFrameHdrpShadowBufferUploadMask |= HdrpShadowBufferVariants.ShadowDatas208;
+                LastFrameHdrpShadowBufferUploadCount++;
                 return _hdrpShadowDatasBuffer;
             }
             if (_hdrpShadowDatasBuffer240.IsValid && _hdrpShadowDatas240Version == _hdrpShadowDatasVersion)
@@ -393,6 +426,8 @@ internal sealed partial class ShaderPreviewRenderer
                 _hdrpShadowDatasScratch240.AsSpan(0, slots * s240),
                 s240);
             _hdrpShadowDatas240Version = _hdrpShadowDatasVersion;
+            LastFrameHdrpShadowBufferUploadMask |= HdrpShadowBufferVariants.ShadowDatas240;
+            LastFrameHdrpShadowBufferUploadCount++;
             return _hdrpShadowDatasBuffer240;
         }
 
@@ -403,6 +438,7 @@ internal sealed partial class ShaderPreviewRenderer
         private float _hdrpDirShadowLastTime;
         private ulong _hdrpDirShadowDynamicHash;
         private int _hdrpDirShadowDynamicCount;
+        private bool _hdrpDirShadowDynamicHasTimeAnimated;
         private bool _hdrpDirShadowCachedHasWalkAvatar;
         private ulong _hdrpDirShadowCachedWalkAvatarKey;
 
@@ -450,8 +486,9 @@ internal sealed partial class ShaderPreviewRenderer
             UploadOrResizeMutableStructuredBuffer(
                 ref _hdrpDirectionalShadowDataBuffer,
                 ref _hdrpDirectionalShadowDataBufferBytes,
-                _hdrpDirectionalShadowDataScratch,
+                _hdrpDirectionalShadowDataScratch.AsSpan(0, HdrpRenderPipelineProvider.DirectionalShadowDataStride),
                 HdrpRenderPipelineProvider.DirectionalShadowDataStride);
+            _hdrpDirShadowData80Version = _hdrpDirShadowDataVersion;
 
             _hdrpShadowDatasScratch.AsSpan(0, HdrpRenderPipelineProvider.HdShadowDataStride).Clear();
             UploadOrResizeMutableStructuredBuffer(
@@ -459,6 +496,7 @@ internal sealed partial class ShaderPreviewRenderer
                 ref _hdrpShadowDatasBufferBytes,
                 _hdrpShadowDatasScratch.AsSpan(0, HdrpRenderPipelineProvider.HdShadowDataStride),
                 HdrpRenderPipelineProvider.HdShadowDataStride);
+            _hdrpShadowDatas208Version = _hdrpShadowDatasVersion;
 
             _hdrpShadowBaseInitialized = true;
         }

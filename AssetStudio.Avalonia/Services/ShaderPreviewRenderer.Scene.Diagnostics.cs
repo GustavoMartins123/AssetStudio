@@ -106,8 +106,8 @@ internal sealed partial class ShaderPreviewRenderer
                     : default,
                 Scene3DPostFxDiagnosticBuffer.Dof => _dofActiveLastFrame ? _postFxDofOutput : default,
                 Scene3DPostFxDiagnosticBuffer.MotionBlur => _motionBlurActiveLastFrame ? _postFxMotionBlurOutput : default,
-                Scene3DPostFxDiagnosticBuffer.Ssr => LastFrameSsrActive
-                    ? (_hdrpColorPyramid.IsValid ? _hdrpColorPyramid : _ssrColorPyramid)
+                Scene3DPostFxDiagnosticBuffer.Ssr => LastFrameSsrActive && _hdrpColorPyramid.IsValid
+                    ? _hdrpColorPyramid
                     : default,
                 Scene3DPostFxDiagnosticBuffer.Refraction => LastFrameRefractionActive && RefractionOutputTexture.IsValid
                     ? RefractionOutputTexture
@@ -195,8 +195,8 @@ internal sealed partial class ShaderPreviewRenderer
                     height = _postFxMbHeight;
                     break;
                 case Scene3DPostFxDiagnosticBuffer.Ssr:
-                    width = _hdrpColorPyramid.IsValid ? _hdrpColorPyramidWidth : _ssrColorPyramidWidth;
-                    height = _hdrpColorPyramid.IsValid ? _hdrpColorPyramidHeight : _ssrColorPyramidHeight;
+                    width = _hdrpColorPyramid.IsValid ? _hdrpColorPyramidWidth : 0;
+                    height = _hdrpColorPyramid.IsValid ? _hdrpColorPyramidHeight : 0;
                     break;
                 case Scene3DPostFxDiagnosticBuffer.Refraction:
                     width = RefractionOutputTexture.IsValid ? _refractionOutputWidth : _hdrpDistortionWidth;
@@ -527,8 +527,12 @@ internal sealed partial class ShaderPreviewRenderer
                 return Array.Empty<float>();
             }
 
-            _device.ClearBindings();
-            var depth = _readback.ReadDepthPixels(_depthTexture, frameCtx.Width, frameCtx.Height);
+            float[] depth;
+            using (BeginTimingPhase(FrameTimingPhase.ReadbackCopy))
+            {
+                _device.ClearBindings();
+                depth = _readback.ReadDepthPixels(_depthTexture, frameCtx.Width, frameCtx.Height);
+            }
             if (options.DiagnosticMode == Scene3DDiagnosticBufferMode.Depth)
             {
                 return depth;
@@ -891,8 +895,7 @@ internal sealed partial class ShaderPreviewRenderer
 
             sharedHandle = target.SharedHandle;
             presentSlotIndex = target.Slot;
-            return _readback.CompletePresentation(target.Texture, width, height,
-                options.RequireCpuReadback, options.ReuseReadbackBuffer);
+            return CompletePresentationTimed(target.Texture, width, height, options);
         }
 
         private void RenderDiagnosticGeometryPass(

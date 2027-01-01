@@ -98,24 +98,6 @@ internal sealed partial class ShaderPreviewRenderer
             public NumericsVector4 LightmapScaleOffset;
         }
 
-        private readonly record struct StagedStdMdiUpdate(
-            int ItemPos,
-            int DrawSlot,
-            FallbackMdiDrawData Data,
-            NumericsMatrix4x4 WorldUnity,
-            NumericsVector3 WorldCenterUnity,
-            NumericsVector3 WorldBoundsExtentUnity,
-            NumericsVector4 LightmapScaleOffset);
-
-        private readonly record struct StagedExtMdiUpdate(
-            int ItemPos,
-            int DrawSlot,
-            FallbackMdiExtendedDrawData Data,
-            NumericsMatrix4x4 WorldUnity,
-            NumericsVector3 WorldCenterUnity,
-            NumericsVector3 WorldBoundsExtentUnity,
-            NumericsVector4 LightmapScaleOffset);
-
         private bool UsesD3D12RootConstantMdi => _device.BackendKind == ShaderPreviewBackendKind.Direct3D12;
         private bool UsesDeviceGlobalBindlessIndices => _device is D3D12PreviewDevice { BindlessEnabled: true };
         private int FallbackMdiCmdUIntStride => UsesD3D12RootConstantMdi ? D3D12GpuDrivenShaders.FallbackMdiCommandUIntStride : 5;
@@ -235,8 +217,8 @@ internal sealed partial class ShaderPreviewRenderer
         private readonly List<int> _dirtyStdSlotsScratch = new();
         private readonly List<int> _dirtyExtSlotsScratch = new();
         private readonly List<int> _dirtyCullInstanceSlotsScratch = new();
-        private readonly List<StagedStdMdiUpdate> _stagedStdUpdatesScratch = new();
-        private readonly List<StagedExtMdiUpdate> _stagedExtUpdatesScratch = new();
+        private readonly List<(int StartSlot, int Count)> _mdiUploadRangesScratch = new();
+        private const int MdiSparseCoalesceGapBytes = 2048;
 
         // Reusable per-frame MDI SSBO & indirect command arenas (zero mid-frame flushes)
         private GpuBufferHandle _vkMdiDrawDataBuffer;
@@ -1260,8 +1242,6 @@ internal sealed partial class ShaderPreviewRenderer
 
             _dirtyStdSlotsScratch.Clear();
             _dirtyExtSlotsScratch.Clear();
-            _stagedStdUpdatesScratch.Clear();
-            _stagedExtUpdatesScratch.Clear();
             bool updateStaticCullInstances = isCullCache && _vkStaticCullInstancesValid && _vkStaticCullInstancesBuffer.IsValid;
             if (updateStaticCullInstances)
             {
@@ -1269,163 +1249,176 @@ internal sealed partial class ShaderPreviewRenderer
             }
             int dirtySingleFallbackCount = 0;
 
-            for (int i = 0; i < itemCount; i++)
-            {
-                ref readonly var slotInfo = ref itemSlots[i];
-                if (slotInfo.DrawSlot == -1)
-                {
-                    continue;
-                }
-                ref readonly var d = ref span[i];
-                if (d.WorldUnity == slotInfo.WorldUnity
-                    && d.WorldCenterUnity == slotInfo.WorldCenterUnity
-                    && d.WorldBoundsExtentUnity == slotInfo.WorldBoundsExtentUnity
-                    && d.LightmapScaleOffset == slotInfo.LightmapScaleOffset)
-                {
-                    continue;
-                }
+            int prevStdSlot = -1;
+            bool stdAlreadySorted = true;
+            int minStdSlot = int.MaxValue;
+            int maxStdSlot = -1;
 
-                if (isCullCache && slotInfo.DrawSlot == -2)
+            int prevExtSlot = -1;
+            bool extAlreadySorted = true;
+            int minExtSlot = int.MaxValue;
+            int maxExtSlot = -1;
+
+            int prevCullSlot = -1;
+            bool cullAlreadySorted = true;
+            int minCullSlot = int.MaxValue;
+            int maxCullSlot = -1;
+
+            using (BeginTimingPhase(FrameTimingPhase.CullAndPack))
+            {
+                for (int i = 0; i < itemCount; i++)
                 {
-                    if (!updateStaticCullInstances || (uint)slotInfo.RunIndex >= (uint)_vkStaticCullBatchRecords.Count)
+                    ref readonly var slotInfo = ref itemSlots[i];
+                    if (slotInfo.DrawSlot == -1)
                     {
                         continue;
                     }
-                    var singleFbMat = GetFallbackMaterialByKey(d.MaterialKey);
-                    var singleDrawCtx = default(DrawContext);
-                    ResolvePerDrawEnvironment(in d, frameCtx, ref singleDrawCtx);
-                    var cachedRec = _vkStaticCullBatchRecords[slotInfo.RunIndex];
-                    cachedRec.DrawCtx = singleDrawCtx;
-                    cachedRec.MatrixCache = new DrawMatrixCache { World = d.WorldUnity, IsMirrored = cachedRec.IsMirrored };
-                    cachedRec.FallbackObjCb = BuildFallbackObjectCb(in d, singleFbMat, frameCtx, in singleDrawCtx, cachedRec.IsMirrored);
-                    _vkStaticCullBatchRecords[slotInfo.RunIndex] = cachedRec;
+                    ref readonly var d = ref span[i];
+                    if (d.WorldUnity == slotInfo.WorldUnity
+                        && d.WorldCenterUnity == slotInfo.WorldCenterUnity
+                        && d.WorldBoundsExtentUnity == slotInfo.WorldBoundsExtentUnity
+                        && d.LightmapScaleOffset == slotInfo.LightmapScaleOffset)
+                    {
+                        continue;
+                    }
+
+                    if (isCullCache && slotInfo.DrawSlot == -2)
+                    {
+                        if (!updateStaticCullInstances || (uint)slotInfo.RunIndex >= (uint)_vkStaticCullBatchRecords.Count)
+                        {
+                            continue;
+                        }
+                        var singleFbMat = GetFallbackMaterialByKey(d.MaterialKey);
+                        var singleDrawCtx = default(DrawContext);
+                        ResolvePerDrawEnvironment(in d, frameCtx, ref singleDrawCtx);
+                        var cachedRec = _vkStaticCullBatchRecords[slotInfo.RunIndex];
+                        cachedRec.DrawCtx = singleDrawCtx;
+                        cachedRec.MatrixCache = new DrawMatrixCache { World = d.WorldUnity, IsMirrored = cachedRec.IsMirrored };
+                        cachedRec.FallbackObjCb = BuildFallbackObjectCb(in d, singleFbMat, frameCtx, in singleDrawCtx, cachedRec.IsMirrored);
+                        _vkStaticCullBatchRecords[slotInfo.RunIndex] = cachedRec;
+                        itemSlots[i].WorldUnity = d.WorldUnity;
+                        itemSlots[i].WorldCenterUnity = d.WorldCenterUnity;
+                        itemSlots[i].WorldBoundsExtentUnity = d.WorldBoundsExtentUnity;
+                        itemSlots[i].LightmapScaleOffset = d.LightmapScaleOffset;
+                        int instSlot = cachedRec.MdiInstanceStart;
+                        ComputeConservativeDrawAabb(in d, out var minW, out var maxW);
+                        _persistentCullInstancesMirror[instSlot].AabbMin = minW;
+                        _persistentCullInstancesMirror[instSlot].AabbMax = maxW;
+                        if (instSlot < prevCullSlot) cullAlreadySorted = false;
+                        prevCullSlot = instSlot;
+                        if (instSlot < minCullSlot) minCullSlot = instSlot;
+                        if (instSlot > maxCullSlot) maxCullSlot = instSlot;
+                        _dirtyCullInstanceSlotsScratch.Add(instSlot);
+                        dirtySingleFallbackCount++;
+                        continue;
+                    }
+
+                    var fbMat = GetFallbackMaterialByKey(d.MaterialKey);
+                    var drawCtx = default(DrawContext);
+                    ResolvePerDrawEnvironment(in d, frameCtx, ref drawCtx);
+                    var runDrawCtx = isCullCache ? _vkStaticCullMdiRuns[slotInfo.RunIndex].DrawCtx : _vkStaticMdiRuns[slotInfo.RunIndex].DrawCtx;
+                    var candSpecImg = drawCtx.SpecCube.Image.IsValid ? drawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
+                    var runSpecImg = runDrawCtx.SpecCube.Image.IsValid ? runDrawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
+                    if (candSpecImg != runSpecImg
+                        || drawCtx.SpecCube1.Image != runDrawCtx.SpecCube1.Image
+                        || drawCtx.SpecCubeBoxMin != runDrawCtx.SpecCubeBoxMin
+                        || drawCtx.SpecCubeBoxMax != runDrawCtx.SpecCubeBoxMax
+                        || drawCtx.SpecCubeProbePos != runDrawCtx.SpecCubeProbePos
+                        || drawCtx.SpecCubeRotation != runDrawCtx.SpecCubeRotation
+                        || drawCtx.SpecCube1BoxMin != runDrawCtx.SpecCube1BoxMin
+                        || drawCtx.SpecCube1BoxMax != runDrawCtx.SpecCube1BoxMax
+                        || drawCtx.SpecCube1ProbePos != runDrawCtx.SpecCube1ProbePos
+                        || drawCtx.SpecCube1Rotation != runDrawCtx.SpecCube1Rotation
+                        || drawCtx.Draw.HasProbeAnchor != runDrawCtx.Draw.HasProbeAnchor
+                        || drawCtx.SpecCubeHdrLinear != runDrawCtx.SpecCubeHdrLinear
+                        || drawCtx.SpecCube1HdrLinear != runDrawCtx.SpecCube1HdrLinear
+                        || drawCtx.SpecCubeHdrFallback != runDrawCtx.SpecCubeHdrFallback
+                        || drawCtx.HdrpFirstProbe != runDrawCtx.HdrpFirstProbe
+                        || drawCtx.HdrpSecondProbe != runDrawCtx.HdrpSecondProbe
+                        || (!slotInfo.IsBindless && (drawCtx.Lightmap?.Index ?? -1) != (runDrawCtx.Lightmap?.Index ?? -1)))
+                    {
+                        _dirtyStdSlotsScratch.Clear();
+                        _dirtyExtSlotsScratch.Clear();
+                        _dirtyCullInstanceSlotsScratch.Clear();
+                        if (isCullCache) ReleaseStaticVulkanCullMdiBuffers();
+                        else ReleaseStaticVulkanMdiBuffers();
+                        return false;
+                    }
+
+                    int drawSlot = slotInfo.DrawSlot;
+                    if (slotInfo.IsExtended)
+                    {
+                        if (!TryBuildFallbackMdiExtendedDrawData(in d, fbMat, frameCtx, in drawCtx, slotInfo.IsMirrored, slotInfo.IsBindless, out var updatedExt))
+                        {
+                            _dirtyStdSlotsScratch.Clear();
+                            _dirtyExtSlotsScratch.Clear();
+                            _dirtyCullInstanceSlotsScratch.Clear();
+                            if (isCullCache) ReleaseStaticVulkanCullMdiBuffers();
+                            else ReleaseStaticVulkanMdiBuffers();
+                            return false;
+                        }
+                        extMirror[drawSlot] = updatedExt;
+                        if (drawSlot < prevExtSlot) extAlreadySorted = false;
+                        prevExtSlot = drawSlot;
+                        if (drawSlot < minExtSlot) minExtSlot = drawSlot;
+                        if (drawSlot > maxExtSlot) maxExtSlot = drawSlot;
+                        _dirtyExtSlotsScratch.Add(drawSlot);
+                    }
+                    else
+                    {
+                        if (!TryBuildFallbackMdiDrawData(in d, fbMat, frameCtx, in drawCtx, slotInfo.IsMirrored, slotInfo.IsBindless, out var updatedStd))
+                        {
+                            _dirtyStdSlotsScratch.Clear();
+                            _dirtyExtSlotsScratch.Clear();
+                            _dirtyCullInstanceSlotsScratch.Clear();
+                            if (isCullCache) ReleaseStaticVulkanCullMdiBuffers();
+                            else ReleaseStaticVulkanMdiBuffers();
+                            return false;
+                        }
+                        stdMirror[drawSlot] = updatedStd;
+                        if (drawSlot < prevStdSlot) stdAlreadySorted = false;
+                        prevStdSlot = drawSlot;
+                        if (drawSlot < minStdSlot) minStdSlot = drawSlot;
+                        if (drawSlot > maxStdSlot) maxStdSlot = drawSlot;
+                        _dirtyStdSlotsScratch.Add(drawSlot);
+                    }
+
                     itemSlots[i].WorldUnity = d.WorldUnity;
                     itemSlots[i].WorldCenterUnity = d.WorldCenterUnity;
                     itemSlots[i].WorldBoundsExtentUnity = d.WorldBoundsExtentUnity;
                     itemSlots[i].LightmapScaleOffset = d.LightmapScaleOffset;
-                    int instSlot = cachedRec.MdiInstanceStart;
-                    ComputeConservativeDrawAabb(in d, out var minW, out var maxW);
-                    _persistentCullInstancesMirror[instSlot].AabbMin = minW;
-                    _persistentCullInstancesMirror[instSlot].AabbMax = maxW;
-                    _dirtyCullInstanceSlotsScratch.Add(instSlot);
-                    dirtySingleFallbackCount++;
-                    continue;
-                }
-
-                var fbMat = GetFallbackMaterialByKey(d.MaterialKey);
-                var drawCtx = default(DrawContext);
-                ResolvePerDrawEnvironment(in d, frameCtx, ref drawCtx);
-                var runDrawCtx = isCullCache ? _vkStaticCullMdiRuns[slotInfo.RunIndex].DrawCtx : _vkStaticMdiRuns[slotInfo.RunIndex].DrawCtx;
-                var candSpecImg = drawCtx.SpecCube.Image.IsValid ? drawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
-                var runSpecImg = runDrawCtx.SpecCube.Image.IsValid ? runDrawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
-                if (candSpecImg != runSpecImg
-                    || drawCtx.SpecCube1.Image != runDrawCtx.SpecCube1.Image
-                    || drawCtx.SpecCubeBoxMin != runDrawCtx.SpecCubeBoxMin
-                    || drawCtx.SpecCubeBoxMax != runDrawCtx.SpecCubeBoxMax
-                    || drawCtx.SpecCubeProbePos != runDrawCtx.SpecCubeProbePos
-                    || drawCtx.SpecCubeRotation != runDrawCtx.SpecCubeRotation
-                    || drawCtx.SpecCube1BoxMin != runDrawCtx.SpecCube1BoxMin
-                    || drawCtx.SpecCube1BoxMax != runDrawCtx.SpecCube1BoxMax
-                    || drawCtx.SpecCube1ProbePos != runDrawCtx.SpecCube1ProbePos
-                    || drawCtx.SpecCube1Rotation != runDrawCtx.SpecCube1Rotation
-                    || drawCtx.Draw.HasProbeAnchor != runDrawCtx.Draw.HasProbeAnchor
-                    || drawCtx.SpecCubeHdrLinear != runDrawCtx.SpecCubeHdrLinear
-                    || drawCtx.SpecCube1HdrLinear != runDrawCtx.SpecCube1HdrLinear
-                    || drawCtx.SpecCubeHdrFallback != runDrawCtx.SpecCubeHdrFallback
-                    || drawCtx.HdrpFirstProbe != runDrawCtx.HdrpFirstProbe
-                    || drawCtx.HdrpSecondProbe != runDrawCtx.HdrpSecondProbe
-                    || (!slotInfo.IsBindless && (drawCtx.Lightmap?.Index ?? -1) != (runDrawCtx.Lightmap?.Index ?? -1)))
-                {
-                    _stagedStdUpdatesScratch.Clear();
-                    _stagedExtUpdatesScratch.Clear();
-                    _dirtyCullInstanceSlotsScratch.Clear();
-                    if (isCullCache) ReleaseStaticVulkanCullMdiBuffers();
-                    else ReleaseStaticVulkanMdiBuffers();
-                    return false;
-                }
-
-                if (slotInfo.IsExtended)
-                {
-                    if (!TryBuildFallbackMdiExtendedDrawData(in d, fbMat, frameCtx, in drawCtx, slotInfo.IsMirrored, slotInfo.IsBindless, out var updatedExt))
+                    if (updateStaticCullInstances)
                     {
-                        _stagedStdUpdatesScratch.Clear();
-                        _stagedExtUpdatesScratch.Clear();
-                        _dirtyCullInstanceSlotsScratch.Clear();
-                        if (isCullCache) ReleaseStaticVulkanCullMdiBuffers();
-                        else ReleaseStaticVulkanMdiBuffers();
-                        return false;
+                        var run = _vkStaticCullMdiRuns[slotInfo.RunIndex];
+                        int instSlot = run.MdiInstanceStart + (i - run.FirstItemIndex);
+                        ComputeConservativeDrawAabb(in d, out var minW, out var maxW);
+                        _persistentCullInstancesMirror[instSlot].AabbMin = minW;
+                        _persistentCullInstancesMirror[instSlot].AabbMax = maxW;
+                        if (instSlot < prevCullSlot) cullAlreadySorted = false;
+                        prevCullSlot = instSlot;
+                        if (instSlot < minCullSlot) minCullSlot = instSlot;
+                        if (instSlot > maxCullSlot) maxCullSlot = instSlot;
+                        _dirtyCullInstanceSlotsScratch.Add(instSlot);
                     }
-                    _stagedExtUpdatesScratch.Add(new StagedExtMdiUpdate(i, slotInfo.DrawSlot, updatedExt, d.WorldUnity, d.WorldCenterUnity, d.WorldBoundsExtentUnity, d.LightmapScaleOffset));
-                }
-                else
-                {
-                    if (!TryBuildFallbackMdiDrawData(in d, fbMat, frameCtx, in drawCtx, slotInfo.IsMirrored, slotInfo.IsBindless, out var updatedStd))
-                    {
-                        _stagedStdUpdatesScratch.Clear();
-                        _stagedExtUpdatesScratch.Clear();
-                        _dirtyCullInstanceSlotsScratch.Clear();
-                        if (isCullCache) ReleaseStaticVulkanCullMdiBuffers();
-                        else ReleaseStaticVulkanMdiBuffers();
-                        return false;
-                    }
-                    _stagedStdUpdatesScratch.Add(new StagedStdMdiUpdate(i, slotInfo.DrawSlot, updatedStd, d.WorldUnity, d.WorldCenterUnity, d.WorldBoundsExtentUnity, d.LightmapScaleOffset));
                 }
             }
-
-            for (int u = 0; u < _stagedStdUpdatesScratch.Count; u++)
-            {
-                var upd = _stagedStdUpdatesScratch[u];
-                stdMirror[upd.DrawSlot] = upd.Data;
-                itemSlots[upd.ItemPos].WorldUnity = upd.WorldUnity;
-                itemSlots[upd.ItemPos].WorldCenterUnity = upd.WorldCenterUnity;
-                itemSlots[upd.ItemPos].WorldBoundsExtentUnity = upd.WorldBoundsExtentUnity;
-                itemSlots[upd.ItemPos].LightmapScaleOffset = upd.LightmapScaleOffset;
-                _dirtyStdSlotsScratch.Add(upd.DrawSlot);
-                if (updateStaticCullInstances)
-                {
-                    var run = _vkStaticCullMdiRuns[itemSlots[upd.ItemPos].RunIndex];
-                    int instSlot = run.MdiInstanceStart + (upd.ItemPos - run.FirstItemIndex);
-                    ComputeConservativeDrawAabb(in span[upd.ItemPos], out var minW, out var maxW);
-                    _persistentCullInstancesMirror[instSlot].AabbMin = minW;
-                    _persistentCullInstancesMirror[instSlot].AabbMax = maxW;
-                    _dirtyCullInstanceSlotsScratch.Add(instSlot);
-                }
-            }
-            for (int u = 0; u < _stagedExtUpdatesScratch.Count; u++)
-            {
-                var upd = _stagedExtUpdatesScratch[u];
-                extMirror[upd.DrawSlot] = upd.Data;
-                itemSlots[upd.ItemPos].WorldUnity = upd.WorldUnity;
-                itemSlots[upd.ItemPos].WorldCenterUnity = upd.WorldCenterUnity;
-                itemSlots[upd.ItemPos].WorldBoundsExtentUnity = upd.WorldBoundsExtentUnity;
-                itemSlots[upd.ItemPos].LightmapScaleOffset = upd.LightmapScaleOffset;
-                _dirtyExtSlotsScratch.Add(upd.DrawSlot);
-                if (updateStaticCullInstances)
-                {
-                    var run = _vkStaticCullMdiRuns[itemSlots[upd.ItemPos].RunIndex];
-                    int instSlot = run.MdiInstanceStart + (upd.ItemPos - run.FirstItemIndex);
-                    ComputeConservativeDrawAabb(in span[upd.ItemPos], out var minW, out var maxW);
-                    _persistentCullInstancesMirror[instSlot].AabbMin = minW;
-                    _persistentCullInstancesMirror[instSlot].AabbMax = maxW;
-                    _dirtyCullInstanceSlotsScratch.Add(instSlot);
-                }
-            }
-            _stagedStdUpdatesScratch.Clear();
-            _stagedExtUpdatesScratch.Clear();
 
             long uploadedBytes = 0L;
             int dirtyRanges = 0;
-            if (_dirtyStdSlotsScratch.Count > 0 && stdBuf.IsValid)
+            using (BeginTimingPhase(FrameTimingPhase.BufferUpload))
             {
-                UploadDirtyMdiRanges(stdBuf, stdMirror, _dirtyStdSlotsScratch, FallbackMdiDrawData.SizeInBytes, ref uploadedBytes, ref dirtyRanges);
-            }
-            if (_dirtyExtSlotsScratch.Count > 0 && extBuf.IsValid)
-            {
-                UploadDirtyMdiRanges(extBuf, extMirror, _dirtyExtSlotsScratch, FallbackMdiExtendedDrawData.SizeInBytes, ref uploadedBytes, ref dirtyRanges);
-            }
-            if (updateStaticCullInstances && _dirtyCullInstanceSlotsScratch.Count > 0)
-            {
-                UploadDirtyMdiRanges(_vkStaticCullInstancesBuffer, _persistentCullInstancesMirror, _dirtyCullInstanceSlotsScratch, GpuCullInstanceInput.SizeInBytes, ref uploadedBytes, ref dirtyRanges);
+                if (_dirtyStdSlotsScratch.Count > 0 && stdBuf.IsValid)
+                {
+                    UploadDirtyMdiRanges(stdBuf, stdMirror, _dirtyStdSlotsScratch, stdAlreadySorted, minStdSlot, maxStdSlot, FallbackMdiDrawData.SizeInBytes, ref uploadedBytes, ref dirtyRanges);
+                }
+                if (_dirtyExtSlotsScratch.Count > 0 && extBuf.IsValid)
+                {
+                    UploadDirtyMdiRanges(extBuf, extMirror, _dirtyExtSlotsScratch, extAlreadySorted, minExtSlot, maxExtSlot, FallbackMdiExtendedDrawData.SizeInBytes, ref uploadedBytes, ref dirtyRanges);
+                }
+                if (updateStaticCullInstances && _dirtyCullInstanceSlotsScratch.Count > 0)
+                {
+                    UploadDirtyMdiRanges(_vkStaticCullInstancesBuffer, _persistentCullInstancesMirror, _dirtyCullInstanceSlotsScratch, cullAlreadySorted, minCullSlot, maxCullSlot, GpuCullInstanceInput.SizeInBytes, ref uploadedBytes, ref dirtyRanges);
+                }
             }
 
             if (isCullCache)
@@ -1450,23 +1443,41 @@ internal sealed partial class ShaderPreviewRenderer
             return true;
         }
 
-        private void UploadDirtyMdiRanges<T>(
-            GpuBufferHandle gpuBuffer,
-            T[] mirror,
+        internal static int PlanDirtyMdiRanges(
             List<int> dirtySlots,
+            bool alreadySorted,
+            int minSlot,
+            int maxSlot,
             int elementStride,
-            ref long uploadedBytes,
-            ref int dirtyRanges) where T : unmanaged
+            List<(int StartSlot, int Count)> rangesOut)
         {
-            dirtySlots.Sort();
-            int idx = 0;
+            rangesOut.Clear();
             int n = dirtySlots.Count;
+            if (n == 0)
+            {
+                return 0;
+            }
+
+            int spanCount = maxSlot - minSlot + 1;
+            if (n == 1 || (long)n * 4L >= spanCount)
+            {
+                rangesOut.Add((minSlot, spanCount));
+                return 1;
+            }
+
+            if (!alreadySorted)
+            {
+                dirtySlots.Sort();
+            }
+
+            int maxGapElements = Math.Max(1, MdiSparseCoalesceGapBytes / Math.Max(1, elementStride));
+            int idx = 0;
             while (idx < n)
             {
                 int rangeStart = dirtySlots[idx];
                 int rangeEnd = rangeStart;
                 idx++;
-                while (idx < n && dirtySlots[idx] <= rangeEnd + 2)
+                while (idx < n && dirtySlots[idx] <= rangeEnd + 1 + maxGapElements)
                 {
                     if (dirtySlots[idx] > rangeEnd)
                     {
@@ -1474,7 +1485,26 @@ internal sealed partial class ShaderPreviewRenderer
                     }
                     idx++;
                 }
-                int count = rangeEnd - rangeStart + 1;
+                rangesOut.Add((rangeStart, rangeEnd - rangeStart + 1));
+            }
+            return rangesOut.Count;
+        }
+
+        private void UploadDirtyMdiRanges<T>(
+            GpuBufferHandle gpuBuffer,
+            T[] mirror,
+            List<int> dirtySlots,
+            bool alreadySorted,
+            int minSlot,
+            int maxSlot,
+            int elementStride,
+            ref long uploadedBytes,
+            ref int dirtyRanges) where T : unmanaged
+        {
+            int rangeCount = PlanDirtyMdiRanges(dirtySlots, alreadySorted, minSlot, maxSlot, elementStride, _mdiUploadRangesScratch);
+            for (int r = 0; r < rangeCount; r++)
+            {
+                var (rangeStart, count) = _mdiUploadRangesScratch[r];
                 int byteOffset = checked(rangeStart * elementStride);
                 var slice = MemoryMarshal.AsBytes(mirror.AsSpan(rangeStart, count));
                 _device.UpdateBufferRange(gpuBuffer, byteOffset, slice);
@@ -1734,15 +1764,20 @@ internal sealed partial class ShaderPreviewRenderer
             }
 
             int baseIdx = _vkMdiDrawCursor;
-            nint mapped = _device.MapDynamicBuffer(_vkMdiDrawDataBuffer, noOverwrite);
-            try
+            int writtenBytes = 0;
+            using (BeginTimingPhase(FrameTimingPhase.BufferUpload))
             {
-                var dst = new Span<FallbackMdiDrawData>((FallbackMdiDrawData*)mapped + baseIdx, count);
-                draws.CopyTo(dst);
-            }
-            finally
-            {
-                _device.UnmapDynamicBuffer(_vkMdiDrawDataBuffer);
+                nint mapped = _device.MapDynamicBuffer(_vkMdiDrawDataBuffer, noOverwrite);
+                try
+                {
+                    var dst = new Span<FallbackMdiDrawData>((FallbackMdiDrawData*)mapped + baseIdx, count);
+                    draws.CopyTo(dst);
+                    writtenBytes = checked(count * FallbackMdiDrawData.SizeInBytes);
+                }
+                finally
+                {
+                    _device.UnmapDynamicBuffer(_vkMdiDrawDataBuffer, writtenBytes);
+                }
             }
             _vkMdiDrawCursor = baseIdx + count;
             return baseIdx;
@@ -1789,15 +1824,20 @@ internal sealed partial class ShaderPreviewRenderer
             }
 
             int baseIdx = _vkMdiExtDrawCursor;
-            nint mapped = _device.MapDynamicBuffer(_vkMdiExtendedDrawDataBuffer, noOverwrite);
-            try
+            int writtenBytes = 0;
+            using (BeginTimingPhase(FrameTimingPhase.BufferUpload))
             {
-                var dst = new Span<FallbackMdiExtendedDrawData>((FallbackMdiExtendedDrawData*)mapped + baseIdx, count);
-                draws.CopyTo(dst);
-            }
-            finally
-            {
-                _device.UnmapDynamicBuffer(_vkMdiExtendedDrawDataBuffer);
+                nint mapped = _device.MapDynamicBuffer(_vkMdiExtendedDrawDataBuffer, noOverwrite);
+                try
+                {
+                    var dst = new Span<FallbackMdiExtendedDrawData>((FallbackMdiExtendedDrawData*)mapped + baseIdx, count);
+                    draws.CopyTo(dst);
+                    writtenBytes = checked(count * FallbackMdiExtendedDrawData.SizeInBytes);
+                }
+                finally
+                {
+                    _device.UnmapDynamicBuffer(_vkMdiExtendedDrawDataBuffer, writtenBytes);
+                }
             }
             _vkMdiExtDrawCursor = baseIdx + count;
             return baseIdx;
@@ -2532,8 +2572,8 @@ internal sealed partial class ShaderPreviewRenderer
             _persistentCullItemSlots = Array.Empty<PersistentMdiItemSlot>();
             _dirtyStdSlotsScratch.Clear();
             _dirtyExtSlotsScratch.Clear();
-            _stagedStdUpdatesScratch.Clear();
-            _stagedExtUpdatesScratch.Clear();
+            _dirtyCullInstanceSlotsScratch.Clear();
+            _mdiUploadRangesScratch.Clear();
         }
     }
 }

@@ -311,7 +311,10 @@ internal sealed partial class ShaderPreviewRenderer
                     Height: height,
                     Format: PreviewTextureFormat.Rgba8Unorm,
                     Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
-                    Srgb: i == 0));
+                    Srgb: i == 0)
+                {
+                    OptimizedClearColor = UrpDBufferClear[i]
+                });
                 _device.ClearColor(_urpDBuffer[i], UrpDBufferClear[i]);
             }
 
@@ -730,6 +733,8 @@ internal sealed partial class ShaderPreviewRenderer
             }
         }
 
+        internal bool LastFrameUrpDepthNormalsUsedCbRing { get; private set; }
+
         private void DrawUrpDepthNormalsPrepass(
             List<Scene3DShaderDraw> items,
             SceneFrameContext frameCtx,
@@ -741,19 +746,22 @@ internal sealed partial class ShaderPreviewRenderer
 
             var span = CollectionsMarshal.AsSpan(items);
             _urpDepthNormalsIndicesScratch.Clear();
-            for (int i = 0; i < span.Length; i++)
+            using (BeginTimingPhase(FrameTimingPhase.CullAndPack))
             {
-                ref readonly var item = ref span[i];
-                if (item.IsFallbackPbr) continue;
-                var material = GetMaterialByKey(item.MaterialKey);
-                if (material.UrpDepthNormalsPass == null) continue;
-
-                ComputeDrawWorldAabb(in item, out var low, out var high);
-                if (!SceneVisibility.AabbIntersectsFrustum(low, high, frustumPlanes))
+                for (int i = 0; i < span.Length; i++)
                 {
-                    continue;
+                    ref readonly var item = ref span[i];
+                    if (item.IsFallbackPbr) continue;
+                    var material = GetMaterialByKey(item.MaterialKey);
+                    if (material.UrpDepthNormalsPass == null) continue;
+
+                    ComputeDrawWorldAabb(in item, out var low, out var high);
+                    if (!SceneVisibility.AabbIntersectsFrustum(low, high, frustumPlanes))
+                    {
+                        continue;
+                    }
+                    _urpDepthNormalsIndicesScratch.Add(i);
                 }
-                _urpDepthNormalsIndicesScratch.Add(i);
             }
 
             if (_urpDepthNormalsIndicesScratch.Count == 0) return;
@@ -765,6 +773,206 @@ internal sealed partial class ShaderPreviewRenderer
             bindState.LastFallbackMaterialKey = int.MinValue;
             bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
+
+            if (EnsureCbRingBuffer())
+            {
+                LastFrameUrpDepthNormalsUsedCbRing = true;
+                int frameCbHeadroomBytes = AlignCbRingSize(System.Runtime.CompilerServices.Unsafe.SizeOf<SceneFrameCb>()) * 4;
+                int chunkRingBudget = Math.Max(CbRingMaxSliceBytes, _cbRingCapacity - frameCbHeadroomBytes);
+                int cursor = 0;
+                int totalCount = idxSpan.Length;
+
+                while (cursor < totalCount)
+                {
+                    token.ThrowIfCancellationRequested();
+                    int chunkCount = 0;
+                    int chunkNeededBytes = 0;
+
+                    using (BeginTimingPhase(FrameTimingPhase.CullAndPack))
+                    {
+                        while (cursor < totalCount)
+                        {
+                            EnsureChunkCapacity(chunkCount + 1);
+                            ref readonly var item = ref span[idxSpan[cursor]];
+                            var material = GetMaterialByKey(item.MaterialKey);
+                            var compiledPass = material.UrpDepthNormalsPass!;
+                            bool isMirrored = IsMirroredTransform(item.WorldUnity);
+                            int batchCount = 1;
+                            bool isInstancedBatch = false;
+
+                            if (allowInstancing && compiledPass.InstancedPass is { MaxBatchInstances: >= 2 } instPass)
+                            {
+                                while (cursor + batchCount < totalCount
+                                    && batchCount < instPass.MaxBatchInstances
+                                    && CanBatchRealDepthItems(in item, in span[idxSpan[cursor + batchCount]], isMirrored, instPass))
+                                {
+                                    batchCount++;
+                                }
+                                isInstancedBatch = batchCount >= 2;
+                            }
+
+                            var targetPass = isInstancedBatch ? compiledPass.InstancedPass! : compiledPass;
+                            int itemBytes = isInstancedBatch
+                                ? MeasureInstancedPassCbRingBytes(targetPass, includeFragment: true, batchCount)
+                                : MeasurePassCbRingBytes(targetPass, includeFragment: true);
+
+                            if (chunkCount > 0 && chunkNeededBytes + itemBytes > chunkRingBudget)
+                            {
+                                break;
+                            }
+
+                            _chunkItemIndices[chunkCount] = cursor;
+                            _chunkBatchCounts[chunkCount] = batchCount;
+                            var drawCtx = default(DrawContext);
+                            ResolvePerDrawEnvironment(in item, frameCtx, ref drawCtx);
+                            _chunkDrawContexts[chunkCount] = drawCtx;
+                            _chunkMatrixCaches[chunkCount] = new DrawMatrixCache
+                            {
+                                World = item.WorldUnity,
+                                IsMirrored = isMirrored
+                            };
+                            _chunkDrawFlags[chunkCount] = isInstancedBatch ? ChunkFlagInstanced : (byte)0;
+
+                            EnsureMaterialFrameValues(material, frameCtx);
+                            EnsurePassPerDrawBaseDataFresh(material, targetPass, includeFragment: true,
+                                frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
+                                frameCtx.Width, frameCtx.Height, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx);
+
+                            chunkNeededBytes += itemBytes;
+                            chunkCount++;
+                            cursor += batchCount;
+                        }
+
+                        if (chunkCount == 0)
+                        {
+                            break;
+                        }
+
+                        _chunkSliceCount = 0;
+                        if (chunkNeededBytes > 0)
+                        {
+                            nint mappedBase = BeginCbRingChunkMap(chunkNeededBytes, out int startOffset);
+                            int writeOffset = startOffset;
+                            try
+                            {
+                                for (int k = 0; k < chunkCount; k++)
+                                {
+                                    _chunkFirstSlice[k] = _chunkSliceCount;
+                                    int firstCi = _chunkItemIndices[k];
+                                    int batchCount = _chunkBatchCounts[k];
+                                    bool isInstanced = (_chunkDrawFlags[k] & ChunkFlagInstanced) != 0;
+                                    ref readonly var item = ref span[idxSpan[firstCi]];
+                                    var material = GetMaterialByKey(item.MaterialKey);
+                                    var compiledPass = material.UrpDepthNormalsPass!;
+                                    if (isInstanced)
+                                    {
+                                        PackInstancedPassToRing(mappedBase, ref writeOffset, compiledPass.InstancedPass!, includeFragment: true,
+                                            span, firstCi, batchCount, _chunkMatrixCaches[k].IsMirrored, frameCtx.View, frameCtx.RenderProjection,
+                                            frameCtx, ref _chunkDrawContexts[k], material.IsLinear, indexMap: idxSpan);
+                                    }
+                                    else
+                                    {
+                                        int seenShared = 0;
+                                        PackPassPerDrawToRing(mappedBase, ref writeOffset, compiledPass, includeFragment: true,
+                                            ref _chunkMatrixCaches[k], frameCtx.View, frameCtx.RenderProjection,
+                                            frameCtx, ref _chunkDrawContexts[k], material.IsLinear, ref seenShared);
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                EndCbRingChunkMap(startOffset, writeOffset);
+                            }
+                        }
+                        else
+                        {
+                            for (int k = 0; k < chunkCount; k++)
+                            {
+                                _chunkFirstSlice[k] = 0;
+                            }
+                        }
+                    }
+
+                    for (int k = 0; k < chunkCount; k++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        int firstCi = _chunkItemIndices[k];
+                        int batchCount = _chunkBatchCounts[k];
+                        bool isInstanced = (_chunkDrawFlags[k] & ChunkFlagInstanced) != 0;
+                        ref readonly var item = ref span[idxSpan[firstCi]];
+                        var material = GetMaterialByKey(item.MaterialKey);
+                        var compiledPass = material.UrpDepthNormalsPass!;
+                        GpuTextureHandle secondaryTarget = writeRenderingLayers && material.UrpDepthNormalsWritesRenderingLayers
+                            ? _urpRenderingLayersTexture
+                            : default;
+                        ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
+                        int sliceCursor = _chunkFirstSlice[k];
+                        long drawSeq = ++_drawSeq;
+
+                        if (isInstanced)
+                        {
+                            try
+                            {
+                                DrawInstancedRealBatchCore(
+                                    colorTarget: _urpCameraNormalsTexture,
+                                    material,
+                                    compiledPass.InstancedPass!,
+                                    in mesh,
+                                    span,
+                                    firstCi,
+                                    batchCount,
+                                    _chunkMatrixCaches[k].IsMirrored,
+                                    ref bindState,
+                                    frameCtx,
+                                    ref _chunkDrawContexts[k],
+                                    rebindPerDrawCbSlot,
+                                    secondaryColorTarget: secondaryTarget,
+                                    additionalColorTargets: null,
+                                    drawSeq: drawSeq,
+                                    depthOnly: false,
+                                    useRingSlices: true,
+                                    ref sliceCursor,
+                                    indexMap: idxSpan);
+                                frameCtx.DepthCoverage.Record(batchCount, secondaryTarget.IsValid);
+                            }
+                            catch (Exception error)
+                            {
+                                AnnotateDepthFailure(error, in item, batchCount, drawSeq);
+                                throw;
+                            }
+                            continue;
+                        }
+
+                        try
+                        {
+                            DrawRealObjectCore(
+                                colorTarget: _urpCameraNormalsTexture,
+                                material,
+                                compiledPass,
+                                in mesh,
+                                ref _chunkMatrixCaches[k],
+                                ref bindState,
+                                frameCtx,
+                                ref _chunkDrawContexts[k],
+                                useOverlayTransparentBlend: false,
+                                rebindPerDrawCbSlot,
+                                secondaryColorTarget: secondaryTarget,
+                                additionalColorTargets: null,
+                                drawSeq: drawSeq,
+                                depthOnly: false,
+                                useRingSlices: true,
+                                ref sliceCursor);
+                            frameCtx.DepthCoverage.Record(1, secondaryTarget.IsValid);
+                        }
+                        catch (Exception error)
+                        {
+                            AnnotateDepthFailure(error, in item, 1, drawSeq);
+                            throw;
+                        }
+                    }
+                }
+                return;
+            }
 
             for (int ci = 0; ci < idxSpan.Length; ci++)
             {
