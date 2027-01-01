@@ -27,7 +27,14 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
     private float[]? _legacySrpDepthScratch;
 
     internal double LastPresentationMilliseconds { get; private set; }
+    internal long LastComposeStartTimestamp { get; private set; }
+    internal long LastComposeEndTimestamp { get; private set; }
+    internal ulong LastGpuSubmission => (_device as D3D12PreviewDevice)?.LastSubmission ?? 0;
     internal string? PresentationFallbackReason => (_device as D3D12PreviewDevice)?.CompositionFallbackReason;
+    internal D3D12BridgeSlotTelemetry[] CaptureBridgeSlotTelemetry() =>
+        (_device as D3D12PreviewDevice)?.CaptureBridgeSlotTelemetry() ?? Array.Empty<D3D12BridgeSlotTelemetry>();
+    internal D3D12CpuWaitSummary? CaptureD3D12WaitDiagnostics() =>
+        (_device as D3D12PreviewDevice)?.CaptureWaitDiagnostics();
 
     internal long ManagedBytes
     {
@@ -179,6 +186,8 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
         if (_request.HasValue || _device is not (D3D12PreviewDevice or OpenGlPreviewDevice))
             throw new InvalidOperationException("Invalid viewport readback scope.");
         _request = id;
+        LastComposeStartTimestamp = 0;
+        LastComposeEndTimestamp = 0;
     }
 
     internal byte[]? EndViewportTransfer()
@@ -202,7 +211,10 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
         long start = Stopwatch.GetTimestamp();
         using var scope = EnterTransferScope();
         frame.D3D12Composition = dx.ComposeViewport(_bridgeSource, request);
-        LastPresentationMilliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        long end = Stopwatch.GetTimestamp();
+        LastComposeStartTimestamp = start;
+        LastComposeEndTimestamp = end;
+        LastPresentationMilliseconds = (end - start) * 1000.0 / Stopwatch.Frequency;
         if (_bridgeIndex >= 0) _bridgeIndices![_bridgeIndex].Owner = frame.D3D12Composition;
     }
 
@@ -235,7 +247,10 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
                 dx.QueueViewport(target, requestId);
             else if (!OpenGl!.TryQueuePresentationReadback(target, new(requestId.Generation, requestId.Sequence, width, height)))
                 throw new OpenGlPreviewDevice.OpenGlPresentBusyException();
-            LastPresentationMilliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            long end = Stopwatch.GetTimestamp();
+            LastComposeStartTimestamp = start;
+            LastComposeEndTimestamp = end;
+            LastPresentationMilliseconds = (end - start) * 1000.0 / Stopwatch.Frequency;
             return _queuedPixels = destination;
         }
         byte[] pixels = readback ? ReadPresentPixels(target, width, height, reuse) : [];
@@ -253,7 +268,13 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
                 throw;
             }
         }
-        LastPresentationMilliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        if (!_bridgeSource.IsValid)
+        {
+            long finish = Stopwatch.GetTimestamp();
+            LastComposeStartTimestamp = start;
+            LastComposeEndTimestamp = finish;
+            LastPresentationMilliseconds = (finish - start) * 1000.0 / Stopwatch.Frequency;
+        }
         return pixels;
     }
 

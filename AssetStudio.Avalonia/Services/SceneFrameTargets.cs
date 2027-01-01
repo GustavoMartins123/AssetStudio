@@ -21,6 +21,9 @@ internal sealed class SceneFrameTargets(IShaderPreviewDevice device) : IDisposab
     internal int Height { get; private set; }
     internal bool Linear { get; private set; }
     internal bool HasStencil { get; private set; }
+    internal PreviewTextureFormat ColorFormat => Color.IsValid
+        ? ((_unified || Linear) ? PreviewTextureFormat.Rgba16Float : PreviewTextureFormat.Rgba8Unorm)
+        : PreviewTextureFormat.Rgba16Float;
     internal GpuTextureHandle Color { get; private set; }
     internal GpuTextureHandle Depth { get; private set; }
     internal GpuTextureHandle TransparentDepth { get; private set; }
@@ -55,13 +58,20 @@ internal sealed class SceneFrameTargets(IShaderPreviewDevice device) : IDisposab
                 Height: height,
                 Format: colorFormat,
                 Usage: colorUsage,
-                Srgb: colorSrgb)));
+                Srgb: colorSrgb)
+            {
+                OptimizedClearColor = new System.Numerics.Vector4(0f, 0f, 0f, 1f)
+            }));
             Depth = TrackTexture(device.CreateTexture(new PreviewTextureDesc(
                 Width: width,
                 Height: height,
                 Format: PreviewTextureFormat.Depth32Float,
                 Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.CopySource | PreviewTextureUsage.ShaderResource,
-                IncludeStencil: needStencil)));
+                IncludeStencil: needStencil)
+            {
+                OptimizedClearDepth = 0f,
+                OptimizedClearStencil = 0
+            }));
 
             if (!unifiedMode)
             {
@@ -69,7 +79,11 @@ internal sealed class SceneFrameTargets(IShaderPreviewDevice device) : IDisposab
                     Width: width,
                     Height: height,
                     Format: PreviewTextureFormat.Depth32Float,
-                    Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.CopySource)));
+                    Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.CopySource)
+                {
+                    OptimizedClearDepth = 0f,
+                    OptimizedClearStencil = 0
+                }));
             }
             else
             {
@@ -81,7 +95,10 @@ internal sealed class SceneFrameTargets(IShaderPreviewDevice device) : IDisposab
                 Height: height,
                 Format: colorFormat,
                 Usage: unifiedMode ? colorUsage : PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
-                Srgb: colorSrgb)));
+                Srgb: colorSrgb)
+            {
+                OptimizedClearColor = unifiedMode ? new System.Numerics.Vector4(0f, 0f, 0f, 1f) : null
+            }));
             OpaqueCopy = new ShaderPreviewRenderer.GpuTexture(opaque, TrackSampler(device.CreateSampler(new PreviewSamplerDesc(1, 1, 1, 0))));
 
             var depthCopy = TrackTexture(device.CreateTexture(new PreviewTextureDesc(
@@ -114,7 +131,10 @@ internal sealed class SceneFrameTargets(IShaderPreviewDevice device) : IDisposab
     internal GpuTextureHandle CreateDecalTarget(System.Numerics.Vector4 clearColor)
     {
         var image = device.CreateTexture(new PreviewTextureDesc(Width, Height,
-            PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource | PreviewTextureUsage.RenderTarget));
+            PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource | PreviewTextureUsage.RenderTarget)
+        {
+            OptimizedClearColor = clearColor
+        });
         try
         {
             device.ClearColor(image, clearColor);

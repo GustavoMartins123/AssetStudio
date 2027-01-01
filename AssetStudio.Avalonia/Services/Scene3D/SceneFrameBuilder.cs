@@ -499,6 +499,8 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 request.ProjectionOpenGl,
                 request.EyeRightHanded);
             Scene3DShaderFrame frame;
+            long renderStartTs = Stopwatch.GetTimestamp();
+            long renderEndTs;
             try
             {
                 if (_lastDrawListSignature != signature)
@@ -513,6 +515,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                     cameraNear: request.NearPlane,
                     cameraFar: request.FarPlane,
                     drawListRevision: _drawListRevision);
+                renderEndTs = Stopwatch.GetTimestamp();
             }
             catch (Exception ex) when (ex is not OperationCanceledException
                 and not ObjectDisposedException
@@ -528,6 +531,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             routes.Publish();
             bool hasUnconvergedTemporal = renderer.HasUnconvergedTemporalState;
             Volatile.Write(ref _state.LastRenderedSignature, signature);
+            var readback = renderer.FrameReadback;
             return new Scene3DShaderRenderOutcome(
                 false,
                 frame,
@@ -535,7 +539,15 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 signature,
                 realDrawCount,
                 fallbackDrawCount,
-                HasUnconvergedTemporalState: hasUnconvergedTemporal);
+                HasUnconvergedTemporalState: hasUnconvergedTemporal)
+            {
+                RenderStartTimestamp = renderStartTs,
+                RenderEndTimestamp = renderEndTs,
+                CopyComposeStartTimestamp = readback.LastComposeStartTimestamp,
+                CopyComposeEndTimestamp = readback.LastComposeEndTimestamp,
+                GpuFrameId = renderer.LastFrameId > 0 ? (ulong)renderer.LastFrameId : 0UL,
+                GpuSubmission = readback.LastGpuSubmission
+            };
         }
         finally
         {

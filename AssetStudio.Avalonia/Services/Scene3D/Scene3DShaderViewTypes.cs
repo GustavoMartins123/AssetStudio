@@ -782,7 +782,15 @@ internal readonly record struct Scene3DShaderRenderOutcome(
     int Signature,
     int RealDrawCount,
     int FallbackDrawCount,
-    bool HasUnconvergedTemporalState = false);
+    bool HasUnconvergedTemporalState = false)
+{
+    internal long RenderStartTimestamp { get; init; }
+    internal long RenderEndTimestamp { get; init; }
+    internal long CopyComposeStartTimestamp { get; init; }
+    internal long CopyComposeEndTimestamp { get; init; }
+    internal ulong GpuFrameId { get; init; }
+    internal ulong GpuSubmission { get; init; }
+}
 
 internal sealed class Scene3DShaderTransitionGate
 {

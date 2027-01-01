@@ -25,6 +25,7 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
     private readonly Control? _owner;
     private readonly Func<(double Width, double Height)>? _boundsProvider;
     private readonly Func<double>? _renderScalingProvider;
+    private readonly TimeSpan _operationTimeout;
     private ID3D11PreviewSurfaceBackend? _d3d11Backend;
     private (nint Handle, int Width, int Height, IImportedGpuResource? Image)[] _images =
         new (nint, int, int, IImportedGpuResource?)[InitialSlotCapacity];
@@ -33,6 +34,9 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
     private readonly SemaphoreSlim _presentGate = new(1, 1);
     private readonly CompositionResourceRetirement _retirement = new();
     private readonly object _initLock = new();
+    private readonly Lock _timedOutLock = new();
+    private readonly List<TimedOutOperationRecord> _timedOutOperations = new();
+    private int _inFlightTimedOutOperations;
     private ShaderPreviewBackendKind? _backendKind;
     private bool _sizeHandlerAttached;
     private bool _disposed;
@@ -50,26 +54,69 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
     private bool? _lastVisible;
     private long _visibilityEpoch;
 
+    private sealed class TimedOutOperationRecord : IAsyncDisposable
+    {
+        private IImportedGpuResource? _resource;
+        private readonly TaskCompletionSource _retirementQueued = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal TimedOutOperationRecord(Task operation, int slot, nint handle, IImportedGpuResource? resource)
+        {
+            Operation = operation;
+            Slot = slot;
+            Handle = handle;
+            _resource = resource;
+        }
+
+        internal Task Operation { get; }
+        internal Task RetirementQueued => _retirementQueued.Task;
+        internal int Slot { get; }
+        internal nint Handle { get; }
+        internal int Completed;
+
+        internal IImportedGpuResource? TakeResource() => Interlocked.Exchange(ref _resource, null);
+        internal void MarkRetirementQueued() => _retirementQueued.TrySetResult();
+
+        public ValueTask DisposeAsync() => TakeResource()?.DisposeAsync() ?? ValueTask.CompletedTask;
+    }
+
+    internal sealed class PreviewPresentDeferredTimeoutException : TimeoutException
+    {
+        internal PreviewPresentDeferredTimeoutException(string message, Task inFlightOperation, int slotIndex, Exception? inner = null)
+            : base(message, inner)
+        {
+            InFlightOperation = inFlightOperation;
+            SlotIndex = slotIndex;
+        }
+
+        internal Task InFlightOperation { get; }
+        internal int SlotIndex { get; }
+    }
+
     internal PreviewGpuSurface(Control owner)
     {
         _owner = owner ?? throw new ArgumentNullException(nameof(owner));
+        _operationTimeout = CompositorOperationTimeout;
     }
 
     internal PreviewGpuSurface(
         ID3D11PreviewSurfaceBackend backend,
         Func<(double Width, double Height)>? boundsProvider = null,
-        Func<double>? renderScalingProvider = null)
+        Func<double>? renderScalingProvider = null,
+        TimeSpan? operationTimeout = null)
     {
         _d3d11Backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _backendKind = ShaderPreviewBackendKind.Direct3D11;
         _boundsProvider = boundsProvider;
         _renderScalingProvider = renderScalingProvider;
+        _operationTimeout = operationTimeout is { TotalMilliseconds: > 0 } custom ? custom : CompositorOperationTimeout;
     }
 
     internal long? AdapterLuid { get; private set; }
     internal ShaderPreviewBackendKind? BackendKind => _backendKind;
     internal bool Ready => !_disposed && (_d3d11Backend is { IsReady: true } || _vulkan is { IsReady: true });
     internal int SlotCapacity => _images.Length;
+    internal int InFlightTimedOutOperationCount => Volatile.Read(ref _inFlightTimedOutOperations);
+    internal bool HasInFlightTimedOutOperation => InFlightTimedOutOperationCount > 0;
 
     internal int CachedSlotCount
     {
@@ -396,6 +443,11 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
             {
                 return false;
             }
+            if (TryGetInFlightTimedOutOperation(slot, handle, out var inFlightTimedOut))
+            {
+                string message = $"PreviewGpuSurface slot {slot} still has a timed-out compositor operation in flight.";
+                throw new PreviewPresentDeferredTimeoutException(message, inFlightTimedOut, slot);
+            }
             var backend = _d3d11Backend ?? throw new InvalidOperationException("The Direct3D 11 preview surface is unavailable.");
             if (slot >= _images.Length)
             {
@@ -427,14 +479,15 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                 composition?.HoldUntil(imported.ImportCompleted);
                 try
                 {
-                    await imported.ImportCompleted.WaitAsync(CompositorOperationTimeout).ConfigureAwait(true);
+                    await imported.ImportCompleted.WaitAsync(_operationTimeout).ConfigureAwait(true);
                     ObjectDisposedException.ThrowIf(_disposed, this);
                 }
                 catch (TimeoutException ex)
                 {
-                    RetireAfterCompletion(imported.ImportCompleted, imported);
-                    Logger.Warning($"PreviewGpuSurface image import timed out after {CompositorOperationTimeout.TotalSeconds:F1}s: {ex.Message}");
-                    throw;
+                    TrackTimedOutOperation(imported.ImportCompleted, slot, handle, imported);
+                    string message = $"PreviewGpuSurface image import timed out after {_operationTimeout.TotalSeconds:F1}s: {ex.Message}";
+                    Logger.Warning(message);
+                    throw new PreviewPresentDeferredTimeoutException(message, imported.ImportCompleted, slot, ex);
                 }
                 catch
                 {
@@ -463,19 +516,17 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                 updateTask = backend.UpdateWithKeyedMutexAsync(image.Image!, 0, 0);
                 composition?.HoldUntil(updateTask);
                 _update = updateTask;
-                await updateTask.WaitAsync(CompositorOperationTimeout).ConfigureAwait(true);
+                await updateTask.WaitAsync(_operationTimeout).ConfigureAwait(true);
             }
             catch (TimeoutException ex)
             {
                 _update = Task.CompletedTask;
                 var stale = _images[slot].Image;
                 _images[slot] = default;
-                if (stale != null)
-                {
-                    RetireAfterCompletion(updateTask, stale);
-                }
-                Logger.Warning($"PreviewGpuSurface keyed-mutex update timed out after {CompositorOperationTimeout.TotalSeconds:F1}s: {ex.Message}");
-                throw;
+                TrackTimedOutOperation(updateTask, slot, handle, stale);
+                string message = $"PreviewGpuSurface keyed-mutex update timed out after {_operationTimeout.TotalSeconds:F1}s: {ex.Message}";
+                Logger.Warning(message);
+                throw new PreviewPresentDeferredTimeoutException(message, updateTask, slot, ex);
             }
             catch
             {
@@ -548,11 +599,11 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                 var pending = _update;
                 try
                 {
-                    await pending.WaitAsync(CompositorOperationTimeout).ConfigureAwait(true);
+                    await pending.WaitAsync(_operationTimeout).ConfigureAwait(true);
                 }
                 catch (TimeoutException)
                 {
-                    Logger.Warning($"Pending PreviewGpuSurface update timed out during reset after {CompositorOperationTimeout.TotalSeconds:F1}s.");
+                    Logger.Warning($"Pending PreviewGpuSurface update timed out during reset after {_operationTimeout.TotalSeconds:F1}s.");
                     AsyncTaskObserver.Observe(pending, "TimedOutResetUpdate");
                 }
                 catch (OperationCanceledException)
@@ -563,6 +614,31 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                     Logger.Warning($"Pending PreviewGpuSurface update faulted during reset: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
                 _update = Task.CompletedTask;
+            }
+            TimedOutOperationRecord[] pendingTimedOut;
+            lock (_timedOutLock)
+            {
+                pendingTimedOut = _timedOutOperations.Count == 0
+                    ? Array.Empty<TimedOutOperationRecord>()
+                    : _timedOutOperations.ToArray();
+            }
+            if (pendingTimedOut.Length > 0)
+            {
+                var pendingTasks = new Task[pendingTimedOut.Length];
+                for (int i = 0; i < pendingTimedOut.Length; i++)
+                {
+                    pendingTasks[i] = pendingTimedOut[i].Operation;
+                }
+                await Task.WhenAll(pendingTasks)
+                    .ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
+                var retirementQueuedTasks = new Task[pendingTimedOut.Length];
+                for (int i = 0; i < pendingTimedOut.Length; i++)
+                {
+                    CompleteTimedOutOperation(pendingTimedOut[i]);
+                    retirementQueuedTasks[i] = pendingTimedOut[i].RetirementQueued;
+                }
+                await Task.WhenAll(retirementQueuedTasks)
+                    .ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
             }
             for (int slot = 0; slot < _images.Length; slot++)
             {
@@ -578,22 +654,100 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         }
     }
 
-    private void RetireAfterCompletion(Task pendingOperation, IImportedGpuResource resource)
+    private bool TryGetInFlightTimedOutOperation(int slot, nint handle, out Task blockingOperation)
+    {
+        blockingOperation = Task.CompletedTask;
+        List<TimedOutOperationRecord>? completedRecords = null;
+        Task? matched = null;
+        lock (_timedOutLock)
+        {
+            for (int i = 0; i < _timedOutOperations.Count; i++)
+            {
+                var rec = _timedOutOperations[i];
+                if (rec.Operation.IsCompleted)
+                {
+                    completedRecords ??= new List<TimedOutOperationRecord>(2);
+                    completedRecords.Add(rec);
+                    continue;
+                }
+
+                if (matched == null && (rec.Slot == slot || (handle != 0 && rec.Handle == handle)))
+                {
+                    matched = rec.Operation;
+                }
+            }
+        }
+
+        if (completedRecords != null)
+        {
+            for (int i = 0; i < completedRecords.Count; i++)
+            {
+                CompleteTimedOutOperation(completedRecords[i]);
+            }
+        }
+
+        if (matched != null)
+        {
+            blockingOperation = matched;
+            return true;
+        }
+        return false;
+    }
+
+    private void TrackTimedOutOperation(Task pendingOperation, int slot, nint handle, IImportedGpuResource? resource)
     {
         AsyncTaskObserver.Observe(pendingOperation, "TimedOutCompositorOperation");
-        var scheduler = SynchronizationContext.Current != null
-            ? TaskScheduler.FromCurrentSynchronizationContext()
-            : TaskScheduler.Default;
+        if (pendingOperation.IsCompleted)
+        {
+            if (resource != null) _retirement.Retire(resource);
+            return;
+        }
+
+        var record = new TimedOutOperationRecord(pendingOperation, slot, handle, resource);
+        lock (_timedOutLock)
+        {
+            _timedOutOperations.Add(record);
+            Interlocked.Increment(ref _inFlightTimedOutOperations);
+        }
+
         _ = pendingOperation.ContinueWith(
             static (_, state) =>
             {
-                var (surface, imported) = ((PreviewGpuSurface, IImportedGpuResource))state!;
-                surface._retirement.Retire(imported);
+                var (surface, rec) = ((PreviewGpuSurface, TimedOutOperationRecord))state!;
+                surface.CompleteTimedOutOperation(rec);
             },
-            (this, resource),
+            (this, record),
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
-            scheduler);
+            TaskScheduler.Default);
+    }
+
+    private void CompleteTimedOutOperation(TimedOutOperationRecord record)
+    {
+        if (Interlocked.Exchange(ref record.Completed, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var resource = record.TakeResource();
+            if (resource != null)
+            {
+                _retirement.Retire(resource);
+            }
+        }
+        finally
+        {
+            lock (_timedOutLock)
+            {
+                if (_timedOutOperations.Remove(record))
+                {
+                    Interlocked.Decrement(ref _inFlightTimedOutOperations);
+                }
+            }
+            record.MarkRetirementQueued();
+        }
     }
 
     public ValueTask DisposeAsync() => new(_disposal ??= DisposeCoreAsync());

@@ -668,15 +668,20 @@ public partial class MainWindow : ISceneRenderingHost
                 isSuperseded: () => presentSeq != coordinator.State.LatestD3D11PresentSeq, composition: frame.D3D12Composition).ConfigureAwait(true);
             if (presented && coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestD3D11PresentSeq, frame.Width, frame.Height))
             {
-                coordinator.ConfirmNativePresentation(generation);
+                coordinator.ConfirmNativePresentation(generation, presentSeq);
                 if (!host.IsVisible) host.IsVisible = true;
                 SyncSceneOverlayHostVisibility(allowOverlay: true);
             }
         }
+        catch (PreviewGpuSurface.PreviewPresentDeferredTimeoutException ex)
+        {
+            if (coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestD3D11PresentSeq, frame.Width, frame.Height))
+                coordinator.ReportTransientPresentTimeout(generation, presentSeq, ex.InFlightOperation, ex);
+        }
         catch (Exception ex)
         {
             if (!coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestD3D11PresentSeq, frame.Width, frame.Height)) return;
-            coordinator.ReportPresentationFailure(ex, "d3d11-present", ex.Message, $"Direct3D 11 scene present failed: {ex.Message}");
+            coordinator.ReportPresentationFailure(ex, "d3d11-present", ex.Message, $"Direct3D 11 scene present failed: {ex.Message}", generation, presentSeq);
             GLPreviewControl?.NativeScenePresentationActive = false;
             GLPreviewControl?.InvalidateSceneOverlay();
             host.IsVisible = false;
@@ -734,7 +739,7 @@ public partial class MainWindow : ISceneRenderingHost
                 .ConfigureAwait(true);
             if (presented && coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestVulkanPresentSeq, packet.Width, packet.Height))
             {
-                coordinator.ConfirmNativePresentation(generation);
+                coordinator.ConfirmNativePresentation(generation, presentSeq);
                 if (!host.IsVisible) host.IsVisible = true;
                 SyncSceneOverlayHostVisibility(allowOverlay: true);
             }
@@ -742,13 +747,13 @@ public partial class MainWindow : ISceneRenderingHost
         catch (VulkanCompositionSurface.VulkanPresentDeferredTimeoutException ex)
         {
             if (!coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestVulkanPresentSeq, packet.Width, packet.Height)) return;
-            coordinator.ReportPresentationFailure(ex, "vulkan-present-timeout", "deferred-timeout", $"Vulkan scene present timed out; deferring retirement: {ex.Message}");
+            coordinator.ReportPresentationFailure(ex, "vulkan-present-timeout", "deferred-timeout", $"Vulkan scene present timed out; deferring retirement: {ex.Message}", generation, presentSeq);
         }
         catch (Exception ex)
         {
             if (!packetHandled) SceneRenderingCoordinator.DiscardVulkanFrame(worker, packet);
             if (!coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestVulkanPresentSeq, packet.Width, packet.Height)) return;
-            coordinator.ReportPresentationFailure(ex, "vulkan-present", ex.Message, $"Vulkan scene present failed: {ex.Message}");
+            coordinator.ReportPresentationFailure(ex, "vulkan-present", ex.Message, $"Vulkan scene present failed: {ex.Message}", generation, presentSeq);
             GLPreviewControl?.NativeScenePresentationActive = false;
             GLPreviewControl?.InvalidateSceneOverlay();
             host.IsVisible = false;

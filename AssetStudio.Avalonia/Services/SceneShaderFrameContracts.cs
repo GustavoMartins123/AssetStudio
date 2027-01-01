@@ -68,6 +68,34 @@ public static class Scene3DDiagnosticIdCodec
     }
 }
 
+internal enum UnifiedDrawListCacheMode : byte
+{
+    FullRebuild = 0,
+    ExactCacheHit = 1,
+    IncrementalUpdate = 2
+}
+
+internal readonly record struct SceneFrameTimingBreakdown(
+    double PreparationMilliseconds,
+    double CullAndPackMilliseconds,
+    double BufferUploadMilliseconds,
+    double CommandRecordMilliseconds,
+    double SubmitMilliseconds,
+    double WaitMilliseconds,
+    double ReadbackCopyMilliseconds,
+    double PresentMilliseconds)
+{
+    public double AdditiveTotalMilliseconds =>
+        PreparationMilliseconds
+        + CullAndPackMilliseconds
+        + BufferUploadMilliseconds
+        + CommandRecordMilliseconds
+        + SubmitMilliseconds
+        + WaitMilliseconds
+        + ReadbackCopyMilliseconds
+        + PresentMilliseconds;
+}
+
 public sealed record Scene3DShaderFrame(
     int Width,
     int Height,

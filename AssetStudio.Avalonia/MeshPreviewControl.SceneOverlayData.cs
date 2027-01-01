@@ -7,6 +7,7 @@ using AssetStudio.Avalonia.ViewModels;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Avalonia.Media.Immutable;
 using AvaloniaColor = Avalonia.Media.Color;
 using AvaloniaHorizontalAlignment = Avalonia.Layout.HorizontalAlignment;
 using AvaloniaVerticalAlignment = Avalonia.Layout.VerticalAlignment;
@@ -110,6 +111,17 @@ public partial class MeshPreviewControl
         NumMat4 viewProjection,
         NumVec3 cameraPosition)
     {
+        bool includesWalkAvatar = PopulateScene3DOverlayScratch(cameraPosition);
+        return new Scene3DOverlaySnapshot(
+            viewProjection,
+            cameraPosition,
+            sceneNativeOverlayLines.Count == 0 ? Array.Empty<Scene3DOverlayLine>() : sceneNativeOverlayLines.ToArray(),
+            sceneNativeOverlayTriangles.Count == 0 ? Array.Empty<Scene3DOverlayTriangle>() : sceneNativeOverlayTriangles.ToArray(),
+            includesWalkAvatar);
+    }
+
+    private bool PopulateScene3DOverlayScratch(NumVec3 cameraPosition)
+    {
         sceneNativeOverlayLines.Clear();
         sceneNativeOverlayTriangles.Clear();
 
@@ -117,26 +129,14 @@ public partial class MeshPreviewControl
         var vm = activeSceneViewModel;
         if (snapshot == null || vm == null || !isScene3DMode)
         {
-            return new Scene3DOverlaySnapshot(
-                viewProjection,
-                cameraPosition,
-                Array.Empty<Scene3DOverlayLine>(),
-                Array.Empty<Scene3DOverlayTriangle>(),
-                includesWalkAvatar: false);
+            return false;
         }
 
         EnsureNativeSpatialOverlayData(snapshot, vm);
         AppendNativeSpatialOverlayLines();
         AppendNativeSelection(snapshot);
         AppendNativeGizmo(cameraPosition);
-        bool includesWalkAvatar = AppendNativeWalkAvatar();
-
-        return new Scene3DOverlaySnapshot(
-            viewProjection,
-            cameraPosition,
-            sceneNativeOverlayLines.ToArray(),
-            sceneNativeOverlayTriangles.ToArray(),
-            includesWalkAvatar);
+        return AppendNativeWalkAvatar();
     }
 
     private void EnsureNativeSpatialOverlayData(
@@ -317,11 +317,9 @@ public partial class MeshPreviewControl
             return false;
         }
 
-        if (ShouldUseRiggedWalkCharacter())
-        {
-            return AppendNativeRiggedWalkAvatar();
-        }
-
+        // Full rigged WalkAvatar renders on GPU (D3D11/D3D12/Vulkan/OpenGL). On the 2D overlay
+        // fallback path only, render the lightweight procedural capsule proxy rather than
+        // CPU-skinning a high-poly rigged mesh on the Avalonia UI thread.
         var visual = sceneWalkController.AvatarVisual;
         if (visual == null)
         {
@@ -356,95 +354,6 @@ public partial class MeshPreviewControl
         return true;
     }
 
-    private bool AppendNativeRiggedWalkAvatar()
-    {
-        EnsureWalkCharacterCpuLoadedIfNeeded();
-        var asset = sceneWalkCharacterAsset;
-        var animator = sceneWalkCharacterAnimator;
-        if (asset == null || animator == null || asset.IsDisposed || !asset.HasCpuGeometry)
-        {
-            return false;
-        }
-
-        var vertices = asset.InterleavedVertices;
-        var indices = asset.Indices;
-        var skinMatrices = animator.SkinMatrices;
-        if (vertices.IsEmpty || indices.IsEmpty || skinMatrices.IsEmpty)
-        {
-            return false;
-        }
-
-        var model = asset.LocalNormalizationMatrix * sceneWalkController.ComputeAvatarWorldMatrix();
-        var batches = asset.DrawBatches;
-        var materials = asset.Materials;
-        int batchIndex = 0;
-        int batchEnd = batches.Length > 0 ? batches[0].IndexOffset + batches[0].IndexCount : 0;
-        for (int i = 0; i + 2 < indices.Length; i += 3)
-        {
-            while (batchIndex + 1 < batches.Length && i >= batchEnd)
-            {
-                batchIndex++;
-                batchEnd = batches[batchIndex].IndexOffset + batches[batchIndex].IndexCount;
-            }
-
-            int ia = checked((int)indices[i]) * Scene3DWalkCharacterAsset.VertexFloatStride;
-            int ib = checked((int)indices[i + 1]) * Scene3DWalkCharacterAsset.VertexFloatStride;
-            int ic = checked((int)indices[i + 2]) * Scene3DWalkCharacterAsset.VertexFloatStride;
-            if ((uint)(ic + 2) >= (uint)vertices.Length
-                || (uint)(ia + 15) >= (uint)vertices.Length
-                || (uint)(ib + 15) >= (uint)vertices.Length)
-            {
-                continue;
-            }
-
-            var a = TransformNativeRiggedVertex(vertices, ia, skinMatrices, model);
-            var b = TransformNativeRiggedVertex(vertices, ib, skinMatrices, model);
-            var c = TransformNativeRiggedVertex(vertices, ic, skinMatrices, model);
-            var material = batchIndex < batches.Length
-                && (uint)batches[batchIndex].MaterialIndex < (uint)materials.Length
-                ? materials[batches[batchIndex].MaterialIndex]
-                : default;
-            sceneNativeOverlayTriangles.Add(new Scene3DOverlayTriangle(
-                a.Position,
-                b.Position,
-                c.Position,
-                material.BaseColorFactor.W > 0f
-                    ? material.BaseColorFactor
-                    : new NumVec4(0.82f, 0.46f, 0.22f, 0.96f),
-                material.MetallicFactor,
-                material.RoughnessFactor));
-        }
-
-        return sceneNativeOverlayTriangles.Count > 0;
-    }
-
-    private static (NumVec3 Position, NumVec3 Normal) TransformNativeRiggedVertex(
-        ReadOnlySpan<float> vertices,
-        int offset,
-        ReadOnlySpan<NumMat4> skinMatrices,
-        NumMat4 model)
-    {
-        int j0 = Math.Clamp((int)MathF.Round(vertices[offset + 8]), 0, skinMatrices.Length - 1);
-        int j1 = Math.Clamp((int)MathF.Round(vertices[offset + 9]), 0, skinMatrices.Length - 1);
-        int j2 = Math.Clamp((int)MathF.Round(vertices[offset + 10]), 0, skinMatrices.Length - 1);
-        int j3 = Math.Clamp((int)MathF.Round(vertices[offset + 11]), 0, skinMatrices.Length - 1);
-        var position = new NumVec4(vertices[offset], vertices[offset + 1], vertices[offset + 2], 1f);
-        var skinned =
-            NumVec4.Transform(position, skinMatrices[j0]) * vertices[offset + 12]
-            + NumVec4.Transform(position, skinMatrices[j1]) * vertices[offset + 13]
-            + NumVec4.Transform(position, skinMatrices[j2]) * vertices[offset + 14]
-            + NumVec4.Transform(position, skinMatrices[j3]) * vertices[offset + 15];
-        var normal = new NumVec3(vertices[offset + 3], vertices[offset + 4], vertices[offset + 5]);
-        var skinnedNormal =
-            NumVec3.TransformNormal(normal, skinMatrices[j0]) * vertices[offset + 12]
-            + NumVec3.TransformNormal(normal, skinMatrices[j1]) * vertices[offset + 13]
-            + NumVec3.TransformNormal(normal, skinMatrices[j2]) * vertices[offset + 14]
-            + NumVec3.TransformNormal(normal, skinMatrices[j3]) * vertices[offset + 15];
-        return (
-            NumVec3.Transform(new NumVec3(skinned.X, skinned.Y, skinned.Z), model),
-            NumVec3.Normalize(NumVec3.TransformNormal(skinnedNormal, model)));
-    }
-
     private void AddNativeLine(NumVec3 start, NumVec3 end, NumVec4 color)
         => sceneNativeOverlayLines.Add(new Scene3DOverlayLine(start, end, color));
 
@@ -452,15 +361,17 @@ public partial class MeshPreviewControl
     {
         private readonly MeshPreviewControl owner;
         private readonly List<ProjectedOverlayTriangle> projectedTriangles = new(1024);
+        private readonly Dictionary<uint, IImmutableBrush> frameBrushes = new(64);
+        private readonly Dictionary<uint, IPen> framePens = new(32);
+        private readonly Dictionary<uint, List<(Point A, Point B)>> lineBuckets = new(16);
+        private readonly List<List<(Point A, Point B)>> pooledLineLists = new(16);
 
         private readonly record struct ProjectedOverlayTriangle(
             Point A,
             Point B,
             Point C,
             float Depth,
-            NumVec4 Color,
-            float Metallic,
-            float Roughness);
+            uint PackedColor);
 
         internal Scene3DOverlayControl(MeshPreviewControl owner)
         {
@@ -493,107 +404,229 @@ public partial class MeshPreviewControl
                 out var view,
                 out var projection,
                 out var cameraPosition);
-            var overlays = owner.CaptureScene3DOverlaySnapshot(
-                view * projection,
-                cameraPosition);
-            if (overlays.IsEmpty)
+            owner.PopulateScene3DOverlayScratch(cameraPosition);
+            var overlayLines = owner.sceneNativeOverlayLines;
+            var overlayTriangles = owner.sceneNativeOverlayTriangles;
+            if (overlayLines.Count == 0 && overlayTriangles.Count == 0)
             {
                 return;
             }
 
+            var viewProjection = view * projection;
             var width = (float)Bounds.Width;
             var height = (float)Bounds.Height;
             projectedTriangles.Clear();
-            if (overlays.Triangles.Count > 0)
+            frameBrushes.Clear();
+            framePens.Clear();
+            try
             {
-                owner.ResolveWalkCharacterLighting(
-                    out var lightDirection,
-                    out var lightColor,
-                    out var ambientSky,
-                    out var ambientGround);
-                foreach (var triangle in overlays.Triangles)
+                if (overlayTriangles.Count > 0)
                 {
-                    if (!TryProject(triangle.A, overlays.ViewProjection, width, height, out var a, out var za)
-                        || !TryProject(triangle.B, overlays.ViewProjection, width, height, out var b, out var zb)
-                        || !TryProject(triangle.C, overlays.ViewProjection, width, height, out var c, out var zc))
+                    owner.ResolveWalkCharacterLighting(
+                        out var lightDirection,
+                        out var lightColor,
+                        out var ambientSky,
+                        out var ambientGround);
+                    for (int i = 0; i < overlayTriangles.Count; i++)
                     {
-                        continue;
+                        var triangle = overlayTriangles[i];
+                        if (!TryProject(triangle.A, viewProjection, width, height, out var a, out var za)
+                            || !TryProject(triangle.B, viewProjection, width, height, out var b, out var zb)
+                            || !TryProject(triangle.C, viewProjection, width, height, out var c, out var zc))
+                        {
+                            continue;
+                        }
+
+                        float area = (float)((b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X));
+                        if (MathF.Abs(area) < 0.01f)
+                        {
+                            continue;
+                        }
+
+                        var normal = NumVec3.Cross(triangle.B - triangle.A, triangle.C - triangle.A);
+                        if (normal.LengthSquared() < 1e-10f)
+                        {
+                            continue;
+                        }
+                        normal = NumVec3.Normalize(normal);
+                        var viewDirection = NumVec3.Normalize(cameraPosition - ((triangle.A + triangle.B + triangle.C) / 3f));
+                        float facing = MathF.Max(0f, NumVec3.Dot(normal, viewDirection));
+                        if (facing <= 0.0001f)
+                        {
+                            normal = -normal;
+                        }
+                        float diffuse = MathF.Max(0f, NumVec3.Dot(normal, lightDirection));
+                        var ambient = normal.Y >= 0f ? ambientSky : ambientGround;
+                        float roughness = Math.Clamp(triangle.Roughness, 0.08f, 1f);
+                        float metallic = Math.Clamp(triangle.Metallic, 0f, 1f);
+                        var reflected = NumVec3.Reflect(-lightDirection, normal);
+                        float specular = MathF.Pow(MathF.Max(0f, NumVec3.Dot(reflected, viewDirection)),
+                            8f + (1f - roughness) * 112f) * (0.04f + metallic * 0.92f);
+                        var baseColor = new NumVec3(
+                            Math.Clamp(triangle.Color.X, 0f, 1f),
+                            Math.Clamp(triangle.Color.Y, 0f, 1f),
+                            Math.Clamp(triangle.Color.Z, 0f, 1f));
+                        var shaded = new NumVec3(
+                            baseColor.X * (ambient.X * 0.62f + lightColor.X * diffuse * 0.72f) + specular * lightColor.X,
+                            baseColor.Y * (ambient.Y * 0.62f + lightColor.Y * diffuse * 0.72f) + specular * lightColor.Y,
+                            baseColor.Z * (ambient.Z * 0.62f + lightColor.Z * diffuse * 0.72f) + specular * lightColor.Z);
+                        shaded = NumVec3.Clamp(shaded, NumVec3.Zero, NumVec3.One);
+                        uint packed = PackRgba(new NumVec4(shaded, Math.Clamp(triangle.Color.W, 0f, 1f)));
+                        projectedTriangles.Add(new ProjectedOverlayTriangle(
+                            a,
+                            b,
+                            c,
+                            (za + zb + zc) / 3f,
+                            packed));
                     }
 
-                    float area = (float)((b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X));
-                    if (MathF.Abs(area) < 0.01f)
-                    {
-                        continue;
-                    }
-
-                    var normal = NumVec3.Cross(triangle.B - triangle.A, triangle.C - triangle.A);
-                    if (normal.LengthSquared() < 1e-10f)
-                    {
-                        continue;
-                    }
-                    normal = NumVec3.Normalize(normal);
-                    var viewDirection = NumVec3.Normalize(overlays.CameraPosition - ((triangle.A + triangle.B + triangle.C) / 3f));
-                    float facing = MathF.Max(0f, NumVec3.Dot(normal, viewDirection));
-                    if (facing <= 0.0001f)
-                    {
-                        normal = -normal;
-                    }
-                    float diffuse = MathF.Max(0f, NumVec3.Dot(normal, lightDirection));
-                    var ambient = normal.Y >= 0f ? ambientSky : ambientGround;
-                    float roughness = Math.Clamp(triangle.Roughness, 0.08f, 1f);
-                    float metallic = Math.Clamp(triangle.Metallic, 0f, 1f);
-                    var reflected = NumVec3.Reflect(-lightDirection, normal);
-                    float specular = MathF.Pow(MathF.Max(0f, NumVec3.Dot(reflected, viewDirection)),
-                        8f + (1f - roughness) * 112f) * (0.04f + metallic * 0.92f);
-                    var baseColor = new NumVec3(
-                        Math.Clamp(triangle.Color.X, 0f, 1f),
-                        Math.Clamp(triangle.Color.Y, 0f, 1f),
-                        Math.Clamp(triangle.Color.Z, 0f, 1f));
-                    var shaded = new NumVec3(
-                        baseColor.X * (ambient.X * 0.62f + lightColor.X * diffuse * 0.72f) + specular * lightColor.X,
-                        baseColor.Y * (ambient.Y * 0.62f + lightColor.Y * diffuse * 0.72f) + specular * lightColor.Y,
-                        baseColor.Z * (ambient.Z * 0.62f + lightColor.Z * diffuse * 0.72f) + specular * lightColor.Z);
-                    shaded = NumVec3.Clamp(shaded, NumVec3.Zero, NumVec3.One);
-                    projectedTriangles.Add(new ProjectedOverlayTriangle(
-                        a,
-                        b,
-                        c,
-                        (za + zb + zc) / 3f,
-                        new NumVec4(shaded, Math.Clamp(triangle.Color.W, 0f, 1f)),
-                        triangle.Metallic,
-                        triangle.Roughness));
+                    projectedTriangles.Sort(static (left, right) => right.Depth.CompareTo(left.Depth));
+                    DrawBatchedTriangles(context);
                 }
 
-                projectedTriangles.Sort(static (left, right) => right.Depth.CompareTo(left.Depth));
-                foreach (var triangle in projectedTriangles)
+                if (overlayLines.Count > 0)
                 {
-                    var geometry = new StreamGeometry();
-                    using (var geometryContext = geometry.Open())
-                    {
-                        geometryContext.BeginFigure(triangle.A, isFilled: true);
-                        geometryContext.LineTo(triangle.B);
-                        geometryContext.LineTo(triangle.C);
-                        geometryContext.EndFigure(isClosed: true);
-                    }
-
-                    context.DrawGeometry(CreateBrush(triangle.Color), null, geometry);
+                    DrawBatchedLines(context, overlayLines, viewProjection, width, height);
                 }
             }
-
-            foreach (var line in overlays.Lines)
+            finally
             {
-                if (!TryProject(line.Start, overlays.ViewProjection, width, height, out var a, out _)
-                    || !TryProject(line.End, overlays.ViewProjection, width, height, out var b, out _))
+                frameBrushes.Clear();
+                framePens.Clear();
+                foreach (var bucket in lineBuckets.Values)
+                {
+                    bucket.Clear();
+                    pooledLineLists.Add(bucket);
+                }
+                lineBuckets.Clear();
+            }
+        }
+
+        private void DrawBatchedTriangles(DrawingContext context)
+        {
+            int count = projectedTriangles.Count;
+            int index = 0;
+            while (index < count)
+            {
+                uint colorKey = projectedTriangles[index].PackedColor;
+                int runEnd = index + 1;
+                while (runEnd < count && projectedTriangles[runEnd].PackedColor == colorKey)
+                {
+                    runEnd++;
+                }
+
+                var geometry = new StreamGeometry();
+                using (var geometryContext = geometry.Open())
+                {
+                    for (int i = index; i < runEnd; i++)
+                    {
+                        var tri = projectedTriangles[i];
+                        geometryContext.BeginFigure(tri.A, isFilled: true);
+                        geometryContext.LineTo(tri.B);
+                        geometryContext.LineTo(tri.C);
+                        geometryContext.EndFigure(isClosed: true);
+                    }
+                }
+
+                context.DrawGeometry(GetFrameBrush(colorKey), null, geometry);
+                index = runEnd;
+            }
+        }
+
+        private void DrawBatchedLines(
+            DrawingContext context,
+            List<Scene3DOverlayLine> lines,
+            NumMat4 viewProjection,
+            float width,
+            float height)
+        {
+            for (int i = 0; i < lines.Count; i++)
+            {
+                var line = lines[i];
+                if (!TryProject(line.Start, viewProjection, width, height, out var a, out _)
+                    || !TryProject(line.End, viewProjection, width, height, out var b, out _))
                 {
                     continue;
                 }
 
-                context.DrawLine(
-                    new Pen(CreateBrush(line.Color), 1.0),
-                    a,
-                    b);
+                uint colorKey = PackRgba(line.Color);
+                if (!lineBuckets.TryGetValue(colorKey, out var bucket))
+                {
+                    if (pooledLineLists.Count > 0)
+                    {
+                        int last = pooledLineLists.Count - 1;
+                        bucket = pooledLineLists[last];
+                        pooledLineLists.RemoveAt(last);
+                    }
+                    else
+                    {
+                        bucket = new List<(Point A, Point B)>(64);
+                    }
+                    lineBuckets[colorKey] = bucket;
+                }
+                bucket.Add((a, b));
+            }
+
+            foreach (var entry in lineBuckets)
+            {
+                var segments = entry.Value;
+                if (segments.Count == 0)
+                {
+                    continue;
+                }
+
+                var geometry = new StreamGeometry();
+                using (var geometryContext = geometry.Open())
+                {
+                    for (int i = 0; i < segments.Count; i++)
+                    {
+                        var (a, b) = segments[i];
+                        geometryContext.BeginFigure(a, isFilled: false);
+                        geometryContext.LineTo(b);
+                        geometryContext.EndFigure(isClosed: false);
+                    }
+                }
+
+                context.DrawGeometry(null, GetFramePen(entry.Key), geometry);
             }
         }
+
+        private IImmutableBrush GetFrameBrush(uint packedColor)
+        {
+            if (!frameBrushes.TryGetValue(packedColor, out var brush))
+            {
+                brush = new ImmutableSolidColorBrush(UnpackRgba(packedColor));
+                frameBrushes[packedColor] = brush;
+            }
+            return brush;
+        }
+
+        private IPen GetFramePen(uint packedColor)
+        {
+            if (!framePens.TryGetValue(packedColor, out var pen))
+            {
+                pen = new ImmutablePen(GetFrameBrush(packedColor), 1.0);
+                framePens[packedColor] = pen;
+            }
+            return pen;
+        }
+
+        private static uint PackRgba(NumVec4 color)
+        {
+            static byte ToByte(float value)
+                => (byte)Math.Clamp((int)MathF.Round(value * 255f), 0, 255);
+
+            return ((uint)ToByte(color.W) << 24)
+                | ((uint)ToByte(color.X) << 16)
+                | ((uint)ToByte(color.Y) << 8)
+                | ToByte(color.Z);
+        }
+
+        private static AvaloniaColor UnpackRgba(uint packed) => new(
+            (byte)(packed >> 24),
+            (byte)(packed >> 16),
+            (byte)(packed >> 8),
+            (byte)packed);
 
         private static bool TryProject(
             NumVec3 world,
@@ -629,18 +662,6 @@ public partial class MeshPreviewControl
                 (1f - (ndcY * 0.5f + 0.5f)) * height);
             depth = clip.Z * invW;
             return true;
-        }
-
-        private static SolidColorBrush CreateBrush(NumVec4 color)
-        {
-            static byte ToByte(float value)
-                => (byte)Math.Clamp((int)MathF.Round(value * 255f), 0, 255);
-
-            return new SolidColorBrush(new AvaloniaColor(
-                ToByte(color.W),
-                ToByte(color.X),
-                ToByte(color.Y),
-                ToByte(color.Z)));
         }
     }
 }

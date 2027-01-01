@@ -372,6 +372,17 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
     internal OpenGlContextCapabilities? OpenGlCapabilities => Volatile.Read(ref _renderer)?.OpenGlCapabilities;
     internal string? Direct3D12Diagnostics => Volatile.Read(ref _renderer)?.Direct3D12Diagnostics;
     internal Guid? CompositionGeneration => Volatile.Read(ref _renderer)?.FrameReadback.CompositionGeneration;
+    internal D3D12BridgeSlotTelemetry[] CaptureD3D12BridgeSlotTelemetry() =>
+        Volatile.Read(ref _renderer)?.FrameReadback.CaptureBridgeSlotTelemetry() ?? Array.Empty<D3D12BridgeSlotTelemetry>();
+    internal D3D12CpuWaitSummary? CaptureD3D12WaitDiagnostics() =>
+        Volatile.Read(ref _renderer)?.FrameReadback.CaptureD3D12WaitDiagnostics();
+    internal (long StartTimestamp, long EndTimestamp, ulong Submission) CaptureLastComposeDiagnostics()
+    {
+        var readback = Volatile.Read(ref _renderer)?.FrameReadback;
+        return readback == null
+            ? default
+            : (readback.LastComposeStartTimestamp, readback.LastComposeEndTimestamp, readback.LastGpuSubmission);
+    }
 
     internal long? DeviceAdapterLuid
     {

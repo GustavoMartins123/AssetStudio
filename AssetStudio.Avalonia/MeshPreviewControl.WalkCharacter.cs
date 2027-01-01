@@ -154,6 +154,11 @@ namespace AssetStudio.Avalonia
             && sceneWalkCharacterAsset != null
             && !sceneWalkCharacterAsset.IsDisposed;
 
+        internal static bool IsNativeWalkAvatarBackend(ShaderPreviewBackendKind? backend) =>
+            backend is ShaderPreviewBackendKind.Direct3D11
+                or ShaderPreviewBackendKind.Direct3D12
+                or ShaderPreviewBackendKind.Vulkan;
+
         internal bool UsesNativeWalkAvatar
         {
             get
@@ -165,8 +170,7 @@ namespace AssetStudio.Avalonia
                     return false;
                 }
 
-                return ShaderPreviewRendererFactory.Default.PreferredBackend is
-                    ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan;
+                return IsNativeWalkAvatarBackend(ShaderPreviewRendererFactory.Default.PreferredBackend);
             }
         }
 
@@ -236,7 +240,7 @@ namespace AssetStudio.Avalonia
                 && _nativeWalkAvatarVertices == null)
             {
                 // Walk Mode originally ran in OpenGL which released CPU geometry/images after upload;
-                // reload once now that native DX11/Vulkan Walk Avatar rendering is active.
+                // reload once now that native DX11/DX12/Vulkan Walk Avatar rendering is active.
                 ReleaseSceneWalkCharacterCpuResources();
             }
             else if (sceneWalkCharacterAsset != null || sceneWalkCharacterLoadAttempted || !ShouldUseRiggedWalkCharacter())
