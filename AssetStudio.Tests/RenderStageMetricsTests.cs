@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Threading;
 using AssetStudio.Avalonia.Services;
@@ -56,7 +57,25 @@ public sealed class RenderStageMetricsTests
                          (metrics.CpuCopyMilliseconds ?? metrics.SynchronousReadMilliseconds)!.Value })
                 Assert.True(double.IsFinite(time) && time >= 0);
         }
-        Assert.Throws<NotSupportedException>(() => Draw(options with { MeasureGpuTime = true, RequireCpuReadback = false }));
+        var drainedPrior = new List<GpuFrameMetrics>();
+        renderer.DrainCompletedGpuSamples(drainedPrior, waitPending: true);
+        renderer.ClearCompletedGpuSamples();
+        renderer.SetRetainCompletedGpuSamples(true);
+        var submitOnly = Draw(options with { MeasureGpuTime = true, RequireCpuReadback = false });
+        Assert.Empty(submitOnly.RgbaPixels);
+        Assert.NotNull(renderer.LastFrameGpuMetrics);
+        var drained = new List<GpuFrameMetrics>();
+        renderer.DrainCompletedGpuSamples(drained, waitPending: true);
+        renderer.SetRetainCompletedGpuSamples(false);
+        var zeroReadbackSample = Assert.Single(drained);
+        Assert.True(zeroReadbackSample.HasFreshTimestamps);
+        Assert.False(zeroReadbackSample.IncludesTransfer);
+        Assert.Equal(0, zeroReadbackSample.ReadbackBytes);
+        Assert.Equal((ulong)renderer.LastFrameId, zeroReadbackSample.SourceFrameId);
+
+        Assert.Throws<NotSupportedException>(() => Draw(options with { MeasureGpuTime = true, UnifiedMode = false }));
+        Assert.Null(renderer.LastFrameGpuMetrics);
+        Assert.Throws<NotSupportedException>(() => Draw(options with { MeasureGpuTime = true, UseSharedPresent = true }));
         Assert.Null(renderer.LastFrameGpuMetrics);
         Assert.Equal(original, Draw(options).RgbaPixels);
         Assert.Null(renderer.LastFrameGpuMetrics);

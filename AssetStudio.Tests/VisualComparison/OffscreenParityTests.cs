@@ -84,12 +84,15 @@ public sealed class OffscreenParityTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void AReadbackProfilerCannotBeRequestedOnTheSubmissionOnlyPath()
+    public void GpuTimingIsSupportedOnBothReadbackAndSubmissionOnlyPaths()
     {
         var request = new OffscreenScenario("test", ".", ShaderPreviewBackendKind.Vulkan, 16, 16, 0, 1, GpuTiming: true);
-        Assert.Throws<InvalidDataException>(request.Validate);
+        request.Validate();
         (request with { Capture = true }).Validate();
         (request with { GpuTiming = false }).Validate();
+        (request with { Backend = ShaderPreviewBackendKind.Direct3D12 }).Validate();
+        (request with { Backend = ShaderPreviewBackendKind.Direct3D11 }).Validate();
+        (request with { Backend = ShaderPreviewBackendKind.OpenGL }).Validate();
     }
 
     [Fact]

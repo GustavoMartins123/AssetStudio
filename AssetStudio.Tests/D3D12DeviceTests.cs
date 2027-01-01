@@ -225,7 +225,7 @@ public sealed class D3D12DeviceTests(ITestOutputHelper output)
             Assert.Throws<InvalidOperationException>(() => request.VerifyDevice(Backend.Direct3D12, 41, false));
             Assert.Throws<InvalidOperationException>(() => request.VerifyDevice(Backend.Direct3D12, 42, true));
             Assert.Throws<InvalidOperationException>(() => request.VerifyDevice(Backend.Direct3D11, 42, false));
-            Assert.Throws<InvalidDataException>(() => (request with { GpuTiming = true }).Validate());
+            (request with { GpuTiming = true }).Validate();
             (request with { Direct3D12FrameContexts = 2 }).Validate();
             Assert.Throws<InvalidDataException>(() => (request with { Direct3D12FrameContexts = 0 }).Validate());
             Assert.Throws<InvalidDataException>(() => (request with { Backend = Backend.Vulkan, Direct3D12FrameContexts = 2 }).Validate());
@@ -307,7 +307,7 @@ public sealed class D3D12DeviceTests(ITestOutputHelper output)
             var z = device.ReadPixels(depth, w, h, PreviewTextureFormat.Depth32Float);
             Assert.Equal(frame == 1 ? .2f : .375f, BitConverter.ToSingle(z, (8 * w + 12) * 4));
         }
-        Assert.Equal(1L, device.PipelineCreations);
+        Assert.Equal(1L, device.PipelineCreations + device.PipelineLibraryHits);
         device.DestroyTexture(color);
         Assert.Throws<InvalidOperationException>(() => device.ClearColor(color, default));
     }

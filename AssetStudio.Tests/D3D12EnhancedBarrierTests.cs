@@ -16,9 +16,13 @@ public sealed class D3D12EnhancedBarrierTests(ITestOutputHelper output)
     [Fact]
     public void ExplicitSelectionRequiresConfirmedDeviceSupport()
     {
-        Assert.False(Device.SelectEnhancedBarriers(null, true));
+        Assert.True(Device.SelectEnhancedBarriers(null, true));
+        Assert.False(Device.SelectEnhancedBarriers(null, true, isSoftware: true));
+        Assert.False(Device.SelectEnhancedBarriers(null, false));
+        Assert.False(Device.SelectEnhancedBarriers(null, null));
         Assert.False(Device.SelectEnhancedBarriers("0", true));
         Assert.True(Device.SelectEnhancedBarriers("1", true));
+        Assert.True(Device.SelectEnhancedBarriers("1", true, isSoftware: true));
         Assert.Throws<NotSupportedException>(() => Device.SelectEnhancedBarriers("1", false));
         Assert.Throws<NotSupportedException>(() => Device.SelectEnhancedBarriers("1", null));
         Assert.Throws<ArgumentException>(() => Device.SelectEnhancedBarriers("yes", true));

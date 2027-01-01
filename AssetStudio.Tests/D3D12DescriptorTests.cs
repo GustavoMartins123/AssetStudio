@@ -83,6 +83,7 @@ public sealed class D3D12DescriptorTests(ITestOutputHelper output)
                 new(D3D11SourceCompiler.Compile(vs, "vs_5_0"), [], []),
                 new(D3D11SourceCompiler.Compile(ps, "ps_5_0"), [], []),
                 new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = false, ZTest = ShaderPreviewDepth.Off }, [], 0));
+            var immutable = device.CreateBuffer(new byte[256], PreviewBufferKind.Vertex);
             var buffer = device.CreateBuffer(new byte[256], PreviewBufferKind.Constant, mutable: true);
             var color = device.CreateTexture(new(4, 1, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.RenderTarget));
             device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 1, buffer, 0, 16);
@@ -107,6 +108,7 @@ public sealed class D3D12DescriptorTests(ITestOutputHelper output)
             }
             Assert.True(device.DynamicUploadReuses > 0);
             Assert.True(device.ReturnedUploadBytes >= 65536);
+            device.DestroyBuffer(immutable);
             device.DestroyBuffer(buffer);
             device.DestroyGraphicsPipeline(pipeline);
             device.DestroyTexture(color);
@@ -217,7 +219,7 @@ public sealed class D3D12DescriptorTests(ITestOutputHelper output)
                 Assert.Equal(x < width / 2 ? 0xff0000ffu : 0xff00ff00u, BitConverter.ToUInt32(image, offset));
                 Assert.Equal(x < width / 2 ? 0xff0000ffu : 0x00ffff00u, BitConverter.ToUInt32(markers, offset));
             }
-        Assert.Equal(1L, device.PipelineCreations);
+        Assert.Equal(1L, device.PipelineCreations + device.PipelineLibraryHits);
         Assert.True(device.PipelineHits >= 1);
         device.DestroyTexture(left);
         device.DestroyTexture(right);
