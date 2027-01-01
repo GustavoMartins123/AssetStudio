@@ -2,12 +2,15 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
 using Xunit;
 using Xunit.Abstractions;
 using Device = AssetStudio.Avalonia.Services.D3D12PreviewDevice;
+using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Tests.Services.D3D12;
@@ -887,5 +890,277 @@ public sealed class D3D12AllocatorAliasingLibraryAndPresentTests(ITestOutputHelp
             Assert.Equal(0, device.LiveDeviceChildren);
         }
         output.WriteLine($"software={software}, usesBridge={device.UsesCompositionBridge}, accelPresents={device.AcceleratedPresentCount}, recycledSlots={device.RecycledTransferSlots}, discardedSlots={device.DiscardedTransferSlots}");
+    }
+
+    [Theory]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
+    public async Task AsyncPsoProductionWarmupInFlightDedupFailureCacheAndMakeStateFallback(bool software)
+    {
+        if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
+        {
+            Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
+            return;
+        }
+
+        using var route = GraphicsRouting.Push(new GraphicsRoute(
+            ShaderPreviewBackendKind.Direct3D12,
+            ShaderTranslationPolicy.Compatibility,
+            RequestedBackend: ShaderPreviewBackendKind.Direct3D12));
+
+        var vsBytes = D3D11SourceCompiler.Compile(FullscreenVs, "vs_5_0");
+        var psCyanBytes = D3D11SourceCompiler.Compile(SolidColorCyanPs, "ps_5_0");
+        var psRedBytes = D3D11SourceCompiler.Compile(SolidColorRedPs, "ps_5_0");
+
+        // In-flight async PSO race deduplication: ResolveGraphicsPso awaits active background compile instead of compiling twice.
+        using (new EnvScope(("ASSETSTUDIO_D3D12_PIPELINE_LIBRARY", "0")))
+        using (var dedupDevice = new Device(forceSoftware: software, frameCount: 2))
+        {
+            var desc = new PreviewGraphicsPipelineDesc(
+                new(vsBytes, [], []),
+                new(psCyanBytes, [], []),
+                new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = false, ZTest = ShaderPreviewDepth.Off },
+                [], 0);
+            var pipeline = dedupDevice.CreateGraphicsPipeline(desc);
+            var rt = dedupDevice.CreateTexture(new(4, 4, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.RenderTarget));
+            var attachKey = Device.MakeAttachmentKey(PreviewTextureFormat.Rgba8Unorm);
+
+            using var enteredBg = new ManualResetEventSlim(false);
+            using var releaseBg = new ManualResetEventSlim(false);
+            dedupDevice.TestBeforeBackgroundPsoCompile = _ =>
+            {
+                enteredBg.Set();
+                releaseBg.Wait(TimeSpan.FromSeconds(5));
+            };
+
+            var bgTask = dedupDevice.PrepareGraphicsPipelineAsync(pipeline, attachKey);
+            Assert.True(enteredBg.Wait(TimeSpan.FromSeconds(5)), "Background PSO worker did not start in time.");
+
+            var releaseTask = Task.Run(() =>
+            {
+                Thread.Sleep(20);
+                releaseBg.Set();
+            });
+
+            dedupDevice.SetRenderPass(new(rt, default, pipeline, 0, 0, 4, 4));
+            dedupDevice.DrawVertices(3);
+            await releaseTask;
+            bool bgOutcome = await bgTask;
+
+            Assert.True(bgOutcome);
+            Assert.Equal(1L, dedupDevice.SyncAwaitedAsyncPsos);
+            Assert.Equal(1L, dedupDevice.AsyncPipelineCompilations);
+            Assert.Equal(1L, dedupDevice.PipelineCreations);
+            Assert.Equal(new byte[] { 0, 255, 255, 255 }, dedupDevice.ReadPixels(rt, 4, 4, PreviewTextureFormat.Rgba8Unorm)[..4]);
+
+            dedupDevice.TestBeforeBackgroundPsoCompile = null;
+            dedupDevice.DestroyTexture(rt);
+            dedupDevice.DestroyGraphicsPipeline(pipeline);
+            dedupDevice.ValidateMessages();
+        }
+
+        // Synchronous MakeState direct CreateGraphicsPipelineState fallback when PipelineLibrary.Load fails.
+        var fallbackDir = Directory.CreateTempSubdirectory("assetstudio-d3d12-load-fallback-");
+        try
+        {
+            using var probe = new Device(forceSoftware: software);
+            if (probe.SupportsPipelineLibrary)
+            {
+                var descRed = new PreviewGraphicsPipelineDesc(
+                    new(vsBytes, [], []),
+                    new(psRedBytes, [], []),
+                    new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = false, ZTest = ShaderPreviewDepth.Off },
+                    [], 0);
+                using (var seed = new Device(probe.AdapterLuid, software))
+                {
+                    seed.OpenPipelineLibrary(fallbackDir.FullName);
+                    var p = seed.CreateGraphicsPipeline(descRed);
+                    var rt = seed.CreateTexture(new(4, 4, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.RenderTarget));
+                    seed.SetRenderPass(new(rt, default, p, 0, 0, 4, 4));
+                    seed.DrawVertices(3);
+                    _ = seed.ReadPixels(rt, 4, 4, PreviewTextureFormat.Rgba8Unorm);
+                    seed.DestroyTexture(rt);
+                    seed.DestroyGraphicsPipeline(p);
+                    seed.ValidateMessages();
+                }
+
+                using (var fallbackDev = new Device(probe.AdapterLuid, software))
+                {
+                    fallbackDev.OpenPipelineLibrary(fallbackDir.FullName);
+                    fallbackDev.TestForcePipelineLibraryLoadFailure = true;
+                    var p = fallbackDev.CreateGraphicsPipeline(descRed);
+                    var rt = fallbackDev.CreateTexture(new(4, 4, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.RenderTarget));
+                    fallbackDev.SetRenderPass(new(rt, default, p, 0, 0, 4, 4));
+                    fallbackDev.DrawVertices(3);
+                    Assert.Equal(1L, fallbackDev.PipelineLibraryLoadFallbacks);
+                    Assert.Equal(0L, fallbackDev.PipelineLibraryHits);
+                    Assert.Equal(1L, fallbackDev.PipelineCreations);
+                    Assert.Equal(new byte[] { 255, 0, 0, 255 }, fallbackDev.ReadPixels(rt, 4, 4, PreviewTextureFormat.Rgba8Unorm)[..4]);
+                    fallbackDev.DestroyTexture(rt);
+                    fallbackDev.DestroyGraphicsPipeline(p);
+                    fallbackDev.ValidateMessages();
+                }
+            }
+        }
+        finally { fallbackDir.Delete(recursive: true); }
+
+        // Production Scene3D async PSO warm-up: schedules on AddMaterial with zero disk writes during navigation.
+        var warmupDir = Directory.CreateTempSubdirectory("assetstudio-d3d12-scene-warmup-");
+        try
+        {
+            using (new EnvScope(("ASSETSTUDIO_D3D12_PIPELINE_LIBRARY", warmupDir.FullName)))
+            {
+                using var sceneDev = new Device(forceSoftware: software, frameCount: 2);
+                using var sr = new ShaderPreviewRenderer.SceneRenderer(sceneDev);
+                const string matVs = "float4 main(float3 pos : POSITION) : SV_Position { return float4(pos.xy, 0.5, 1.0); }";
+                const string matPs = "float4 main() : SV_Target { return float4(0.25, 0.75, 0.5, 1.0); }";
+                var state = new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.LEqual, ZWrite = true, Blend = false };
+                var pass = new LegacyShaderPreviewPass(
+                    "AsyncWarmupTestMat", "Main", "Always", [], state,
+                    new ShaderPreviewStage(D3D11SourceCompiler.Compile(matVs, "vs_5_0"), [], []),
+                    new ShaderPreviewStage(D3D11SourceCompiler.Compile(matPs, "ps_5_0"), [], []));
+                var draw = new ShaderPreviewDraw(pass, new ShaderPreviewLight(NumericsVector3.UnitY, NumericsVector3.One));
+                var scene = new ShaderPreviewScene(
+                    ShaderName: "AsyncWarmupTestMat",
+                    Geometry: ShaderPreviewGeometry.Plane,
+                    IsAnimated: false,
+                    Operations: [draw],
+                    AmbientLinear: NumericsVector3.Zero,
+                    Lights: [draw.Light],
+                    Values: new Dictionary<string, NumericsVector4>(StringComparer.Ordinal),
+                    Textures: new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal),
+                    UnusedMaterialKeywords: [],
+                    LightingPass: BuiltInLightingPass.None,
+                    ImageEffect: null,
+                    CameraTextures: new HashSet<string>(StringComparer.Ordinal))
+                {
+                    PipelineKind = RenderPipelineKind.BuiltIn,
+                    PipelineProvider = BuiltInRenderPipelineProvider.Instance,
+                    LinearColorSpace = true
+                };
+
+                sr.AddMaterial(1, scene);
+                Assert.True(sr.D3D12AsyncPsoWarmupScheduled >= 1L);
+
+                // Wait briefly for the background worker to finish compiling and verify zero disk .pso writes during navigation.
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+                while (sceneDev.AsyncPipelineCompilations == 0 && DateTime.UtcNow < deadline)
+                    await Task.Delay(10);
+                Assert.True(sceneDev.AsyncPipelineCompilations >= 1L);
+                Assert.Empty(warmupDir.GetFiles("*.pso"));
+                sceneDev.ValidateMessages();
+            }
+        }
+        finally { warmupDir.Delete(recursive: true); }
+
+        // Deterministic failure cache for DXC compilation: repeats fail immediately without re-invoking DXC, revision bump retries, cancellation is never cached.
+        if (D3D12ShaderCompiler.IsAvailable)
+        {
+            string brokenHlsl = $"float4 main() : SV_Target {{ return missing_symbol_{Guid.NewGuid():N}; }}";
+            long hitsBefore = D3D12ShaderCompiler.FailureCacheHits;
+            long storesBefore = D3D12ShaderCompiler.FailureCacheStores;
+
+            using var cancelledCts = new CancellationTokenSource();
+            cancelledCts.Cancel();
+            Assert.ThrowsAny<OperationCanceledException>(() =>
+                D3D12ShaderCompiler.Compile(brokenHlsl, "main", ShaderPreviewProgramKind.Pixel, 0x60, cancelledCts.Token));
+            Assert.Equal(storesBefore, D3D12ShaderCompiler.FailureCacheStores);
+
+            Assert.Throws<InvalidDataException>(() =>
+                D3D12ShaderCompiler.Compile(brokenHlsl, "main", ShaderPreviewProgramKind.Pixel, 0x60, CancellationToken.None));
+            Assert.True(D3D12ShaderCompiler.FailureCacheStores > storesBefore);
+
+            Assert.Throws<InvalidDataException>(() =>
+                D3D12ShaderCompiler.Compile(brokenHlsl, "main", ShaderPreviewProgramKind.Pixel, 0x60, CancellationToken.None));
+            Assert.True(D3D12ShaderCompiler.FailureCacheHits > hitsBefore);
+
+            long hitsAfterCached = D3D12ShaderCompiler.FailureCacheHits;
+            _ = D3D12ShaderCompiler.AdvanceFailureCacheRevision();
+            Assert.Throws<InvalidDataException>(() =>
+                D3D12ShaderCompiler.Compile(brokenHlsl, "main", ShaderPreviewProgramKind.Pixel, 0x60, CancellationToken.None));
+            Assert.Equal(hitsAfterCached, D3D12ShaderCompiler.FailureCacheHits);
+        }
+
+        // Deterministic failure cache for D3D12 PSO creation: caches deterministic errors per digest+revision, skips transient OOM, and retries after revision bump.
+        using (new EnvScope(("ASSETSTUDIO_D3D12_PIPELINE_LIBRARY", "0")))
+        using (var psoFailDev = new Device(forceSoftware: software, frameCount: 2))
+        {
+            var descFail = new PreviewGraphicsPipelineDesc(
+                new(vsBytes, [], []),
+                new(psRedBytes, [], []),
+                new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = false, ZTest = ShaderPreviewDepth.Off },
+                [], 0);
+            var p = psoFailDev.CreateGraphicsPipeline(descFail);
+            var rt = psoFailDev.CreateTexture(new(4, 4, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.RenderTarget));
+            psoFailDev.SetRenderPass(new(rt, default, p, 0, 0, 4, 4));
+
+            // Transient OOM must NEVER be cached.
+            psoFailDev.TestForcePsoCreationHResult = unchecked((int)0x8007000E);
+            Assert.Throws<OutOfMemoryException>(() => psoFailDev.DrawVertices(3));
+            Assert.Equal(0L, psoFailDev.PsoFailureCacheStores);
+
+            // Deterministic E_INVALIDARG must be cached; second draw hits cache even after fault clears.
+            psoFailDev.TestForcePsoCreationHResult = unchecked((int)0x80070057);
+            Assert.Throws<System.Runtime.InteropServices.COMException>(() => psoFailDev.DrawVertices(3));
+            Assert.Equal(1L, psoFailDev.PsoFailureCacheStores);
+
+            psoFailDev.TestForcePsoCreationHResult = null;
+            Assert.Throws<System.Runtime.InteropServices.COMException>(() => psoFailDev.DrawVertices(3));
+            Assert.Equal(1L, psoFailDev.PsoFailureCacheHits);
+            Assert.Equal(0L, psoFailDev.PipelineCreations);
+
+            // Advancing revision invalidates cached failure and allows clean compilation + rendering.
+            _ = psoFailDev.AdvancePsoFailureCacheRevision();
+            psoFailDev.DrawVertices(3);
+            Assert.Equal(1L, psoFailDev.PipelineCreations);
+            Assert.Equal(new byte[] { 255, 0, 0, 255 }, psoFailDev.ReadPixels(rt, 4, 4, PreviewTextureFormat.Rgba8Unorm)[..4]);
+
+            psoFailDev.DestroyTexture(rt);
+            psoFailDev.DestroyGraphicsPipeline(p);
+            psoFailDev.ValidateMessages();
+        }
+
+        // Deterministic failure cache in SceneRenderer pipeline cache: caches invalid shader errors per revision and retries after invalidation.
+        using (new EnvScope(("ASSETSTUDIO_D3D12_PIPELINE_LIBRARY", "0")))
+        using (var failDev = new Device(forceSoftware: software, frameCount: 2))
+        using (var failSr = new ShaderPreviewRenderer.SceneRenderer(failDev))
+        {
+            var badState = new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.LEqual, ZWrite = true };
+            byte[] corruptDxbc = [0x44, 0x58, 0x42, 0x43, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C];
+            var badPass = new LegacyShaderPreviewPass(
+                "CorruptFragmentBytecode", "Main", "Always", [], badState,
+                new ShaderPreviewStage(vsBytes, [], []),
+                new ShaderPreviewStage(corruptDxbc, [], []));
+            var badDraw = new ShaderPreviewDraw(badPass, new ShaderPreviewLight(NumericsVector3.UnitY, NumericsVector3.One));
+            var badScene = new ShaderPreviewScene(
+                ShaderName: "CorruptFragmentBytecode",
+                Geometry: ShaderPreviewGeometry.Plane,
+                IsAnimated: false,
+                Operations: [badDraw],
+                AmbientLinear: NumericsVector3.Zero,
+                Lights: [badDraw.Light],
+                Values: new Dictionary<string, NumericsVector4>(StringComparer.Ordinal),
+                Textures: new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal),
+                UnusedMaterialKeywords: [],
+                LightingPass: BuiltInLightingPass.None,
+                ImageEffect: null,
+                CameraTextures: new HashSet<string>(StringComparer.Ordinal))
+            {
+                PipelineKind = RenderPipelineKind.BuiltIn,
+                PipelineProvider = BuiltInRenderPipelineProvider.Instance,
+                LinearColorSpace = true
+            };
+
+            Assert.Throws<InvalidDataException>(() => failSr.AddMaterial(9001, badScene));
+            Assert.Equal(1L, failSr.PipelineFailureCacheStores);
+            Assert.Throws<InvalidDataException>(() => failSr.AddMaterial(9002, badScene));
+            Assert.Equal(1L, failSr.PipelineFailureCacheHits);
+            failSr.InvalidatePipelineFailureCache();
+            Assert.Throws<InvalidDataException>(() => failSr.AddMaterial(9003, badScene));
+            Assert.Equal(1L, failSr.PipelineFailureCacheHits);
+            Assert.Equal(2L, failSr.PipelineFailureCacheStores);
+            failDev.ValidateMessages();
+        }
+
+        output.WriteLine($"software={software}: async warmup, in-flight dedup, MakeState fallback, and failure cache verified.");
     }
 }

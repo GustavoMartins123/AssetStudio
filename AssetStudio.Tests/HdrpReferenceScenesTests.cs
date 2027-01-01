@@ -22,24 +22,65 @@ public sealed class HdrpReferenceScenesTests(ITestOutputHelper output)
 
     private static ShaderPreviewBackendKind[] GetAvailableBackends(bool includeOpenGl = true)
     {
+        bool software = GraphicsTestProfile.Software;
         var backends = new List<ShaderPreviewBackendKind>();
         if (OperatingSystem.IsWindows())
         {
             Assert.True(
-                Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11),
-                "Direct3D11 backend must be available on Windows.");
+                Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11, software),
+                $"Direct3D11 backend (software={software}) must be available on Windows.");
             backends.Add(ShaderPreviewBackendKind.Direct3D11);
+
+            Assert.True(
+                Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D12, software),
+                $"Direct3D12 backend (software={software}) must be available on Windows.");
+            backends.Add(ShaderPreviewBackendKind.Direct3D12);
         }
-        if (Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan))
+        Assert.True(
+            Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan, software),
+            $"Vulkan backend (software={software}) must be available.");
+        backends.Add(ShaderPreviewBackendKind.Vulkan);
+        if (includeOpenGl)
         {
-            backends.Add(ShaderPreviewBackendKind.Vulkan);
-        }
-        if (includeOpenGl && Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.OpenGL))
-        {
+            Assert.True(
+                Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.OpenGL, software),
+                $"OpenGL backend (software={software}) must be available.");
             backends.Add(ShaderPreviewBackendKind.OpenGL);
         }
         Assert.NotEmpty(backends);
         return backends.ToArray();
+    }
+
+    private long ProbeBackendIdentity(ShaderPreviewBackendKind backend)
+    {
+        using var device = GraphicsTestProfile.CreateDevice(backend);
+        long luid = GraphicsTestProfile.VerifyDeviceIdentity(device, backend);
+        _output.WriteLine($"[{backend}] device='{device.BackendName}', software={device.Capabilities.IsSoftwareRenderer}, adapterLuid={luid}");
+        return luid;
+    }
+
+    private static void AssertActiveHdrpPipelineStages(
+        SyntheticVisualReferenceScene scene,
+        ShaderPreviewBackendKind backend,
+        VisualCaptureResult result)
+    {
+        Assert.Equal(backend, result.Conditions.BackendKind);
+        Assert.Equal(GraphicsTestProfile.Software, result.Conditions.IsSoftwareBackend);
+        var trace = result.PipelineTrace;
+        Assert.Contains(backend.ToString(), trace.BackendName, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(PlayerRenderPipelineSettings.HighDefinition, trace.RenderPipeline);
+        Assert.Equal(scene.Draws.Count, trace.FallbackPbrDrawCount);
+
+        var lighting = trace.Stages.Single(static s => s.Stage == RendererPipelineStageKind.Lighting);
+        var shadows = trace.Stages.Single(static s => s.Stage == RendererPipelineStageKind.Shadows);
+        var reflections = trace.Stages.Single(static s => s.Stage == RendererPipelineStageKind.Reflections);
+        var postFx = trace.Stages.Single(static s => s.Stage == RendererPipelineStageKind.PostProcessing);
+
+        Assert.Contains("Hdrp", lighting.PrimaryComponents, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("HDRP", shadows.ActiveMode, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("HDRP", reflections.ActiveMode, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("HDRP", postFx.ActiveMode, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("ACES", postFx.ActiveMode, StringComparison.OrdinalIgnoreCase);
     }
 
     private static VisualCaptureResult Capture(
@@ -167,6 +208,10 @@ public sealed class HdrpReferenceScenesTests(ITestOutputHelper output)
     public void LiveGpu_AllFourHdrpReferenceScenes_RenderCleanlyAcrossAvailableBackends()
     {
         var backends = GetAvailableBackends(includeOpenGl: true);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Contains(ShaderPreviewBackendKind.Direct3D12, backends);
+        }
         var metallicRoiNames = new Dictionary<HdrpReferenceSceneKind, string>
         {
             [HdrpReferenceSceneKind.Interior] = "MetallicProbe",
@@ -177,6 +222,7 @@ public sealed class HdrpReferenceScenesTests(ITestOutputHelper output)
 
         foreach (var backend in backends)
         {
+            _ = ProbeBackendIdentity(backend);
             var captures = new Dictionary<HdrpReferenceSceneKind, VisualCaptureResult>();
 
             foreach (var kind in HdrpVisualReferenceBuilder.AllKinds)
@@ -185,9 +231,13 @@ public sealed class HdrpReferenceScenesTests(ITestOutputHelper output)
                 var result = Capture(scene, backend, captureHdr: true);
                 captures[kind] = result;
 
+                Assert.Equal(backend, result.Conditions.BackendKind);
+                Assert.Equal(GraphicsTestProfile.Software, result.Conditions.IsSoftwareBackend);
                 Assert.Equal(scene.Draws.Count, result.RenderedDrawCount);
+                Assert.NotEmpty(result.Image.Rgba8);
                 Assert.NotNull(result.PreTonemapHdr);
                 Assert.Equal(VisualHdrExposureState.PreExposed, result.PreTonemapHdr!.ExposureState);
+                AssertActiveHdrpPipelineStages(scene, backend, result);
 
                 var hdrStats = ComputeHdrStats(result.PreTonemapHdr);
                 Assert.Equal(0, hdrStats.NonFiniteCount);
@@ -264,11 +314,12 @@ public sealed class HdrpReferenceScenesTests(ITestOutputHelper output)
     [Fact]
     public void LiveGpu_VulkanParity_MatchesAcrossAllFourHdrpReferenceScenes()
     {
+        bool software = GraphicsTestProfile.Software;
         var referenceBackend = OperatingSystem.IsWindows() ? ShaderPreviewBackendKind.Direct3D11 : ShaderPreviewBackendKind.OpenGL;
-        Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(referenceBackend),
-            $"{referenceBackend} backend must be available.");
-        Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan),
-            "Vulkan backend must be available.");
+        Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(referenceBackend, software),
+            $"{referenceBackend} backend (software={software}) must be available.");
+        Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan, software),
+            $"Vulkan backend (software={software}) must be available.");
 
         foreach (var kind in HdrpVisualReferenceBuilder.AllKinds)
         {
@@ -291,30 +342,69 @@ public sealed class HdrpReferenceScenesTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void PipelineTracer_ConfirmsActiveHdrpStagesAcrossAllFourReferenceScenes()
+    public void LiveGpu_Direct3D12Parity_MatchesDirect3D11AcrossAllFourHdrpReferenceScenes()
     {
-        var backends = GetAvailableBackends(includeOpenGl: false);
-        var backend = backends[0];
+        bool software = GraphicsTestProfile.Software;
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.False(Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D12, software));
+            return;
+        }
+
+        Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11, software),
+            $"Direct3D11 backend (software={software}) must be available on Windows.");
+        Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D12, software),
+            $"Direct3D12 backend (software={software}) must be available on Windows.");
+
+        long d3d11Luid = ProbeBackendIdentity(ShaderPreviewBackendKind.Direct3D11);
+        long d3d12Luid = ProbeBackendIdentity(ShaderPreviewBackendKind.Direct3D12);
+        Assert.NotEqual(0L, d3d11Luid);
+        Assert.NotEqual(0L, d3d12Luid);
 
         foreach (var kind in HdrpVisualReferenceBuilder.AllKinds)
         {
             var scene = HdrpVisualReferenceBuilder.BuildReferenceScene(kind, CaptureWidth, CaptureHeight);
-            var result = Capture(scene, backend, captureHdr: true);
-            var trace = result.PipelineTrace;
+            var d3d11 = Capture(scene, ShaderPreviewBackendKind.Direct3D11, captureHdr: true);
+            var d3d12 = Capture(scene, ShaderPreviewBackendKind.Direct3D12, captureHdr: true);
 
-            Assert.Equal(PlayerRenderPipelineSettings.HighDefinition, trace.RenderPipeline);
-            Assert.Equal(scene.Draws.Count, trace.FallbackPbrDrawCount);
+            Assert.Equal(ShaderPreviewBackendKind.Direct3D11, d3d11.Conditions.BackendKind);
+            Assert.Equal(ShaderPreviewBackendKind.Direct3D12, d3d12.Conditions.BackendKind);
+            Assert.Equal(scene.Draws.Count, d3d12.RenderedDrawCount);
+            Assert.NotEmpty(d3d12.Image.Rgba8);
+            Assert.NotNull(d3d12.PreTonemapHdr);
+            Assert.Equal(0, ComputeHdrStats(d3d12.PreTonemapHdr!).NonFiniteCount);
+            AssertActiveHdrpPipelineStages(scene, ShaderPreviewBackendKind.Direct3D12, d3d12);
 
-            var lighting = trace.Stages.Single(static s => s.Stage == RendererPipelineStageKind.Lighting);
-            var shadows = trace.Stages.Single(static s => s.Stage == RendererPipelineStageKind.Shadows);
-            var reflections = trace.Stages.Single(static s => s.Stage == RendererPipelineStageKind.Reflections);
-            var postFx = trace.Stages.Single(static s => s.Stage == RendererPipelineStageKind.PostProcessing);
+            var (metrics, regionResults, _, _) = VisualImageMetrics.Compare(d3d11.Image, d3d12.Image, scene.RegionsOfInterest);
+            _output.WriteLine(
+                $"[{kind}] Direct3D11 (LUID={d3d11Luid}) vs Direct3D12 (LUID={d3d12Luid}): SSIM={metrics.Ssim:F4}, MAE={metrics.MaeRgb:F2}, RMSE={metrics.RmseRgb:F2}, DeltaE={metrics.MeanDeltaE76:F2}");
 
-            Assert.Contains("Hdrp", lighting.PrimaryComponents, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("HDRP", shadows.ActiveMode, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("HDRP", reflections.ActiveMode, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("HDRP", postFx.ActiveMode, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("ACES", postFx.ActiveMode, StringComparison.OrdinalIgnoreCase);
+            Assert.True(metrics.Ssim >= 0.90,
+                $"[{kind}] Direct3D11 vs Direct3D12 SSIM must remain high. Got {metrics.Ssim:F4} (MAE={metrics.MaeRgb:F2}).");
+            Assert.True(metrics.MaeRgb <= 12.0,
+                $"[{kind}] Direct3D11 vs Direct3D12 MAE must stay tightly bounded. Got {metrics.MaeRgb:F2} (SSIM={metrics.Ssim:F4}).");
+            Assert.Equal(scene.RegionsOfInterest.Count, regionResults.Count);
+        }
+    }
+
+    [Fact]
+    public void PipelineTracer_ConfirmsActiveHdrpStagesAcrossAllFourReferenceScenes()
+    {
+        var backends = GetAvailableBackends(includeOpenGl: false);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Contains(ShaderPreviewBackendKind.Direct3D12, backends);
+        }
+
+        foreach (var backend in backends)
+        {
+            _ = ProbeBackendIdentity(backend);
+            foreach (var kind in HdrpVisualReferenceBuilder.AllKinds)
+            {
+                var scene = HdrpVisualReferenceBuilder.BuildReferenceScene(kind, CaptureWidth, CaptureHeight);
+                var result = Capture(scene, backend, captureHdr: true);
+                AssertActiveHdrpPipelineStages(scene, backend, result);
+            }
         }
     }
 

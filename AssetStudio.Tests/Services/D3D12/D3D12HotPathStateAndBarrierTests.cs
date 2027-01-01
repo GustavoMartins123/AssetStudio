@@ -142,6 +142,9 @@ public sealed class D3D12HotPathStateAndBarrierTests(ITestOutputHelper output)
         long samplerWritesAfterWarmup = 0;
         long tableMissesAfterWarmup = 0;
         long tableHitsAfterWarmup = 0;
+        long descriptorsCreatedAfterWarmup = 0;
+        long descriptorWritesAfterWarmup = 0;
+        long persistentHitsAfterWarmup = 0;
 
         for (int frame = 0; frame < 4; frame++)
         {
@@ -168,12 +171,18 @@ public sealed class D3D12HotPathStateAndBarrierTests(ITestOutputHelper output)
                 samplerWritesAfterWarmup = device.SamplerWrites;
                 tableMissesAfterWarmup = device.TableCacheMisses;
                 tableHitsAfterWarmup = device.TableCacheHits;
+                descriptorsCreatedAfterWarmup = device.DescriptorsCreated;
+                descriptorWritesAfterWarmup = device.DescriptorWrites;
+                persistentHitsAfterWarmup = device.PersistentSrvTableHits;
             }
         }
 
         Assert.Equal(samplerWritesAfterWarmup, device.SamplerWrites);
-        Assert.Equal(6L, device.TableCacheMisses - tableMissesAfterWarmup);
-        Assert.Equal(12L, device.TableCacheHits - tableHitsAfterWarmup);
+        Assert.Equal(0L, device.TableCacheMisses - tableMissesAfterWarmup);
+        Assert.Equal(0L, device.DescriptorsCreated - descriptorsCreatedAfterWarmup);
+        Assert.Equal(0L, device.DescriptorWrites - descriptorWritesAfterWarmup);
+        Assert.Equal(18L, device.TableCacheHits - tableHitsAfterWarmup);
+        Assert.Equal(18L, device.PersistentSrvTableHits - persistentHitsAfterWarmup);
         Assert.True(device.DescriptorReuses > 0);
         Assert.True(device.TablesBound >= 36);
 
@@ -642,5 +651,161 @@ public sealed class D3D12HotPathStateAndBarrierTests(ITestOutputHelper output)
         device.DestroyTexture(hdrPyramid);
         device.DestroyTexture(hdrSrc);
         device.ValidateMessages();
+    }
+
+    [Theory]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
+    public void PersistentCrossFrameSrvTables_EliminateSteadyStateCreationsAndSafelyInvalidateOnDestroyAndUpdate(bool software)
+    {
+        if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
+        {
+            Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
+            return;
+        }
+
+        const int matCount = 8;
+        const int stripW = 4;
+        const int width = matCount * stripW;
+        const int height = 4;
+
+        using var route = GraphicsRouting.Push(new GraphicsRoute(
+            ShaderPreviewBackendKind.Direct3D12,
+            ShaderTranslationPolicy.Compatibility,
+            RequestedBackend: ShaderPreviewBackendKind.Direct3D12));
+
+        // Verify disabled switch falls back cleanly to per-frame transient SRV tables.
+        string? prevPersistent = Environment.GetEnvironmentVariable(D3D12OptimizationPolicy.EnvPersistentSrvTables);
+        try
+        {
+            Environment.SetEnvironmentVariable(D3D12OptimizationPolicy.EnvPersistentSrvTables, "0");
+            using var transientDev = new Device(forceSoftware: software, frameCount: 2);
+            Assert.False(transientDev.PersistentSrvTablesEnabled);
+            transientDev.ValidateMessages();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(D3D12OptimizationPolicy.EnvPersistentSrvTables, prevPersistent);
+        }
+
+        using var device = new Device(forceSoftware: software, frameCount: 2);
+        Assert.True(device.PersistentSrvTablesEnabled);
+
+        var pipeline = CreateTexturedPipeline(device);
+        float[] vertices = [-1f, -1f, -1f, 3f, 3f, -1f];
+        ushort[] indices = [0, 1, 2];
+        var vb = device.CreateBuffer(MemoryMarshal.AsBytes(vertices.AsSpan()), PreviewBufferKind.Vertex);
+        var ib = device.CreateBuffer(MemoryMarshal.AsBytes(indices.AsSpan()), PreviewBufferKind.Index16);
+        var sampler = device.CreateSampler(new(0, 1));
+        var target = device.CreateTexture(new(width, height, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+        var secondary = device.CreateTexture(new(width, height, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+        float[] white = [1f, 1f, 1f, 1f];
+        var cb = device.CreateBuffer(MemoryMarshal.AsBytes(white.AsSpan()), PreviewBufferKind.Constant);
+
+        var textures = new GpuTextureHandle[matCount];
+        for (int m = 0; m < matCount; m++)
+        {
+            byte r = (byte)(30 + m * 28);
+            byte g = (byte)(240 - m * 25);
+            byte b = (byte)((m * 53) & 0xFF);
+            textures[m] = device.CreateTexture(
+                new(2, 2, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource, Mutable: true),
+                [r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255]);
+        }
+
+        long createdAfterFrame0 = 0;
+        long writesAfterFrame0 = 0;
+        long persistentHitsAfterFrame0 = 0;
+
+        for (int frame = 0; frame < 5; frame++)
+        {
+            device.ClearColor(target, new(0, 0, 0, 1));
+            device.SetGeometry(vb, ib, 8, PreviewPrimitiveTopology.TriangleList);
+            device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 0, cb, 0, 16);
+            device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, sampler);
+            for (int m = 0; m < matCount; m++)
+            {
+                device.SetRenderPass(new(target, default, pipeline, m * stripW, 0, stripW, height));
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, textures[m]);
+                device.DrawIndexed(3);
+            }
+            byte[] px = device.ReadPixels(target, width, height, PreviewTextureFormat.Rgba8Unorm);
+            for (int m = 0; m < matCount; m++)
+            {
+                int off = (m * stripW + 1) * 4;
+                Assert.Equal((byte)(30 + m * 28), px[off]);
+                Assert.Equal((byte)(240 - m * 25), px[off + 1]);
+                Assert.Equal((byte)((m * 53) & 0xFF), px[off + 2]);
+                Assert.Equal((byte)255, px[off + 3]);
+            }
+
+            if (frame == 0)
+            {
+                createdAfterFrame0 = device.DescriptorsCreated;
+                writesAfterFrame0 = device.DescriptorWrites;
+                persistentHitsAfterFrame0 = device.PersistentSrvTableHits;
+                Assert.True(device.PersistentSrvActiveTables >= matCount);
+            }
+        }
+
+        // Steady-state frames 1..4 must create ZERO new SRV descriptors while serving all 32 draws from persistent tables.
+        Assert.Equal(0L, device.DescriptorsCreated - createdAfterFrame0);
+        Assert.Equal(0L, device.DescriptorWrites - writesAfterFrame0);
+        Assert.Equal(matCount * 4L, device.PersistentSrvTableHits - persistentHitsAfterFrame0);
+
+        // In-place texture update transitions COPY_DEST -> SRV cleanly and reflects updated pixels with zero SRV recreation.
+        long createdBeforeUpdate = device.DescriptorsCreated;
+        device.UpdateTexture2D(textures[2], [11, 22, 233, 255, 11, 22, 233, 255, 11, 22, 233, 255, 11, 22, 233, 255], rowPitch: 8);
+        device.SetRenderPass(new(target, default, pipeline, 2 * stripW, 0, stripW, height));
+        device.SetGeometry(vb, ib, 8, PreviewPrimitiveTopology.TriangleList);
+        device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 0, cb, 0, 16);
+        device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, sampler);
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, textures[2]);
+        device.DrawIndexed(3);
+        byte[] afterUpdatePx = device.ReadPixels(target, width, height, PreviewTextureFormat.Rgba8Unorm);
+        int updatedOff = (2 * stripW + 1) * 4;
+        Assert.Equal(new byte[] { 11, 22, 233, 255 }, afterUpdatePx[updatedOff..(updatedOff + 4)]);
+        Assert.Equal(createdBeforeUpdate, device.DescriptorsCreated);
+
+        // Destroying a cached texture while work is recording must evict & fence-retire its persistent table immediately.
+        device.SetRenderPass(new(target, default, pipeline, 0, 0, stripW, height));
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, textures[0]);
+        device.DrawIndexed(3);
+        long evictionsBefore = device.PersistentSrvTableEvictions;
+        device.DestroyTexture(textures[0]);
+        Assert.True(device.PersistentSrvTableEvictions > evictionsBefore);
+
+        // Replacement texture renders cleanly on the next frame with zero Debug Layer errors.
+        textures[0] = device.CreateTexture(
+            new(2, 2, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource),
+            [200, 150, 50, 255, 200, 150, 50, 255, 200, 150, 50, 255, 200, 150, 50, 255]);
+        device.SubmitOffscreenFrame();
+        device.ClearColor(target, new(0, 0, 0, 1));
+        device.SetRenderPass(new(target, default, pipeline, 0, 0, stripW, height));
+        device.SetGeometry(vb, ib, 8, PreviewPrimitiveTopology.TriangleList);
+        device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 0, cb, 0, 16);
+        device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, sampler);
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, textures[0]);
+        device.DrawIndexed(3);
+        byte[] replacementPx = device.ReadPixels(target, width, height, PreviewTextureFormat.Rgba8Unorm);
+        Assert.Equal(new byte[] { 200, 150, 50, 255 }, replacementPx[0..4]);
+
+        // Verify ValidateReadAccess fast-path still rejects active render target read-write overlaps even on cached SRVs.
+        device.SetRenderPass(new(secondary, default, pipeline, 0, 0, width, height));
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, target);
+        device.DrawIndexed(3); // Caches 'target' in persistent SRV table.
+        device.SetRenderPass(new(target, default, pipeline, 0, 0, width, height));
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, target);
+        Assert.Contains("both reading and writing", Assert.Throws<InvalidOperationException>(() => device.DrawIndexed(3)).Message);
+
+        for (int m = 0; m < matCount; m++) device.DestroyTexture(textures[m]);
+        device.DestroyTexture(secondary);
+        device.DestroyTexture(target);
+        device.DestroyBuffer(cb);
+        device.DestroyBuffer(vb);
+        device.DestroyBuffer(ib);
+        device.DestroySampler(sampler);
+        device.DestroyGraphicsPipeline(pipeline);
+        device.ValidateMessages();
+        output.WriteLine($"software={software}, persistentHits={device.PersistentSrvTableHits}, persistentMisses={device.PersistentSrvTableMisses}, evictions={device.PersistentSrvTableEvictions}");
     }
 }

@@ -123,4 +123,141 @@ public sealed class D3D12BridgeLifetimeTests(ITestOutputHelper output)
             Assert.False(loan.Active);
         }
     }
+
+    [Theory]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
+    public void WaitDiagnosticsBridgeTelemetryAndOptimizedClearTargetsTrackFencesAndLoans(bool software)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
+            return;
+        }
+
+        using var device = new Device(forceSoftware: software, frameCount: 2);
+        var clearColor = new System.Numerics.Vector4(0.25f, 0.5f, 0.75f, 1f);
+        var colorTarget = device.CreateTexture(new PreviewTextureDesc(
+            16,
+            16,
+            PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource)
+        {
+            OptimizedClearColor = clearColor
+        });
+        var depthTarget = device.CreateTexture(new PreviewTextureDesc(
+            16,
+            16,
+            PreviewTextureFormat.Depth32Float,
+            PreviewTextureUsage.DepthStencil | PreviewTextureUsage.CopySource)
+        {
+            OptimizedClearDepth = 0f,
+            OptimizedClearStencil = 0
+        });
+
+        device.ClearColor(colorTarget, clearColor);
+        device.ClearDepth(depthTarget, 0f, clearStencil: false);
+        var pixels = device.ReadPixels(colorTarget, 16, 16, PreviewTextureFormat.Rgba8Unorm);
+        Assert.Equal(255, pixels[3]);
+
+        var waitSummary = device.CaptureWaitDiagnostics();
+        Assert.Null(waitSummary.LastDeviceRemovedHResult);
+        if (waitSummary.TotalWaits > 0)
+        {
+            Assert.True(waitSummary.DirectWaits > 0);
+            Assert.Contains(waitSummary.RecentEvents, evt =>
+                evt.Queue == D3D12CpuWaitQueue.Direct
+                && evt.Reason == D3D12CpuWaitReason.SynchronousReadback
+                && evt.CompletedAfter >= evt.TargetFence
+                && !evt.DeviceRemoved);
+        }
+
+        if (!software)
+        {
+            var holdA = new TaskCompletionSource();
+            var holdB = new TaskCompletionSource();
+            Device.CompositionPacket? loanA = null;
+            Device.CompositionPacket? loanB = null;
+            try
+            {
+                loanA = device.ComposeViewport(colorTarget, new ViewportTransferId(11, 1, 16, 16));
+                loanA.HoldUntil(holdA.Task);
+                loanA.Return();
+
+                loanB = device.ComposeViewport(colorTarget, new ViewportTransferId(11, 2, 16, 16));
+                loanB.HoldUntil(holdB.Task);
+                loanB.Return();
+
+                // Both bridge slots are actively held by the consumer; a third compose must reject rather than recycle an in-use slot.
+                Assert.Throws<D3D11SharedPresentBusyException>(() =>
+                    device.ComposeViewport(colorTarget, new ViewportTransferId(11, 3, 16, 16)));
+
+                var slots = device.CaptureBridgeSlotTelemetry();
+                Assert.Equal(2, slots.Length);
+                Assert.All(slots, slot =>
+                {
+                    Assert.True(slot.Allocated);
+                    Assert.True(slot.ConsumerLoanActive);
+                    Assert.False(slot.KeyedMutexHeldByProducer);
+                    Assert.Equal("consumer-loan-active", slot.BusyReason);
+                    Assert.Equal(11, slot.Generation);
+                    Assert.True(slot.ReadyFence > 0);
+                    Assert.True(slot.DoneFence > slot.ReadyFence);
+                    Assert.Equal(16, slot.Width);
+                    Assert.Equal(16, slot.Height);
+                });
+
+                holdA.SetResult();
+                holdB.SetResult();
+                Assert.False(loanA.Active);
+                Assert.False(loanB.Active);
+
+                var recovered = device.ComposeViewport(colorTarget, new ViewportTransferId(11, 4, 16, 16));
+                Assert.True(recovered.Active);
+                recovered.Return();
+                Assert.False(recovered.Active);
+            }
+            finally
+            {
+                holdA.TrySetResult();
+                holdB.TrySetResult();
+                loanA?.Return();
+                loanB?.Return();
+            }
+        }
+
+        // Non-opted-in RT/DS targets and out-of-range/NaN depth clear values must omit D3D12_CLEAR_VALUE safely
+        // without causing E_INVALIDARG or D3D12 debug clear-value mismatch warnings.
+        var nonOptedColor = device.CreateTexture(new PreviewTextureDesc(
+            16,
+            16,
+            PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+        var invalidDepth = device.CreateTexture(new PreviewTextureDesc(
+            16,
+            16,
+            PreviewTextureFormat.Depth32Float,
+            PreviewTextureUsage.DepthStencil)
+        {
+            OptimizedClearDepth = float.NaN
+        });
+        var outOfRangeDepth = device.CreateTexture(new PreviewTextureDesc(
+            16,
+            16,
+            PreviewTextureFormat.Depth32Float,
+            PreviewTextureUsage.DepthStencil)
+        {
+            OptimizedClearDepth = 1.5f
+        });
+        device.ClearColor(nonOptedColor, new System.Numerics.Vector4(0.18f, 0.18f, 0.18f, 1f));
+        device.ClearDepth(invalidDepth, 1f);
+        device.ClearDepth(outOfRangeDepth, 0f);
+        device.Flush();
+        device.DestroyTexture(outOfRangeDepth);
+        device.DestroyTexture(invalidDepth);
+        device.DestroyTexture(nonOptedColor);
+
+        device.DestroyTexture(depthTarget);
+        device.DestroyTexture(colorTarget);
+        device.ValidateMessages();
+    }
 }

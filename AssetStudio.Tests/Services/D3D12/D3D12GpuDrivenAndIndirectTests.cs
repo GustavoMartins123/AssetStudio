@@ -1238,6 +1238,156 @@ public sealed class D3D12GpuDrivenAndIndirectTests(ITestOutputHelper output)
         return (a.Length > 0 ? sum / (double)a.Length : 0.0, max);
     }
 
+    [Fact]
+    public void PlanDirtyMdiRanges_CoalescesStridedAndDenseSpans_WhileKeepingLowDensitySparse()
+    {
+        const int stdStride = 272;
+        var ranges = new List<(int StartSlot, int Count)>();
+
+        // 0% dirty.
+        Assert.Equal(0, ShaderPreviewRenderer.SceneRenderer.PlanDirtyMdiRanges([], true, int.MaxValue, -1, stdStride, ranges));
+        Assert.Empty(ranges);
+
+        // 1% sparse across 10,000 slots (stride 100 -> 27.2 KB gap >> 2048 B): must stay sparse (100 separate ranges).
+        var sparse1 = new List<int>(100);
+        for (int i = 0; i < 10_000; i += 100) sparse1.Add(i);
+        Assert.Equal(100, ShaderPreviewRenderer.SceneRenderer.PlanDirtyMdiRanges(sparse1, true, 0, 9900, stdStride, ranges));
+        Assert.Equal(100, ranges.Sum(static r => r.Count));
+
+        // 10% sparse across 10,000 slots (stride 10 -> 2448 B gap > 2048 B): stays genuinely sparse (1,000 ranges).
+        var sparse10 = new List<int>(1000);
+        for (int i = 0; i < 10_000; i += 10) sparse10.Add(i);
+        Assert.Equal(1000, ShaderPreviewRenderer.SceneRenderer.PlanDirtyMdiRanges(sparse10, true, 0, 9990, stdStride, ranges));
+        Assert.Equal(1000, ranges.Sum(static r => r.Count));
+
+        // 20% strided (stride 5 -> 4-slot gap = 1088 B <= 2048 B): coalesces into 1 range.
+        var stride5 = new List<int>(2000);
+        for (int i = 0; i < 10_000; i += 5) stride5.Add(i);
+        Assert.Equal(1, ShaderPreviewRenderer.SceneRenderer.PlanDirtyMdiRanges(stride5, true, 0, 9995, stdStride, ranges));
+        Assert.Equal((0, 9996), ranges[0]);
+
+        // 25% strided streaming (stride 4: indices 1, 5, 9, ..., 9997): collapses from 2,500 calls into 1 range.
+        var stride4 = new List<int>(2500);
+        for (int i = 1; i < 10_000; i += 4) stride4.Add(i);
+        Assert.Equal(1, ShaderPreviewRenderer.SceneRenderer.PlanDirtyMdiRanges(stride4, true, 1, 9997, stdStride, ranges));
+        Assert.Equal((1, 9997), ranges[0]);
+
+        // 100% dense animation (10,000 slots): 1 contiguous range without sorting.
+        var denseAll = new List<int>(10_000);
+        for (int i = 0; i < 10_000; i++) denseAll.Add(i);
+        Assert.Equal(1, ShaderPreviewRenderer.SceneRenderer.PlanDirtyMdiRanges(denseAll, true, 0, 9999, stdStride, ranges));
+        Assert.Equal((0, 10_000), ranges[0]);
+
+        // Localized dense cluster [500..600]: uploads only the touched span [500..600], not the full buffer.
+        var cluster = new List<int>(101);
+        for (int i = 500; i <= 600; i++) cluster.Add(i);
+        Assert.Equal(1, ShaderPreviewRenderer.SceneRenderer.PlanDirtyMdiRanges(cluster, true, 500, 600, stdStride, ranges));
+        Assert.Equal((500, 101), ranges[0]);
+
+        // Unsorted sparse slots must be sorted cleanly before coalescing.
+        var unsorted = new List<int> { 900, 10, 500 };
+        Assert.Equal(3, ShaderPreviewRenderer.SceneRenderer.PlanDirtyMdiRanges(unsorted, false, 10, 900, stdStride, ranges));
+        Assert.Equal((10, 1), ranges[0]);
+        Assert.Equal((500, 1), ranges[1]);
+        Assert.Equal((900, 1), ranges[2]);
+    }
+
+    [Theory]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
+    public void SceneRenderer_D3D12PersistentMdi_StridedAndDenseAnimatedUpdates_CoalesceRangesAndMatchDirectPixels(bool software)
+    {
+        if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
+        {
+            Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
+            return;
+        }
+        Assert.True(D3D12ShaderCompiler.IsAvailable, "DXC (dxc.exe) must be available on Windows.");
+
+        const int width = 128;
+        const int height = 96;
+        const int drawCount = 64;
+        var scene = BuildMultiMaterialFallbackScene(width, height, matCount: 8, submeshCount: 4, drawCount: drawCount, includeExtended: true);
+        var opts = Scene3DShaderRenderOptions.UnifiedDefault with
+        {
+            EnableShadows = false,
+            EnableSkybox = false,
+            EnableFog = false,
+            RequireCpuReadback = true,
+            EnableGpuOcclusionCulling = false
+        };
+
+        Scene3DShaderDraw[] MutateDraws(Scene3DShaderDraw[] source, int stride, float deltaX, float nonUniformYScale)
+        {
+            var next = (Scene3DShaderDraw[])source.Clone();
+            for (int i = 0; i < next.Length; i += stride)
+            {
+                var d = next[i];
+                var m = NumericsMatrix4x4.CreateScale(1f, nonUniformYScale, 1f)
+                    * d.WorldUnity
+                    * NumericsMatrix4x4.CreateTranslation(deltaX, 0.12f * ((i % 3) - 1), 0f);
+                var center = d.WorldCenterUnity + new NumericsVector3(deltaX, 0.12f * ((i % 3) - 1), 0f);
+                next[i] = d with { WorldUnity = m, WorldCenterUnity = center };
+            }
+            return next;
+        }
+
+        byte[] RenderDirect(Scene3DShaderDraw[] draws)
+        {
+            using (PushEnv(("ASSETSTUDIO_D3D12_MDI", "0"), ("ASSETSTUDIO_D3D12_GPU_DRIVEN", "0")))
+            using (var dev = new Device(forceSoftware: software))
+            using (var sr = new ShaderPreviewRenderer.SceneRenderer(dev))
+            {
+                scene.Upload(sr);
+                var frame = sr.Render(draws, scene.View, scene.Proj, scene.Eye, width, height, 0f, CancellationToken.None, opts, null, scene.Near, scene.Far);
+                dev.ValidateMessages();
+                return frame.RgbaPixels.ToArray();
+            }
+        }
+
+        using (PushEnv(("ASSETSTUDIO_D3D12_MDI", "1"), ("ASSETSTUDIO_D3D12_GPU_DRIVEN", "1")))
+        using (var dev = new Device(forceSoftware: software))
+        using (var sr = new ShaderPreviewRenderer.SceneRenderer(dev))
+        {
+            scene.Upload(sr);
+            var initial = sr.Render(scene.Draws, scene.View, scene.Proj, scene.Eye, width, height, 0f, CancellationToken.None, opts, null, scene.Near, scene.Far).RgbaPixels.ToArray();
+
+            // Stride-4 streaming update (16 draws moving with non-uniform scale): must coalesce into <= 2 ranges (std + ext).
+            var stride4Draws = MutateDraws(scene.Draws, stride: 4, deltaX: 0.45f, nonUniformYScale: 1.35f);
+            var stride4Frame = sr.Render(stride4Draws, scene.View, scene.Proj, scene.Eye, width, height, 0.1f, CancellationToken.None, opts, null, scene.Near, scene.Far).RgbaPixels.ToArray();
+            Assert.True(sr.LastFramePersistentSceneHit);
+            Assert.True(sr.LastFramePersistentSceneIncrementalUpdate);
+            Assert.InRange(sr.LastFramePersistentSceneDirtyRanges, 1, 2);
+            var (maeStride4, maxStride4) = ComparePixels(stride4Frame, RenderDirect(stride4Draws));
+            Assert.True(maeStride4 <= 0.5 && maxStride4 <= 8, $"Stride-4 MDI pixel mismatch vs direct: MAE={maeStride4:F4}, max={maxStride4}.");
+            Assert.True(ComparePixels(initial, stride4Frame).MaxDiff > 20, "Animated stride-4 sentinels must visibly move on screen.");
+
+            // Dense 100% update: must upload in <= 2 contiguous ranges (std + ext) with exact parity.
+            var denseDraws = MutateDraws(stride4Draws, stride: 1, deltaX: -0.35f, nonUniformYScale: 0.8f);
+            var denseFrame = sr.Render(denseDraws, scene.View, scene.Proj, scene.Eye, width, height, 0.2f, CancellationToken.None, opts, null, scene.Near, scene.Far).RgbaPixels.ToArray();
+            Assert.True(sr.LastFramePersistentSceneHit);
+            Assert.True(sr.LastFramePersistentSceneIncrementalUpdate);
+            Assert.InRange(sr.LastFramePersistentSceneDirtyRanges, 1, 2);
+            var (maeDense, maxDense) = ComparePixels(denseFrame, RenderDirect(denseDraws));
+            Assert.True(maeDense <= 0.5 && maxDense <= 8, $"Dense MDI pixel mismatch vs direct: MAE={maeDense:F4}, max={maxDense}.");
+
+            // Single-object sparse update: 1 range, <= 464 B uploaded, exact parity.
+            var sparseOneDraws = (Scene3DShaderDraw[])denseDraws.Clone();
+            sparseOneDraws[0] = sparseOneDraws[0] with
+            {
+                WorldUnity = sparseOneDraws[0].WorldUnity * NumericsMatrix4x4.CreateTranslation(0.6f, 0.2f, 0f),
+                WorldCenterUnity = sparseOneDraws[0].WorldCenterUnity + new NumericsVector3(0.6f, 0.2f, 0f)
+            };
+            var sparseOneFrame = sr.Render(sparseOneDraws, scene.View, scene.Proj, scene.Eye, width, height, 0.3f, CancellationToken.None, opts, null, scene.Near, scene.Far).RgbaPixels.ToArray();
+            Assert.True(sr.LastFramePersistentSceneHit);
+            Assert.True(sr.LastFramePersistentSceneIncrementalUpdate);
+            Assert.Equal(1, sr.LastFramePersistentSceneDirtyRanges);
+            Assert.InRange(sr.LastFramePersistentSceneUploadBytes, 1L, 464L);
+            var (maeSparse1, maxSparse1) = ComparePixels(sparseOneFrame, RenderDirect(sparseOneDraws));
+            Assert.True(maeSparse1 <= 0.5 && maxSparse1 <= 8, $"Sparse-1 MDI pixel mismatch vs direct: MAE={maeSparse1:F4}, max={maxSparse1}.");
+            dev.ValidateMessages();
+        }
+    }
+
     private static ShaderPreviewScene BuildPrecompiledInstancedMaterialWithShadowCaster()
     {
         const int maxInst = 128;

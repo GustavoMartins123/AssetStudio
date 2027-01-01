@@ -20,6 +20,7 @@ public sealed class D3D12OptimizationPolicyTests(ITestOutputHelper output)
     private static readonly string[] AllPolicyEnvVars =
     [
         D3D12OptimizationPolicy.EnvStateCache,
+        D3D12OptimizationPolicy.EnvPersistentSrvTables,
         D3D12OptimizationPolicy.EnvPoolDynamic,
         D3D12OptimizationPolicy.EnvTrimUploads,
         D3D12OptimizationPolicy.EnvGpuClear,
@@ -114,8 +115,9 @@ public sealed class D3D12OptimizationPolicyTests(ITestOutputHelper output)
         var hwProfile = CreateProfile(isSoftware: false, gpuUpload: false, tightAlignmentSupported: false);
         var hw = D3D12OptimizationPolicy.Resolve(in hwProfile, static _ => null);
 
-        Assert.Equal(20, hw.Report.Decisions.Count);
+        Assert.Equal(21, hw.Report.Decisions.Count);
         Assert.True(hw.StateCache);
+        Assert.True(hw.PersistentSrvTables);
         Assert.True(hw.DynamicBufferPooling);
         Assert.False(hw.TrimUploadPages);
         Assert.True(hw.GpuUavClear);
@@ -139,6 +141,8 @@ public sealed class D3D12OptimizationPolicyTests(ITestOutputHelper output)
         Assert.False(hw.GpuUploadHeaps);
         Assert.False(hw.TightAlignment);
 
+        Assert.Equal(D3D12OptimizationStatus.Enabled, hw.Report.GetDecision("PersistentSrvTables").Status);
+        Assert.Contains("64", hw.Report.GetDecision("ParallelCommandRecording").Reason, StringComparison.Ordinal);
         Assert.Equal(D3D12OptimizationStatus.Enabled, hw.Report.GetDecision("EnhancedBarriers").Status);
         Assert.Equal(D3D12OptimizationStatus.Enabled, hw.Report.GetDecision("DedicatedCopyQueue").Status);
         Assert.Equal(D3D12OptimizationStatus.Enabled, hw.Report.GetDecision("AsyncComputeQueue").Status);
@@ -177,6 +181,7 @@ public sealed class D3D12OptimizationPolicyTests(ITestOutputHelper output)
         Assert.Equal(D3D12OptimizationStatus.Unavailable, warp.Report.GetDecision("GpuUploadHeaps").Status);
         Assert.Equal(D3D12OptimizationStatus.Unavailable, warp.Report.GetDecision("TightAlignment").Status);
         Assert.True(warp.StateCache);
+        Assert.True(warp.PersistentSrvTables);
         Assert.True(warp.DynamicBufferPooling);
         Assert.True(warp.RootConstantBufferViews);
         Assert.True(warp.MultiDrawIndirect);
@@ -214,6 +219,7 @@ public sealed class D3D12OptimizationPolicyTests(ITestOutputHelper output)
         (string EnvVar, string Name)[] binarySwitches =
         [
             (D3D12OptimizationPolicy.EnvStateCache, "StateCache"),
+            (D3D12OptimizationPolicy.EnvPersistentSrvTables, "PersistentSrvTables"),
             (D3D12OptimizationPolicy.EnvPoolDynamic, "DynamicBufferPooling"),
             (D3D12OptimizationPolicy.EnvTrimUploads, "TrimUploadPages"),
             (D3D12OptimizationPolicy.EnvGpuClear, "GpuUavClear"),
@@ -246,6 +252,11 @@ public sealed class D3D12OptimizationPolicyTests(ITestOutputHelper output)
 
             Assert.Throws<ArgumentException>(() => D3D12OptimizationPolicy.Resolve(in fullHw, k => k == envVar ? "maybe" : null));
         }
+
+        var stateOff = D3D12OptimizationPolicy.Resolve(in fullHw, k => k == D3D12OptimizationPolicy.EnvStateCache ? "0" : null);
+        Assert.False(stateOff.StateCache);
+        Assert.False(stateOff.PersistentSrvTables);
+        Assert.Equal(D3D12OptimizationStatus.DisabledByPolicy, stateOff.Report.GetDecision("PersistentSrvTables").Status);
 
         // Non-binary overrides: HEAP_BYTES, PIPELINE_LIBRARY, PRESENT.
         var heapOff = D3D12OptimizationPolicy.Resolve(in fullHw, k => k == D3D12OptimizationPolicy.EnvHeapBytes ? "0" : null);
@@ -367,8 +378,9 @@ public sealed class D3D12OptimizationPolicyTests(ITestOutputHelper output)
         using (var probe = new Device(forceSoftware: software, frameCount: 2))
         {
             var policy = probe.OptimizationPolicy;
-            Assert.Equal(20, policy.Decisions.Count);
+            Assert.Equal(21, policy.Decisions.Count);
             Assert.Equal(software, policy.IsSoftware);
+            Assert.True(probe.PersistentSrvTablesEnabled);
             Assert.NotEmpty(policy.FormatDiagnosticSummary());
 
             Assert.Equal(!software && probe.Hardware.EnhancedBarriers == true, probe.EnhancedBarriersEnabled);

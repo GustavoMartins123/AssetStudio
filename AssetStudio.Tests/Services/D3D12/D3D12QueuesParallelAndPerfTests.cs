@@ -526,6 +526,50 @@ public sealed class D3D12QueuesParallelAndPerfTests(ITestOutputHelper output)
                 Assert.Equal(6L, snap.AsyncComputeDispatches);
                 Assert.True(snap.CrossQueueFenceWaits >= 3L);
 
+                // Verify DispatchAsyncCompute increments _stateEpoch when resetting buffer CPU states
+                // without submitting DIRECT, so a subsequent same-submission draw hitting PersistentSrvTableCache
+                // still transitions the buffer out of COMMON without skipping barriers or recreating descriptors.
+                const string bufOnlyComputeHlsl = """
+                    StructuredBuffer<float4> _In : register(t0);
+                    RWStructuredBuffer<float4> _Out : register(u0);
+                    [numthreads(1, 1, 1)]
+                    void main(uint3 id : SV_DispatchThreadID) {
+                        _Out[0] = _In[0];
+                    }
+                    """;
+                var bufOnlyPipe = device.CreateComputePipeline(new(SceneRendererBuiltinShaders.CreateComputeKernel("BufOnly", D3D11SourceCompiler.Compile(bufOnlyComputeHlsl, "cs_5_0"), 1, 1, 1)));
+
+                // Draw #1 warms persistent SRV table MRU on current submission.
+                device.ClearBindings();
+                device.ClearColor(target, new(0, 0, 0, 1));
+                device.SetRenderPass(new(target, default, gfxPipe, 0, 0, width, height));
+                device.SetGeometry(vb, ib, 16, PreviewPrimitiveTopology.TriangleList);
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, uavTexB);
+                device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, 1, uavBufB);
+                device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, sampler);
+                device.DrawIndexed(6);
+
+                // Buffer-only async compute flushes the open DIRECT draw, resets uavBufB.State = 0, and advances _stateEpoch.
+                ulong subBeforeAsync = device.LastSubmission;
+                device.BindComputePipeline(bufOnlyPipe);
+                device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 0, uavBufB);
+                device.SetComputeOutput(0, uavBufA);
+                device.DispatchAsync(1, 1, 1);
+                device.WaitForCompute();
+                Assert.Equal(subBeforeAsync + 1UL, device.LastSubmission);
+
+                // Subsequent draw must hit the persistent SRV table with 0 descriptor creations,
+                // re-transition uavBufB out of COMMON cleanly, and pass Debug Layer.
+                long createdBeforeDraw2 = device.DescriptorsCreated;
+                long persistentHitsBeforeDraw2 = device.PersistentSrvTableHits;
+                device.DrawIndexed(6);
+                Assert.Equal(0L, device.DescriptorsCreated - createdBeforeDraw2);
+                Assert.True(device.PersistentSrvTableHits > persistentHitsBeforeDraw2);
+                byte[] afterSameSubPixels = device.ReadPixels(target, width, height, PreviewTextureFormat.Rgba8Unorm);
+                int cOff = ((height / 2) * width + (width / 2)) * 4;
+                Assert.Equal((byte)255, afterSameSubPixels[cOff + 3]);
+                device.DestroyComputePipeline(bufOnlyPipe);
+
                 device.DestroyBuffer(cbScale);
                 device.DestroyBuffer(cbParams);
                 device.DestroyTexture(target);
@@ -711,7 +755,122 @@ public sealed class D3D12QueuesParallelAndPerfTests(ITestOutputHelper output)
         byte[] postCancelPixels = RecordMultiStreamPackets(requestedWorkers: 4);
         Assert.Equal(serialPacketPixels, postCancelPixels);
 
-        output.WriteLine($"D3D12 Parallel Recording (software={software}): passes={device.ParallelRecordPasses}, workerCmdLists={device.ParallelCommandListsSubmitted}");
+        // Deferred per-worker CBV descriptor writes (overflow CBV > 4 KiB -> TableKind.Cbv) + root-arg deduplication.
+        const string overflowCbvPs = """
+            cbuffer SharedTint : register(b0) { float4 _SharedTint; };
+            cbuffer LargePalette : register(b1) { float4 _Palette[300]; };
+            float4 main(float4 pos : SV_Position, float4 col : COLOR) : SV_Target {
+                return col * _SharedTint + _Palette[299] * 0.25;
+            }
+            """;
+        var overflowPipe = device.CreateGraphicsPipeline(new(
+            new(D3D11SourceCompiler.Compile(ColoredStripVs, "vs_5_0"), [], []),
+            new(D3D11SourceCompiler.Compile(overflowCbvPs, "ps_5_0"), [], []),
+            blendState,
+            [new("POSITION", 0, 0, 2, InputSlot: 0), new("COLOR", 0, 0, 4, InputSlot: 1)], 8));
+        var sharedCb = device.CreateBuffer(new byte[256], PreviewBufferKind.Constant, mutable: true);
+        NumericsVector4 sharedTint = new(0.8f, 0.9f, 0.7f, 1f);
+        device.UpdateBuffer(sharedCb, MemoryMarshal.CreateReadOnlySpan(ref sharedTint, 1));
+        var paletteCbs = new GpuBufferHandle[4];
+        for (int p = 0; p < paletteCbs.Length; p++)
+        {
+            byte[] palBytes = new byte[300 * 16];
+            MemoryMarshal.Write(palBytes.AsSpan(299 * 16, 16), new NumericsVector4(0.1f * (p + 1), 0.2f * (p + 1), 0.15f * (p + 1), 0.1f));
+            paletteCbs[p] = device.CreateBuffer(palBytes, PreviewBufferKind.Constant);
+        }
+
+        byte[] RecordOverflowCbvPackets(int requestedWorkers)
+        {
+            device.ClearColor(target, new(0.05f, 0.08f, 0.12f, 1f));
+            device.SetRenderPass(new(target, default, overflowPipe, 0, 0, width, height));
+            device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, sharedCb);
+            device.BeginParallelPacketCapture(drawCount, estimatedViewsPerPacket: 4);
+            var packets = new Device.ParallelDrawPacket[drawCount];
+            Span<GpuVertexStreamBinding> streams = stackalloc GpuVertexStreamBinding[2];
+            for (int i = 0; i < drawCount; i++)
+            {
+                streams[0] = new(posVb, 8);
+                streams[1] = new(colorVbs[i], 16);
+                device.SetVertexStreams(streams, triIb16);
+                device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 1, paletteCbs[i % paletteCbs.Length]);
+                packets[i] = device.CaptureCurrentDrawPacket(indexed: true, count: 3);
+            }
+            device.RecordDrawPacketsParallel(packets, requestedWorkers);
+            return device.ReadPixels(target, width, height, PreviewTextureFormat.Rgba8Unorm);
+        }
+
+        byte[] serialOverflowPixels = RecordOverflowCbvPackets(requestedWorkers: 1);
+        long workerDescsBefore = device.ParallelWorkerDescriptorsCreated;
+        byte[] parallelOverflowPixels = RecordOverflowCbvPackets(requestedWorkers: 4);
+        Assert.Equal(serialOverflowPixels, parallelOverflowPixels);
+        Assert.True(device.ParallelWorkerDescriptorsCreated - workerDescsBefore >= drawCount,
+            $"Expected workers to write >= {drawCount} deferred CBV descriptors in parallel, got {device.ParallelWorkerDescriptorsCreated - workerDescsBefore}.");
+
+        // Verify workerCount <= 1 serial fallback cleanly invalidates compute root/heap state on the same submission.
+        const string syncComputeHlsl = """
+            cbuffer Scale : register(b0) { float4 _Value; };
+            RWStructuredBuffer<float4> _Out : register(u0);
+            [numthreads(1, 1, 1)]
+            void main(uint3 id : SV_DispatchThreadID) {
+                _Out[id.x] = _Value;
+            }
+            """;
+        var syncCsPipe = device.CreateComputePipeline(new(SceneRendererBuiltinShaders.CreateComputeKernel("SyncCs", D3D11SourceCompiler.Compile(syncComputeHlsl, "cs_5_0"), 1, 1, 1)));
+        var syncCsOut = device.CreateComputeBuffer(4, 16);
+        var syncCsCbA = device.CreateBuffer(new byte[256], PreviewBufferKind.Constant, mutable: true);
+        var syncCsCbB = device.CreateBuffer(new byte[256], PreviewBufferKind.Constant, mutable: true);
+        NumericsVector4 valA = new(1f, 2f, 3f, 4f);
+        NumericsVector4 valB = new(5f, 6f, 7f, 8f);
+        device.UpdateBuffer(syncCsCbA, MemoryMarshal.CreateReadOnlySpan(ref valA, 1));
+        device.UpdateBuffer(syncCsCbB, MemoryMarshal.CreateReadOnlySpan(ref valB, 1));
+
+        device.BindComputePipeline(syncCsPipe);
+        device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, 0, syncCsCbA);
+        device.SetComputeOutput(0, syncCsOut);
+        device.Dispatch(1, 1, 1);
+
+        // Interleave workerCount <= 1 RecordDrawPacketsParallel on the SAME submission (calls SetDescriptorHeaps on ActiveCommands).
+        device.ClearColor(target, new(0.05f, 0.08f, 0.12f, 1f));
+        device.SetRenderPass(new(target, default, overflowPipe, 0, 0, width, height));
+        device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+        device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, sharedCb);
+        device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 1, paletteCbs[0]);
+        device.BeginParallelPacketCapture(4, estimatedViewsPerPacket: 4);
+        var smallPkts = new Device.ParallelDrawPacket[4];
+        Span<GpuVertexStreamBinding> sStreams = [new(posVb, 8), new(colorVbs[0], 16)];
+        device.SetVertexStreams(sStreams, triIb16);
+        for (int i = 0; i < 4; i++)
+            smallPkts[i] = device.CaptureCurrentDrawPacket(indexed: true, count: 3);
+        device.RecordDrawPacketsParallel(smallPkts, requestedWorkers: 1);
+
+        // Subsequent compute dispatch on the same submission must rebind compute root signature & tables cleanly.
+        device.BindComputePipeline(syncCsPipe);
+        device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, 0, syncCsCbB);
+        device.SetComputeOutput(0, syncCsOut);
+        device.Dispatch(1, 1, 1);
+        var csOutValues = MemoryMarshal.Cast<byte, NumericsVector4>(device.ReadComputeBuffer(syncCsOut));
+        Assert.Equal(valB, csOutValues[0]);
+
+        // Verify multi-packet parallel capture rejects graphics passes with append/UAV targets.
+        var appendBuf = device.CreateAppendBuffer(4, 16);
+        device.SetRenderPass(new(target, default, multiStreamPipe, 0, 0, width, height, AppendTarget: appendBuf));
+        device.SetVertexStreams(sStreams, triIb16);
+        device.BeginParallelPacketCapture(1, estimatedViewsPerPacket: 2);
+        Assert.Throws<InvalidOperationException>(() => device.CaptureCurrentDrawPacket(indexed: true, count: 3));
+        device.AbortParallelPacketCapture();
+        device.DestroyAppendBuffer(appendBuf);
+
+        device.DestroyBuffer(syncCsCbB);
+        device.DestroyBuffer(syncCsCbA);
+        device.DestroyComputeBuffer(syncCsOut);
+        device.DestroyComputePipeline(syncCsPipe);
+
+        for (int p = 0; p < paletteCbs.Length; p++) device.DestroyBuffer(paletteCbs[p]);
+        device.DestroyBuffer(sharedCb);
+        device.DestroyGraphicsPipeline(overflowPipe);
+
+        output.WriteLine($"D3D12 Parallel Recording (software={software}): passes={device.ParallelRecordPasses}, workerCmdLists={device.ParallelCommandListsSubmitted}, workerDescs={device.ParallelWorkerDescriptorsCreated}");
 
         for (int i = 0; i < drawCount; i++) device.DestroyBuffer(colorVbs[i]);
         device.DestroyBuffer(triIb32);
@@ -1198,6 +1357,306 @@ public sealed class D3D12QueuesParallelAndPerfTests(ITestOutputHelper output)
         CheckElem(expected.M42, actual.M42, tol);
         CheckElem(expected.M43, actual.M43, tol);
         CheckElem(expected.M44, actual.M44, tol);
+    }
+
+    [Theory]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
+    public void Scene3DOpaquePass_ParallelRecordingMatchesSerialExactlyPreservesSingleSubmitProfilerAndBypassesIneligiblePasses(bool software)
+    {
+        if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
+        {
+            Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
+            return;
+        }
+
+        const int width = 128;
+        const int height = 96;
+        const int drawCount = 80;
+        const int matVariants = 16;
+
+        byte[] serialPixels;
+        using (PushEnv(("ASSETSTUDIO_D3D12_PARALLEL_RECORD", "0"), ("ASSETSTUDIO_D3D12_PIPELINE_LIBRARY", "0")))
+        using (var route = GraphicsRouting.Push(new GraphicsRoute(ShaderPreviewBackendKind.Direct3D12, ShaderTranslationPolicy.Compatibility, RequestedBackend: ShaderPreviewBackendKind.Direct3D12)))
+        using (var serialDevice = new Device(forceSoftware: software, frameCount: 2))
+        using (var serialRenderer = new ShaderPreviewRenderer.SceneRenderer(serialDevice))
+        {
+            SetupHeterogeneousRealOpaqueScene(serialRenderer, drawCount, matVariants, out var draws, out var view, out var proj, out var eye);
+            var opts = Scene3DShaderRenderOptions.UnifiedDefault with
+            {
+                EnableShadows = false,
+                EnableSkybox = false,
+                EnableFog = false,
+                EnableGpuOcclusionCulling = false,
+                RequireCpuReadback = true,
+                ReuseReadbackBuffer = true,
+                MeasureGpuTime = false
+            };
+            serialRenderer.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, opts, null, 0.2f, 120f, drawListRevision: 1);
+            serialPixels = serialRenderer.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, opts, null, 0.2f, 120f, drawListRevision: 1).RgbaPixels.AsSpan().ToArray();
+            Assert.Equal(0L, serialDevice.ParallelRecordPasses);
+            Assert.Equal(0L, serialDevice.ParallelDrawPacketsRecorded);
+            serialDevice.ValidateMessages();
+        }
+
+        using (PushEnv(("ASSETSTUDIO_D3D12_PARALLEL_RECORD", "1"), ("ASSETSTUDIO_D3D12_PIPELINE_LIBRARY", "0")))
+        using (var route = GraphicsRouting.Push(new GraphicsRoute(ShaderPreviewBackendKind.Direct3D12, ShaderTranslationPolicy.Compatibility, RequestedBackend: ShaderPreviewBackendKind.Direct3D12)))
+        using (var parallelDevice = new Device(forceSoftware: software, frameCount: 2))
+        using (var parallelRenderer = new ShaderPreviewRenderer.SceneRenderer(parallelDevice))
+        {
+            parallelRenderer.SetRetainCompletedGpuSamples(true);
+            SetupHeterogeneousRealOpaqueScene(parallelRenderer, drawCount, matVariants, out var draws, out var view, out var proj, out var eye);
+
+            var timedOpts = Scene3DShaderRenderOptions.UnifiedDefault with
+            {
+                EnableShadows = false,
+                EnableSkybox = false,
+                EnableFog = false,
+                EnableGpuOcclusionCulling = false,
+                RequireCpuReadback = true,
+                ReuseReadbackBuffer = true,
+                MeasureGpuTime = true
+            };
+
+            // Warmup frame 0 (builds persistent SRV tables & PSOs)
+            parallelRenderer.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, timedOpts, null, 0.2f, 120f, drawListRevision: 1);
+            Assert.True(parallelDevice.ParallelRecordPasses >= 1L, "Expected Scene3D heterogeneous opaque pass to activate parallel recording.");
+            Assert.True(parallelDevice.ParallelDrawPacketsRecorded >= drawCount);
+            Assert.True(parallelDevice.LastParallelActiveWorkers >= 2);
+
+            // Steady-state frames 1 & 2: verify SINGLE submit per frame, exact DirectFrameProfiler timestamps, pixel-exact parity, and ~0 steady-state SRV creation.
+            ulong submissionBefore = parallelDevice.LastSubmission;
+            long createdBeforeSteady = parallelDevice.DescriptorsCreated;
+            long passesBeforeSteady = parallelDevice.ParallelRecordPasses;
+            long packetsBeforeSteady = parallelDevice.ParallelDrawPacketsRecorded;
+
+            var frame1 = parallelRenderer.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, timedOpts, null, 0.2f, 120f, drawListRevision: 1);
+            ulong submissionAfter1 = parallelDevice.LastSubmission;
+            Assert.Equal(submissionBefore + 1UL, submissionAfter1);
+
+            var frame2 = parallelRenderer.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, timedOpts, null, 0.2f, 120f, drawListRevision: 1);
+            ulong submissionAfter2 = parallelDevice.LastSubmission;
+            Assert.Equal(submissionAfter1 + 1UL, submissionAfter2);
+
+            Assert.Equal(passesBeforeSteady + 2L, parallelDevice.ParallelRecordPasses);
+            Assert.Equal(packetsBeforeSteady + drawCount * 2L, parallelDevice.ParallelDrawPacketsRecorded);
+            Assert.Equal(0L, parallelDevice.DescriptorsCreated - createdBeforeSteady);
+
+            byte[] parallelPixels = frame2.RgbaPixels.AsSpan().ToArray();
+            Assert.Equal(serialPixels, parallelPixels);
+
+            var gpuSamples = new List<GpuFrameMetrics>();
+            parallelRenderer.DrainCompletedGpuSamples(gpuSamples, waitPending: true);
+            Assert.True(gpuSamples.Count >= 3, $"Expected >= 3 completed GPU timing samples, got {gpuSamples.Count}.");
+            for (int i = 0; i < gpuSamples.Count; i++)
+            {
+                Assert.True(gpuSamples[i].HasFreshTimestamps);
+                Assert.True(double.IsFinite(gpuSamples[i].DrawMilliseconds) && gpuSamples[i].DrawMilliseconds >= 0.0);
+                if (i > 0)
+                    Assert.Equal(gpuSamples[i - 1].SourceSubmission + 1UL, gpuSamples[i].SourceSubmission);
+            }
+
+            // Below threshold (< 64 draws): must bypass parallel recording cleanly.
+            var smallDraws = draws[..32];
+            long passesBeforeSmall = parallelDevice.ParallelRecordPasses;
+            parallelRenderer.Render(smallDraws, view, proj, eye, width, height, 0f, CancellationToken.None, timedOpts, null, 0.2f, 120f, drawListRevision: 2);
+            Assert.Equal(passesBeforeSmall, parallelDevice.ParallelRecordPasses);
+
+            // Ineligible pass (stencil / depth-equal): must bypass parallel recording cleanly.
+            SetupHeterogeneousRealOpaqueScene(parallelRenderer, drawCount, 4, out var depthEqualDraws, out _, out _, out _,
+                materialKeyOffset: 500, meshKeyOffset: 500, depthEqual: true);
+            long passesBeforeDepthEqual = parallelDevice.ParallelRecordPasses;
+            parallelRenderer.Render(depthEqualDraws, view, proj, eye, width, height, 0f, CancellationToken.None, timedOpts, null, 0.2f, 120f, drawListRevision: 3);
+            Assert.Equal(passesBeforeDepthEqual, parallelDevice.ParallelRecordPasses);
+
+            // Cancellation safety: pre-cancelled token aborts cleanly and subsequent render matches serial pixels identically.
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            Assert.Throws<OperationCanceledException>(() =>
+                parallelRenderer.Render(draws, view, proj, eye, width, height, 0f, cts.Token, timedOpts, null, 0.2f, 120f, drawListRevision: 4));
+
+            var postCancelFrame = parallelRenderer.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, timedOpts, null, 0.2f, 120f, drawListRevision: 4);
+            Assert.Equal(serialPixels, postCancelFrame.RgbaPixels.AsSpan().ToArray());
+
+            // Tight transient view slice budget: splits run into parallel sub-chunk + serial tail with zero dropped draws and pixel-exact parity.
+            try
+            {
+                parallelDevice.TestMaxTransientViewsPerParallelBatchOverride = 260;
+                long passesBeforeSplit = parallelDevice.ParallelRecordPasses;
+                var splitFrame = parallelRenderer.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, timedOpts, null, 0.2f, 120f, drawListRevision: 5);
+                Assert.Equal(passesBeforeSplit + 1L, parallelDevice.ParallelRecordPasses);
+                Assert.Equal(drawCount, parallelRenderer.LastFrameDrawCallCount);
+                Assert.Equal(serialPixels, splitFrame.RgbaPixels.AsSpan().ToArray());
+
+                // Ultra-tight budget below a single 64-draw batch: falls back cleanly to serial with zero exceptions and zero dropped draws.
+                parallelDevice.TestMaxTransientViewsPerParallelBatchOverride = 20;
+                long passesBeforeTightFallback = parallelDevice.ParallelRecordPasses;
+                var tightFrame = parallelRenderer.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, timedOpts, null, 0.2f, 120f, drawListRevision: 6);
+                Assert.Equal(passesBeforeTightFallback, parallelDevice.ParallelRecordPasses);
+                Assert.Equal(drawCount, parallelRenderer.LastFrameDrawCallCount);
+                Assert.Equal(serialPixels, tightFrame.RgbaPixels.AsSpan().ToArray());
+            }
+            finally
+            {
+                parallelDevice.TestMaxTransientViewsPerParallelBatchOverride = null;
+            }
+
+            output.WriteLine($"D3D12 Scene3D Parallel Opaque (software={software}): passes={parallelDevice.ParallelRecordPasses}, packets={parallelDevice.ParallelDrawPacketsRecorded}, lists={parallelDevice.ParallelCommandListsSubmitted}, workers={parallelDevice.LastParallelActiveWorkers}, capMs={parallelDevice.ParallelCaptureMilliseconds:F3}, recMs={parallelDevice.ParallelRecordMilliseconds:F3}, joinMs={parallelDevice.ParallelJoinMilliseconds:F3}");
+            parallelDevice.ValidateMessages();
+        }
+    }
+
+    private static void SetupHeterogeneousRealOpaqueScene(
+        ShaderPreviewRenderer.SceneRenderer renderer,
+        int drawCount,
+        int matVariants,
+        out Scene3DShaderDraw[] draws,
+        out NumericsMatrix4x4 view,
+        out NumericsMatrix4x4 proj,
+        out NumericsVector3 eye,
+        int materialKeyOffset = 1,
+        int meshKeyOffset = 1,
+        bool depthEqual = false)
+    {
+        const string vsHlsl = """
+            cbuffer UnityPerDraw : register(b0) {
+                row_major float4x4 unity_ObjectToWorld;
+                row_major float4x4 unity_WorldToObject;
+            };
+            cbuffer UnityPerFrame : register(b1) {
+                row_major float4x4 unity_MatrixVP;
+            };
+            struct VsIn { float3 pos : POSITION; float2 uv : TEXCOORD0; };
+            struct VsOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+            VsOut main(VsIn input) {
+                VsOut o;
+                float4 worldPos = mul(float4(input.pos, 1.0), unity_ObjectToWorld);
+                o.pos = mul(worldPos, unity_MatrixVP);
+                o.uv = input.uv;
+                return o;
+            }
+            """;
+
+        const string psHlsl = """
+            Texture2D<float4> _MainTex : register(t0);
+            SamplerState sampler_MainTex : register(s0);
+            cbuffer MaterialTint : register(b0) { float4 _Color; };
+            float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+                return _MainTex.Sample(sampler_MainTex, uv) * _Color;
+            }
+            """;
+
+        byte[] vsBytes = D3D11SourceCompiler.Compile(vsHlsl, "vs_5_0");
+        byte[] psBytes = D3D11SourceCompiler.Compile(psHlsl, "ps_5_0");
+        var state = new ShaderPreviewState
+        {
+            Cull = ShaderPreviewCull.Off,
+            ZTest = depthEqual ? ShaderPreviewDepth.Equal : ShaderPreviewDepth.LEqual,
+            ZWrite = !depthEqual,
+            Blend = false
+        };
+
+        var vsBuffers = new[]
+        {
+            new ShaderPreviewBuffer("UnityPerDraw", 0, 128,
+                [
+                    new ShaderPreviewParameter("unity_ObjectToWorld", Type: 0, Rows: 4, Columns: 4, IsMatrix: true, ArraySize: 1, Offset: 0),
+                    new ShaderPreviewParameter("unity_WorldToObject", Type: 0, Rows: 4, Columns: 4, IsMatrix: true, ArraySize: 1, Offset: 64)
+                ]),
+            new ShaderPreviewBuffer("UnityPerFrame", 1, 64,
+                [new ShaderPreviewParameter("unity_MatrixVP", Type: 0, Rows: 4, Columns: 4, IsMatrix: true, ArraySize: 1, Offset: 0)])
+        };
+        var psBuffers = new[]
+        {
+            new ShaderPreviewBuffer("MaterialTint", 0, 16,
+                [new ShaderPreviewParameter("_Color", Type: 0, Rows: 1, Columns: 4, IsMatrix: false, ArraySize: 1, Offset: 0)])
+        };
+        var psTextures = new[] { new ShaderPreviewTextureBinding("_MainTex", 0, 0, ShaderPreviewTextureDimension.Texture2D) };
+
+        for (int m = 0; m < matVariants; m++)
+        {
+            byte[] texPx = BuildCheckerRgba(8, 8, seed: m + 5 + materialKeyOffset);
+            var tex = new ShaderPreviewTexture(8, 8, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, texPx, Filter: 1, Wrap: 0, Anisotropy: 1, MipBias: 0f, Srgb: false);
+            var pass = new LegacyShaderPreviewPass(
+                $"HeteroOpaque_{materialKeyOffset + m}", "Main", "Always", [], state,
+                new ShaderPreviewStage(vsBytes, vsBuffers, []),
+                new ShaderPreviewStage(psBytes, psBuffers, psTextures));
+            var drawOp = new ShaderPreviewDraw(pass, new ShaderPreviewLight(NumericsVector3.UnitY, NumericsVector3.One));
+            var values = new Dictionary<string, NumericsVector4>(StringComparer.Ordinal)
+            {
+                ["_Color"] = new NumericsVector4(0.35f + (m % 4) * 0.2f, 0.9f - (m % 5) * 0.14f, 0.3f + ((m * 3) % 7) * 0.1f, 1f)
+            };
+            var textures = new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal)
+            {
+                ["_MainTex"] = tex
+            };
+            var scene = new ShaderPreviewScene(
+                ShaderName: $"HeteroOpaque_{materialKeyOffset + m}",
+                Geometry: ShaderPreviewGeometry.Plane,
+                IsAnimated: false,
+                Operations: [drawOp],
+                AmbientLinear: NumericsVector3.Zero,
+                Lights: [drawOp.Light],
+                Values: values,
+                Textures: textures,
+                UnusedMaterialKeywords: [],
+                LightingPass: BuiltInLightingPass.None,
+                ImageEffect: null,
+                CameraTextures: new HashSet<string>(StringComparer.Ordinal))
+            {
+                PipelineKind = RenderPipelineKind.BuiltIn,
+                PipelineProvider = BuiltInRenderPipelineProvider.Instance,
+                LinearColorSpace = true
+            };
+            renderer.AddMaterial(materialKeyOffset + m, scene);
+        }
+
+        // Distinct individual non-shared meshes so heterogeneous draws cannot collapse into instanced/MDI runs.
+        for (int i = 0; i < drawCount; i++)
+        {
+            float half = 0.35f + (i % 4) * 0.04f;
+            var verts = new ShaderPreviewRenderer.Vertex[]
+            {
+                new(new(-half, -half, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), NumericsVector4.One, new(0f, 1f, 0f, 0f)),
+                new(new(-half,  half, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), NumericsVector4.One, new(0f, 0f, 0f, 0f)),
+                new(new( half,  half, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), NumericsVector4.One, new(1f, 0f, 0f, 0f)),
+                new(new( half, -half, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), NumericsVector4.One, new(1f, 1f, 0f, 0f))
+            };
+            renderer.AddMesh(meshKeyOffset + i, verts, [0u, 1u, 2u, 0u, 2u, 3u]);
+        }
+
+        draws = new Scene3DShaderDraw[drawCount];
+        for (int i = 0; i < drawCount; i++)
+        {
+            int gx = i % 10;
+            int gy = i / 10;
+            float wx = (gx - 4.5f) * 0.85f;
+            float wy = (gy - 3.5f) * 0.85f;
+            float wz = -2.0f - (i % 5) * 0.6f;
+            draws[i] = new Scene3DShaderDraw(
+                ItemIndex: i,
+                MaterialKey: materialKeyOffset + (i % matVariants),
+                MeshKey: meshKeyOffset + i,
+                WorldUnity: NumericsMatrix4x4.CreateTranslation(wx, wy, wz),
+                ViewDepth: 12f - wz,
+                IsFallbackPbr: false,
+                CastShadows: 0,
+                ReceiveShadows: 0,
+                WorldCenterUnity: new NumericsVector3(wx, wy, wz),
+                WorldBoundsExtentUnity: new NumericsVector3(0.5f, 0.5f, 0.1f));
+        }
+
+        var cam = new FreeFlyCameraState
+        {
+            Position = new NumericsVector3(0f, 0f, 12f),
+            PitchRadians = 0f,
+            YawRadians = MathF.PI,
+            NearPlane = 0.2f,
+            FarPlane = 120f
+        };
+        (view, proj, eye) = ShaderPreviewRenderer.ConvertSceneCamera(
+            cam.ComputeViewMatrix(),
+            cam.ComputeProjectionMatrix(128f / 96f),
+            cam.Position);
     }
 
     private static void AssertVector3Close(in NumericsVector3 expected, in NumericsVector3 actual, float tol)

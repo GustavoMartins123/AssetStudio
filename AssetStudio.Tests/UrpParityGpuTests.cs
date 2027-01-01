@@ -11,6 +11,7 @@ using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Scene3D;
+using AssetStudio.Avalonia.Services.VisualComparison;
 using AssetStudio.Models;
 using Xunit;
 using Xunit.Abstractions;
@@ -26,33 +27,67 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
 
-    private static readonly Lazy<bool> D3D11Supported = new(D3D11PreviewDevice.IsSupportedOnCurrentHost);
     private static readonly Scene3DCameraGrading AllLayersGrading = new(uint.MaxValue, null);
 
-    private bool IsD3D11Available()
+    public static TheoryData<ShaderPreviewBackendKind> LiveGpuBackends()
     {
-        if (D3D11Supported.Value)
+        var data = new TheoryData<ShaderPreviewBackendKind>();
+        if (OperatingSystem.IsWindows())
         {
-            return true;
+            data.Add(ShaderPreviewBackendKind.Direct3D11);
+            data.Add(ShaderPreviewBackendKind.Direct3D12);
         }
-        _output.WriteLine("Skipping live Direct3D 11 GPU test: hardware D3D11 device is unavailable.");
-        return false;
+        else
+        {
+            data.Add(ShaderPreviewBackendKind.Vulkan);
+        }
+        return data;
     }
 
-    // -------------------------------------------------------------------------
-    // 1. Shared GPU PostFX for URP: Additive Bloom + Clamp, Vignette,
-    //    ColorFilter, HueShift, Exposure, WhiteBalance, LiftGammaGain, SMH,
-    //    and Tonemapping (None / Neutral / ACES)
-    // -------------------------------------------------------------------------
-
-    [Fact]
-    public void UrpVolumePostFx_AdditiveBloomAndClamp_ProducesBrighterGlowAndClampsFirefly()
+    public static TheoryData<ShaderPreviewBackendKind, bool> TonemappingBackendAndHdrModes()
     {
-        if (!IsD3D11Available())
+        var data = new TheoryData<ShaderPreviewBackendKind, bool>();
+        foreach (var backend in LiveGpuBackends())
         {
-            return;
+            data.Add(backend, true);
+            data.Add(backend, false);
         }
+        return data;
+    }
 
+    private ShaderPreviewRenderer.SceneRenderer CreateUrpSceneRenderer(ShaderPreviewBackendKind backend, out long adapterLuid)
+    {
+        GraphicsTestProfile.AssertBackendAvailable(backend);
+        var device = GraphicsTestProfile.CreateDevice(backend);
+        try
+        {
+            adapterLuid = GraphicsTestProfile.VerifyDeviceIdentity(device, backend);
+            _output.WriteLine($"[{backend}] device='{device.BackendName}', software={device.Capabilities.IsSoftwareRenderer}, adapterLuid={adapterLuid}");
+            return new ShaderPreviewRenderer.SceneRenderer(device);
+        }
+        catch
+        {
+            device.Dispose();
+            throw;
+        }
+    }
+
+    private static void AssertValidReadback(Scene3DShaderFrame frame, int expectedWidth, int expectedHeight, int minDraws = 1)
+    {
+        Assert.Equal(expectedWidth, frame.Width);
+        Assert.Equal(expectedHeight, frame.Height);
+        Assert.Equal(expectedWidth * expectedHeight * 4, frame.RgbaPixels.Length);
+        Assert.True(frame.RenderedItemIndices.Count >= minDraws,
+            $"Expected at least {minDraws} rendered draw(s), got {frame.RenderedItemIndices.Count}.");
+    }
+
+    // Shared GPU PostFX for URP: Additive Bloom + Clamp, Vignette, ColorFilter, HueShift, Exposure,
+    // WhiteBalance, LiftGammaGain, SMH, and Tonemapping (None / Neutral / ACES).
+
+    [Theory]
+    [MemberData(nameof(LiveGpuBackends))]
+    public void UrpVolumePostFx_AdditiveBloomAndClamp_ProducesBrighterGlowAndClampsFirefly(ShaderPreviewBackendKind backend)
+    {
         const int size = 128;
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4f);
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
@@ -60,7 +95,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         var darkBgMat = BuildUrpUnlitColorMaterial("Synthetic/UrpDarkBg", new NumericsVector4(0.02f, 0.02f, 0.02f, 1f));
         var brightQuadMat = BuildUrpUnlitColorMaterial("Synthetic/UrpBrightEmitter", new NumericsVector4(14f, 14f, 14f, 1f));
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = CreateUrpSceneRenderer(backend, out _);
         renderer.AddMaterial(1, darkBgMat);
         renderer.AddMaterial(2, brightQuadMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
@@ -142,20 +177,16 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             $"Expected URP additive bloom at intensity=1.5 to exceed HDRP energy-conserving bloom clamped at 1.0: urp={haloUrpHigh}, hdrp={haloHdrpHigh}.");
     }
 
-    [Fact]
-    public void UrpVolumePostFx_VignetteColorFilterHueShiftAndExposure_ProduceExpectedPixelChanges()
+    [Theory]
+    [MemberData(nameof(LiveGpuBackends))]
+    public void UrpVolumePostFx_VignetteColorFilterHueShiftAndExposure_ProduceExpectedPixelChanges(ShaderPreviewBackendKind backend)
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int size = 96;
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4f);
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
 
         var redMat = BuildUrpUnlitColorMaterial("Synthetic/UrpRedSurface", new NumericsVector4(0.65f, 0.14f, 0.12f, 1f));
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = CreateUrpSceneRenderer(backend, out _);
         renderer.AddMaterial(1, redMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -222,14 +253,10 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             $"Expected PostExposure +/-1.5 to brighten/darken: down={expDownCenter}, base={baseCenter}, up={expUpCenter}.");
     }
 
-    [Fact]
-    public void UrpVolumePostFx_WhiteBalanceLiftGammaGainAndSmh_IdentityIsNoOpAndOverridesShiftPixels()
+    [Theory]
+    [MemberData(nameof(LiveGpuBackends))]
+    public void UrpVolumePostFx_WhiteBalanceLiftGammaGainAndSmh_IdentityIsNoOpAndOverridesShiftPixels(ShaderPreviewBackendKind backend)
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int size = 96;
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4f);
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
@@ -238,7 +265,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         var midMat = BuildUrpUnlitColorMaterial("Synthetic/BandMid", new NumericsVector4(0.32f, 0.32f, 0.32f, 1f));
         var highMat = BuildUrpUnlitColorMaterial("Synthetic/BandHigh", new NumericsVector4(0.85f, 0.85f, 0.85f, 1f));
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = CreateUrpSceneRenderer(backend, out _);
         renderer.AddMaterial(1, shadowMat);
         renderer.AddMaterial(2, midMat);
         renderer.AddMaterial(3, highMat);
@@ -348,21 +375,15 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void UrpVolumePostFx_TonemappingModes_NoneNeutralAcesDifferOnHdrHighlights(bool hdrGrading)
+    [MemberData(nameof(TonemappingBackendAndHdrModes))]
+    public void UrpVolumePostFx_TonemappingModes_NoneNeutralAcesDifferOnHdrHighlights(ShaderPreviewBackendKind backend, bool hdrGrading)
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int size = 64;
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4f);
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
 
         var hdrMat = BuildUrpUnlitColorMaterial("Synthetic/HdrHighlight", new NumericsVector4(5.0f, 1.1f, 0.15f, 1f));
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = CreateUrpSceneRenderer(backend, out _);
         renderer.AddMaterial(1, hdrMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
         Scene3DShaderDraw[] draws = [new(0, 1, 1, NumericsMatrix4x4.CreateScale(4f, 4f, 1f), 4.0f)];
@@ -394,18 +415,12 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         Assert.NotEqual(pxNeutral, pxAces);
     }
 
-    // -------------------------------------------------------------------------
-    // 2. URP DBuffer MRT3 + ForwardEmissive Decals (with Hi-Z Occlusion check)
-    // -------------------------------------------------------------------------
+    // URP DBuffer MRT3 + ForwardEmissive Decals (with Hi-Z Occlusion check).
 
-    [Fact]
-    public void UrpDBufferDecal_Mrt3AndForwardEmissive_ModifyReceiverAndSurviveHiZOcclusion()
+    [Theory]
+    [MemberData(nameof(LiveGpuBackends))]
+    public void UrpDBufferDecal_Mrt3AndForwardEmissive_ModifyReceiverAndSurviveHiZOcclusion(ShaderPreviewBackendKind backend)
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int size = 128;
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4f);
         var urpSettings = new Scene3DUrpRendererSettings(
@@ -441,7 +456,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             emissiveAdd: new NumericsVector4(0.0f, 0.70f, 0.0f, 1.0f),      // additive green emissive
             urpSettings);
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = CreateUrpSceneRenderer(backend, out _);
         renderer.AddMaterial(1, receiverMat);
         renderer.AddMaterial(2, projectorMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
@@ -493,19 +508,13 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         Assert.Equal(decalCenter, decalCenterHiZ);
     }
 
-    // -------------------------------------------------------------------------
-    // 3. URP Screen-Space Decals: _CameraDepthTexture + _CameraNormalsTexture +
-    //    Squared Angle Fade + _RenderingLayersTexture / _DecalLayerMaskFromDecal
-    // -------------------------------------------------------------------------
+    // URP Screen-Space Decals: _CameraDepthTexture + _CameraNormalsTexture +
+    // Squared Angle Fade + _RenderingLayersTexture / _DecalLayerMaskFromDecal.
 
-    [Fact]
-    public void UrpScreenSpaceDecal_DepthNormalsAngleFadeAndLayerMask_ProjectAndGateCorrectly()
+    [Theory]
+    [MemberData(nameof(LiveGpuBackends))]
+    public void UrpScreenSpaceDecal_DepthNormalsAngleFadeAndLayerMask_ProjectAndGateCorrectly(ShaderPreviewBackendKind backend)
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int size = 128;
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4.5f);
         var urpSettings = new Scene3DUrpRendererSettings(
@@ -546,7 +555,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             decalColor: new NumericsVector4(0.95f, 0.05f, 0.90f, 1.0f),
             urpSettings);
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = CreateUrpSceneRenderer(backend, out _);
         renderer.AddMaterial(1, frontReceiverMat);
         renderer.AddMaterial(2, tiltedReceiverMat);
         renderer.AddMaterial(3, screenSpaceDecalMat);
@@ -598,18 +607,12 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             $"Expected DecalLayers mask to reject layer-2 quad, got {pxFrontLayer2}.");
     }
 
-    // -------------------------------------------------------------------------
-    // 4. URP SSAO: _ScreenSpaceOcclusionTexture concave corner darkening vs white 1.0
-    // -------------------------------------------------------------------------
+    // URP SSAO: _ScreenSpaceOcclusionTexture concave corner darkening vs white 1.0.
 
-    [Fact]
-    public void UrpSsao_ConcaveCorner_DarkensCreaseWhenEnabledAndReturnsWhiteWhenDisabled()
+    [Theory]
+    [MemberData(nameof(LiveGpuBackends))]
+    public void UrpSsao_ConcaveCorner_DarkensCreaseWhenEnabledAndReturnsWhiteWhenDisabled(ShaderPreviewBackendKind backend)
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int size = 128;
         var camPosRh = new NumericsVector3(1.6f, 0f, 4.0f);
         var viewRh = NumericsMatrix4x4.CreateLookAt(camPosRh, new NumericsVector3(0.4f, 0f, 0f), NumericsVector3.UnitY);
@@ -627,7 +630,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         var settingsOff = settingsOn with { SsaoEnabled = false, SsaoIntensity = 0f };
 
         var ssaoDisplayMat = BuildUrpSsaoDisplayMaterial(settingsOn);
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = CreateUrpSceneRenderer(backend, out _);
         renderer.AddMaterial(1, ssaoDisplayMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -685,18 +688,12 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             $"Expected SSAO to darken concave corner crease: onCrease={onCrease}, onOpen={onOpen}, offCrease={offCrease}.");
     }
 
-    // -------------------------------------------------------------------------
-    // 5. URP Forward+ Clustering & ProbeAtlas Zero-BlendDistance NaN Fix
-    // -------------------------------------------------------------------------
+    // URP Forward+ Clustering & ProbeAtlas Zero-BlendDistance NaN guard.
 
-    [Fact]
-    public void UrpForwardPlus_ZeroBlendDistanceProbeAtlas_ProducesZeroNaNAndClustersLightsAndProbes()
+    [Theory]
+    [MemberData(nameof(LiveGpuBackends))]
+    public void UrpForwardPlus_ZeroBlendDistanceProbeAtlas_ProducesZeroNaNAndClustersLightsAndProbes(ShaderPreviewBackendKind backend)
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int size = 96;
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4f);
         var urpSettings = new Scene3DUrpRendererSettings(
@@ -714,7 +711,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
 
         var fpMat = BuildUrpForwardPlusProbeAndLightTestMaterial(urpSettings);
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = CreateUrpSceneRenderer(backend, out _);
         renderer.AddMaterial(1, fpMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -782,18 +779,12 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             $"Expected Forward+ clustered green additional light contribution: got {centerPx}.");
     }
 
-    // -------------------------------------------------------------------------
-    // 6. URP Forward Dual-Probe Blending (unity_SpecCube0 + unity_SpecCube1)
-    // -------------------------------------------------------------------------
+    // URP Forward Dual-Probe Blending (unity_SpecCube0 + unity_SpecCube1).
 
-    [Fact]
-    public void UrpForwardDualProbeBlending_SpecCube0AndSpecCube1_SmoothlyBlendsOverlap()
+    [Theory]
+    [MemberData(nameof(LiveGpuBackends))]
+    public void UrpForwardDualProbeBlending_SpecCube0AndSpecCube1_SmoothlyBlendsOverlap(ShaderPreviewBackendKind backend)
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int size = 128;
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 6.5f);
         var urpSettings = new Scene3DUrpRendererSettings(
@@ -811,7 +802,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
 
         var dualProbeMat = BuildUrpDualSpecCubeMaterial(urpSettings);
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = CreateUrpSceneRenderer(backend, out _);
         renderer.AddMaterial(1, dualProbeMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
@@ -883,23 +874,17 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             $"Expected overlap center quad to smoothly blend SpecCube0 + SpecCube1 into purple: {pxMid}.");
     }
 
-    // -------------------------------------------------------------------------
-    // 7. Zero Regression: HDRP, Built-in, and Fallback PBR Paths
-    // -------------------------------------------------------------------------
+    // Zero regression checks for HDRP, Built-in, and Fallback PBR paths.
 
-    [Fact]
-    public void HdrpBuiltinAndFallbackPbr_ZeroRegression_RenderCleanly()
+    [Theory]
+    [MemberData(nameof(LiveGpuBackends))]
+    public void HdrpBuiltinAndFallbackPbr_ZeroRegression_RenderCleanly(ShaderPreviewBackendKind backend)
     {
-        if (!IsD3D11Available())
-        {
-            return;
-        }
-
         const int size = 64;
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4f);
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = CreateUrpSceneRenderer(backend, out _);
         AddUnitQuadMesh(renderer, meshKey: 1);
 
         // Built-in unlit material (no Volumes -> ExecuteGpuAcesTonemapAndPresent untouched)
@@ -992,9 +977,250 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         Assert.Same(populatedHeightFog, hf4);
     }
 
-    // -------------------------------------------------------------------------
-    // Synthetic URP Materials & Scene Builders
-    // -------------------------------------------------------------------------
+    [Theory]
+    [MemberData(nameof(LiveGpuBackends))]
+    public void UrpAdditionalLights_StaticLightsSkipReUpload_AndDepthNormalsUsesCbRingSlices(ShaderPreviewBackendKind backend)
+    {
+        const int size = 96;
+        var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4f);
+        var urpSettings = new Scene3DUrpRendererSettings(
+            RenderingMode: 2, // Forward+
+            DecalTechnique: 0, DBufferSurfaceData: 0,
+            DecalLayers: false, DecalNormalBlend: 0, DecalMaxDrawDistance: 100f,
+            SsaoEnabled: true, SsaoIntensity: 1.5f, SsaoRadius: 0.5f, SsaoDirectLightingStrength: 0f,
+            ReflectionProbeBlending: true, ReflectionProbeBoxProjection: true, ReflectionProbeAtlas: true);
+
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal,
+            UrpSettings = urpSettings
+        };
+
+        var ssaoMat = BuildUrpSsaoDisplayMaterial(urpSettings);
+        var fpMat = BuildUrpForwardPlusProbeAndLightTestMaterial(urpSettings);
+
+        using var renderer = CreateUrpSceneRenderer(backend, out _);
+        renderer.AddMaterial(1, ssaoMat);
+        renderer.AddMaterial(2, fpMat);
+        AddUnitQuadMesh(renderer, meshKey: 1);
+
+        var redCube = CreateSolidCubemapRgba8(180, 40, 40, 255);
+        renderer.SetReflectionProbes(
+        [
+            new Scene3DReflectionProbeGpuEntry(
+                WorldPositionUnity: NumericsVector3.Zero,
+                BoxMinUnity: new NumericsVector3(-5f, -5f, -5f),
+                BoxMaxUnity: new NumericsVector3(5f, 5f, 5f),
+                Intensity: 1f, BlendDistance: 0.5f, BoxProjection: true, Importance: 1, IsHdr: false,
+                Cubemap: redCube, SourceFormat: TextureFormat.RGBA32)
+        ]);
+
+        List<Scene3DLightInfo> MakeLights(NumericsVector3 pointColor)
+        {
+            var list = new List<Scene3DLightInfo>
+            {
+                new("Sun", LightType.Directional, new NumericsVector3(0f, 0f, -1f), NumericsVector3.One, 0.5f, 0f, true),
+                new("Point0", LightType.Point, new NumericsVector3(0.5f, 0f, 0.5f), pointColor, 2.5f, 4f, true)
+            };
+            for (int i = 0; i < 8; i++)
+            {
+                list.Add(new Scene3DLightInfo(
+                    $"InFrustumPoint{i}", LightType.Point,
+                    new NumericsVector3(-1.4f + i * 0.4f, 0.4f, 0.5f),
+                    new NumericsVector3(0.1f, 0.2f, 0.8f), 1.0f, 4.0f, true));
+            }
+            return list;
+        }
+
+        var greenLights = MakeLights(new NumericsVector3(0f, 1f, 0f));
+        var lightingGreen = Scene3DSceneBuilder.ComputeEffectiveLighting(
+            Scene3DSceneBuilder.FinalizeSceneLights(greenLights, env), true, env, eye);
+        var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
+
+        Scene3DShaderDraw[] draws =
+        [
+            new(0, 1, 1, NumericsMatrix4x4.CreateScale(1.4f, 1.4f, 1f) * NumericsMatrix4x4.CreateTranslation(-0.9f, 0f, 0f), 4.0f),
+            new(1, 2, 1, NumericsMatrix4x4.CreateScale(1.4f, 1.4f, 1f) * NumericsMatrix4x4.CreateTranslation(0.9f, 0f, 0f), 4.0f)
+        ];
+
+        // Frame 1: initial upload populates additional lights & Forward+ buffers, and DepthNormals uses CB ring slices.
+        var frame1 = renderer.Render(draws, view, projection, eye, size, size, 0f, CancellationToken.None, renderOptions, lightingGreen, near, far);
+        Assert.True(renderer.LastFrameDynamicAdditionalLightsUploadCount > 0);
+        Assert.True(renderer.LastFrameForwardPlusUploadCount > 0);
+        Assert.True(renderer.LastFrameUrpDepthNormalsUsedCbRing);
+
+        // Frame 2: identical static lights on subsequent frame -> ZERO re-uploads for additional lights & Forward+, identical pixels.
+        var frame2 = renderer.Render(draws, view, projection, eye, size, size, 1.25f, CancellationToken.None, renderOptions, lightingGreen, near, far);
+        Assert.Equal(0, renderer.LastFrameDynamicAdditionalLightsUploadCount);
+        Assert.Equal(0, renderer.LastFrameForwardPlusUploadCount);
+        Assert.True(renderer.LastFrameUrpDepthNormalsUsedCbRing);
+        Assert.Equal(frame1.RgbaPixels, frame2.RgbaPixels);
+
+        // Frame 3: mutating an additional light color triggers a fresh upload and changes the rendered pixels.
+        var blueLights = MakeLights(new NumericsVector3(0f, 0f, 1f));
+        var lightingBlue = Scene3DSceneBuilder.ComputeEffectiveLighting(
+            Scene3DSceneBuilder.FinalizeSceneLights(blueLights, env), true, env, eye);
+        var frame3 = renderer.Render(draws, view, projection, eye, size, size, 2.0f, CancellationToken.None, renderOptions, lightingBlue, near, far);
+        Assert.True(renderer.LastFrameDynamicAdditionalLightsUploadCount > 0);
+        Assert.NotEqual(frame2.RgbaPixels, frame3.RgbaPixels);
+
+        // DepthNormals CB ring path must match non-ring fallback bit-for-bit.
+        renderer.ForceDisableCbRingBuffer = true;
+        var frameNoRing = renderer.Render(draws, view, projection, eye, size, size, 2.0f, CancellationToken.None, renderOptions, lightingBlue, near, far);
+        Assert.False(renderer.LastFrameUrpDepthNormalsUsedCbRing);
+        Assert.Equal(frame3.RgbaPixels, frameNoRing.RgbaPixels);
+    }
+
+    [Fact]
+    public void UrpLiveGpu_Direct3D12ReadbackParity_MatchesDirect3D11AcrossActiveUrpPasses()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.False(Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D12, GraphicsTestProfile.Software));
+            return;
+        }
+
+        (byte[] PostFx, byte[] DBuffer, byte[] ScreenSpaceDecal, byte[] Ssao, byte[] ForwardPlus) CaptureAll(ShaderPreviewBackendKind backend, out long adapterLuid)
+        {
+            const int size = 96;
+            var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
+            using var renderer = CreateUrpSceneRenderer(backend, out adapterLuid);
+            AddUnitQuadMesh(renderer, meshKey: 1);
+
+            // PostFX bloom + vignette + color grading + ACES
+            var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4f);
+            renderer.AddMaterial(1, BuildUrpUnlitColorMaterial("Synthetic/ParityDarkBg", new NumericsVector4(0.05f, 0.08f, 0.12f, 1f)));
+            renderer.AddMaterial(2, BuildUrpUnlitColorMaterial("Synthetic/ParityBright", new NumericsVector4(8f, 4f, 1.5f, 1f)));
+            Scene3DShaderDraw[] postDraws =
+            [
+                new(0, 1, 1, NumericsMatrix4x4.CreateScale(6f, 6f, 1f), 4.0f),
+                new(1, 2, 1, NumericsMatrix4x4.CreateScale(0.5f, 0.5f, 1f) * NumericsMatrix4x4.CreateTranslation(0f, 0f, 0.1f), 3.9f)
+            ];
+            var postVol = new Scene3DColorVolume(1f, 0f, null, PostExposure: 0.25f, Contrast: 10f, Saturation: 5f, Tonemapping: Scene3DTonemapping.Aces)
+            {
+                Bloom = new Scene3DUrpBloomOverride(true, 0.9f, 0.6f, 0.7f, 65472f, NumericsVector3.One),
+                Vignette = new Scene3DUrpVignetteOverride(true, NumericsVector3.Zero, new NumericsVector2(0.5f, 0.5f), 0.5f, 0.4f, true),
+                ColorFilter = new NumericsVector3(1.05f, 0.95f, 0.9f)
+            };
+            var postEnv = new Scene3DEnvironmentInfo
+            {
+                ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal,
+                CameraVolumes = new Scene3DCameraVolumeStack(HdrGrading: true, AllLayersGrading, [postVol])
+            };
+            var postFrame = renderer.Render(postDraws, view, projection, eye, size, size, 0f, CancellationToken.None, renderOptions, CreateBasicLighting(postEnv, eye), near, far);
+            AssertValidReadback(postFrame, size, size, minDraws: 2);
+            byte[] postPx = (byte[])postFrame.RgbaPixels.Clone();
+
+            // DBuffer MRT3 + ForwardEmissive decals
+            var dbSettings = new Scene3DUrpRendererSettings(0, DecalTechnique: 1, DBufferSurfaceData: 2, false, 2, 100f, false, 0f, 0.35f, 0f, true, true, false);
+            var dbEnv = new Scene3DEnvironmentInfo { ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal, UrpSettings = dbSettings };
+            renderer.AddMaterial(3, BuildUrpDBufferReceiverMaterial(new NumericsVector4(0.10f, 0.25f, 0.85f, 1f), new NumericsVector3(0f, 0f, 1f), dbSettings));
+            renderer.AddMaterial(4, BuildUrpDBufferAndEmissiveProjectorMaterial(
+                new NumericsVector4(0.90f, 0.05f, 0.05f, 0.0f),
+                new NumericsVector4(0.95f, 0.50f, 0.50f, 0.0f),
+                new NumericsVector4(0.0f, 0.0f, 0.90f, 0.0f),
+                new NumericsVector4(0.0f, 0.70f, 0.0f, 1.0f),
+                dbSettings));
+            renderer.SetUrpDecalProjectors([new Scene3DHdrpDecalProjectorDraw(4, CreateUrpDecalProjectorInfo(NumericsVector3.Zero, new NumericsVector3(1.2f, 1.2f, 1f), NumericsQuaternion.Identity, 180f, 180f, 1u))]);
+            var dbFrame = renderer.Render([new(0, 3, 1, NumericsMatrix4x4.CreateScale(3.5f, 3.5f, 1f), 4.0f)], view, projection, eye, size, size, 0f, CancellationToken.None, renderOptions, CreateBasicLighting(dbEnv, eye), near, far);
+            AssertValidReadback(dbFrame, size, size);
+            Assert.True(renderer.LastUrpDepthPrepassRan, $"[{backend}] Expected URP depth prepass to run for DBuffer decals.");
+            Assert.True(renderer.LastFrameUrpDepthNormalsUsedCbRing, $"[{backend}] Expected URP DepthNormals prepass to use CB ring slices for DBuffer decals.");
+            byte[] dbPx = (byte[])dbFrame.RgbaPixels.Clone();
+
+            // Screen-Space Decals + DepthNormals + RenderingLayers
+            var ssSettings = new Scene3DUrpRendererSettings(0, DecalTechnique: 2, DBufferSurfaceData: 0, DecalLayers: true, 2, 100f, false, 0f, 0.35f, 0f, true, true, false);
+            var ssEnv = new Scene3DEnvironmentInfo { ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal, UrpSettings = ssSettings };
+            renderer.AddMaterial(5, BuildUrpDepthNormalsOpaqueMaterial(new NumericsVector4(0.10f, 0.78f, 0.14f, 1f), new NumericsVector3(0f, 0f, 1f), ssSettings, writeRenderingLayers: true));
+            renderer.AddMaterial(6, BuildUrpScreenSpaceProjectorMaterial(new NumericsVector4(0.95f, 0.05f, 0.90f, 1.0f), ssSettings));
+            renderer.SetUrpDecalProjectors([new Scene3DHdrpDecalProjectorDraw(6, CreateUrpDecalProjectorInfo(NumericsVector3.Zero, new NumericsVector3(2.8f, 2.4f, 1.5f), NumericsQuaternion.Identity, 30f, 60f, 1u))]);
+            Scene3DShaderDraw[] ssDraws =
+            [
+                new(0, 5, 1, NumericsMatrix4x4.CreateScale(0.9f, 0.6f, 1f) * NumericsMatrix4x4.CreateTranslation(-0.9f, 0.5f, 0f), 4.0f, RenderingLayerMask: 1u),
+                new(1, 5, 1, NumericsMatrix4x4.CreateScale(0.9f, 0.6f, 1f) * NumericsMatrix4x4.CreateTranslation(0.9f, -0.5f, 0f), 4.0f, RenderingLayerMask: 2u)
+            ];
+            var ssFrame = renderer.Render(ssDraws, view, projection, eye, size, size, 0f, CancellationToken.None, renderOptions, CreateBasicLighting(ssEnv, eye), near, far);
+            AssertValidReadback(ssFrame, size, size, minDraws: 2);
+            Assert.True(renderer.LastFrameUrpDepthNormalsUsedCbRing, $"[{backend}] Expected URP DepthNormals prepass to use CB ring slices for ScreenSpace decals.");
+            byte[] ssPx = (byte[])ssFrame.RgbaPixels.Clone();
+
+            // SSAO concave corner
+            renderer.SetUrpDecalProjectors([]);
+            var camPosRh = new NumericsVector3(1.6f, 0f, 4.0f);
+            var ssaoViewRh = NumericsMatrix4x4.CreateLookAt(camPosRh, new NumericsVector3(0.4f, 0f, 0f), NumericsVector3.UnitY);
+            var ssaoProjRh = NumericsMatrix4x4.CreatePerspectiveFieldOfView(50f * MathF.PI / 180f, 1f, 0.2f, 50f);
+            var (ssaoView, ssaoProj, ssaoEye) = ShaderPreviewRenderer.ConvertSceneCamera(ssaoViewRh, ssaoProjRh, camPosRh);
+            var ssaoSettings = new Scene3DUrpRendererSettings(0, 0, 0, false, 0, 100f, SsaoEnabled: true, SsaoIntensity: 2.2f, SsaoRadius: 1.1f, SsaoDirectLightingStrength: 0.5f, true, true, false);
+            var ssaoVol = new Scene3DColorVolume(1f, 0f, null, 0f, 0f, 0f, Scene3DTonemapping.None) { ColorFilter = NumericsVector3.One };
+            var ssaoEnv = new Scene3DEnvironmentInfo
+            {
+                ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal,
+                UrpSettings = ssaoSettings,
+                CameraVolumes = new Scene3DCameraVolumeStack(true, AllLayersGrading, [ssaoVol])
+            };
+            renderer.AddMaterial(7, BuildUrpSsaoDisplayMaterial(ssaoSettings));
+            Scene3DShaderDraw[] ssaoDraws =
+            [
+                new(0, 7, 1, NumericsMatrix4x4.CreateScale(3.0f, 3.0f, 1f), 4.0f),
+                new(1, 7, 1, NumericsMatrix4x4.CreateScale(1.5f, 3.0f, 1f) * NumericsMatrix4x4.CreateRotationY(MathF.PI * 0.5f) * NumericsMatrix4x4.CreateTranslation(0f, 0f, 1.5f), 3.0f)
+            ];
+            var ssaoFrame = renderer.Render(ssaoDraws, ssaoView, ssaoProj, ssaoEye, size, size, 0f, CancellationToken.None, renderOptions, CreateBasicLighting(ssaoEnv, ssaoEye), 0.2f, 50f);
+            AssertValidReadback(ssaoFrame, size, size, minDraws: 2);
+            Assert.True(renderer.LastUrpDepthPrepassRan, $"[{backend}] Expected URP DepthNormals prepass to run for SSAO.");
+            byte[] ssaoPx = (byte[])ssaoFrame.RgbaPixels.Clone();
+
+            // Forward+ clustering & ProbeAtlas
+            var fpSettings = new Scene3DUrpRendererSettings(2, 0, 0, false, 0, 100f, false, 0f, 0.35f, 0f, true, true, ReflectionProbeAtlas: true);
+            var fpEnv = new Scene3DEnvironmentInfo { ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal, UrpSettings = fpSettings };
+            renderer.AddMaterial(8, BuildUrpForwardPlusProbeAndLightTestMaterial(fpSettings));
+            renderer.SetReflectionProbes(
+            [
+                new Scene3DReflectionProbeGpuEntry(NumericsVector3.Zero, new NumericsVector3(-10f, -10f, -10f), new NumericsVector3(10f, 10f, 10f), 1f, 0f, true, 1, false, CreateSolidCubemapRgba8(25, 45, 240, 255), TextureFormat.RGBA32),
+                new Scene3DReflectionProbeGpuEntry(NumericsVector3.Zero, new NumericsVector3(-2f, -2f, -2f), new NumericsVector3(2f, 2f, 2f), 1f, 0f, true, 1, false, CreateSolidCubemapRgba8(240, 30, 30, 255), TextureFormat.RGBA32),
+                new Scene3DReflectionProbeGpuEntry(new NumericsVector3(25f, 0f, 0f), new NumericsVector3(20f, -5f, -5f), new NumericsVector3(30f, 5f, 5f), 1f, 0f, true, 0, false, CreateSolidCubemapRgba8(230, 220, 20, 255), TextureFormat.RGBA32)
+            ]);
+            var fpLights = new List<Scene3DLightInfo>
+            {
+                new("Sun", LightType.Directional, new NumericsVector3(0f, 0f, -1f), NumericsVector3.One, 0.5f, 0f, true),
+                new("CenterGreenPoint", LightType.Point, new NumericsVector3(0f, 0f, 0.5f), new NumericsVector3(0f, 1f, 0f), 2.5f, 4f, true)
+            };
+            for (int i = 0; i < 9; i++)
+            {
+                fpLights.Add(new Scene3DLightInfo($"FarPoint{i}", LightType.Point, new NumericsVector3(30f + i * 3f, 0f, 0f), new NumericsVector3(0.1f, 0.1f, 1.0f), 1f, 2f, true));
+            }
+            var fpLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(Scene3DSceneBuilder.FinalizeSceneLights(fpLights, fpEnv), true, fpEnv, eye);
+            var fpFrame = renderer.Render([new(0, 8, 1, NumericsMatrix4x4.CreateScale(1.8f, 1.8f, 1f), 4.0f)], view, projection, eye, size, size, 0f, CancellationToken.None, renderOptions, fpLighting, near, far);
+            AssertValidReadback(fpFrame, size, size);
+            Assert.True(renderer.LastFrameDynamicAdditionalLightsUploadCount > 0, $"[{backend}] Expected Forward+ additional lights buffer upload.");
+            Assert.True(renderer.LastFrameForwardPlusUploadCount > 0, $"[{backend}] Expected Forward+ cluster buffer upload.");
+            byte[] fpPx = (byte[])fpFrame.RgbaPixels.Clone();
+
+            return (postPx, dbPx, ssPx, ssaoPx, fpPx);
+        }
+
+        var d11 = CaptureAll(ShaderPreviewBackendKind.Direct3D11, out long d11Luid);
+        var d12 = CaptureAll(ShaderPreviewBackendKind.Direct3D12, out long d12Luid);
+        Assert.NotEqual(0L, d11Luid);
+        Assert.NotEqual(0L, d12Luid);
+
+        void AssertParity(string label, byte[] refPx, byte[] actPx)
+        {
+            var refImg = new VisualImageBuffer(96, 96, refPx);
+            var actImg = new VisualImageBuffer(96, 96, actPx);
+            var (metrics, _, _, _) = VisualImageMetrics.Compare(refImg, actImg);
+            _output.WriteLine($"[URP DX11 vs DX12 {label}] SSIM={metrics.Ssim:F5}, MAE={metrics.MaeRgb:F3}, RMSE={metrics.RmseRgb:F3}");
+            Assert.True(metrics.Ssim >= 0.98, $"URP {label}: Direct3D12 vs Direct3D11 SSIM dropped to {metrics.Ssim:F5} (MAE={metrics.MaeRgb:F3}).");
+            Assert.True(metrics.MaeRgb <= 2.5, $"URP {label}: Direct3D12 vs Direct3D11 MAE exceeded threshold ({metrics.MaeRgb:F3}).");
+        }
+
+        AssertParity("PostFX", d11.PostFx, d12.PostFx);
+        AssertParity("DBufferAndEmissive", d11.DBuffer, d12.DBuffer);
+        AssertParity("ScreenSpaceDecal", d11.ScreenSpaceDecal, d12.ScreenSpaceDecal);
+        AssertParity("SSAO", d11.Ssao, d12.Ssao);
+        AssertParity("ForwardPlus", d11.ForwardPlus, d12.ForwardPlus);
+    }
+
+    // Synthetic URP materials and scene builders.
 
     private static ShaderPreviewScene BuildUrpUnlitColorMaterial(string name, NumericsVector4 color) =>
         BuildSimpleUnlitMaterial(name, RenderPipelineKind.Urp, color);
@@ -1260,9 +1486,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         };
     }
 
-    // -------------------------------------------------------------------------
-    // Geometry, Camera, and Pixel Helpers
-    // -------------------------------------------------------------------------
+    // Geometry, camera, and pixel helpers.
 
     private readonly record struct Rgba8(byte R, byte G, byte B, byte A);
 
@@ -1393,9 +1617,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         return diff;
     }
 
-    // -------------------------------------------------------------------------
-    // Minimal SM 5.0 DXBC Assembler for URP Synthetic GPU Tests
-    // -------------------------------------------------------------------------
+    // Minimal SM 5.0 DXBC assembler for URP synthetic GPU tests.
 
     private static class UrpDxbc
     {

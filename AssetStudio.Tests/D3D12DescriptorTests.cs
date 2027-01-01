@@ -293,4 +293,89 @@ public sealed class D3D12DescriptorTests(ITestOutputHelper output)
         device.DestroyComputeBuffer(invalid);
         device.DestroyComputeBuffer(destination);
     }
+
+    [Theory]
+    [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
+    public void PersistentMaterialSrvTables_PreserveSparseMrtHazardChecksAndSingleCbRangeValidation(bool software)
+    {
+        if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
+        {
+            Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
+            return;
+        }
+
+        const string vs = """
+            float4 main(uint id : SV_VertexID) : SV_Position {
+                return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1);
+            }
+            """;
+        const string ps = """
+            cbuffer TintCb : register(b0) { float4 tint; };
+            Texture2D<float4> albedo : register(t0);
+            SamplerState linearSampler : register(s0);
+            struct Output { float4 first : SV_Target0; float4 third : SV_Target2; };
+            Output main() {
+                Output o;
+                o.first = albedo.SampleLevel(linearSampler, float2(0.5, 0.5), 0) * tint;
+                o.third = tint;
+                return o;
+            }
+            """;
+
+        using var route = GraphicsRouting.Push(new GraphicsRoute(Backend.Direct3D12, ShaderTranslationPolicy.Compatibility,
+            RequestedBackend: Backend.Direct3D12));
+        using var device = new Device(forceSoftware: software, frameCount: 2);
+
+        var pipeline = device.CreateGraphicsPipeline(new(
+            new(D3D11SourceCompiler.Compile(vs, "vs_5_0"), [], []),
+            new(D3D11SourceCompiler.Compile(ps, "ps_5_0"), [], []),
+            new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = false, ZTest = ShaderPreviewDepth.Off },
+            [], 0, ColorTargetCount: 3));
+        var rt0 = device.CreateTexture(new(8, 4, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+        var rt2 = device.CreateTexture(new(8, 4, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+        var tex = device.CreateTexture(new(2, 2, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource, MipLevels: 2));
+        device.UpdateTexture2D(tex, [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255], 8, mipLevel: 0);
+        device.UpdateTexture2D(tex, [0, 255, 0, 255], 4, mipLevel: 1);
+        var sampler = device.CreateSampler(new(0, 1));
+        byte[] cbBytes = new byte[512];
+        MemoryMarshal.Cast<byte, float>(cbBytes.AsSpan(0, 16))[0] = 1f;
+        MemoryMarshal.Cast<byte, float>(cbBytes.AsSpan(0, 16))[1] = 1f;
+        MemoryMarshal.Cast<byte, float>(cbBytes.AsSpan(0, 16))[2] = 1f;
+        MemoryMarshal.Cast<byte, float>(cbBytes.AsSpan(0, 16))[3] = 1f;
+        var cb = device.CreateBuffer(cbBytes, PreviewBufferKind.Constant);
+
+        // Invalid CB range must fail immediately at bind time.
+        Assert.Throws<ArgumentOutOfRangeException>(() => device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 0, cb, 128, 16));
+        Assert.Throws<ArgumentOutOfRangeException>(() => device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 0, cb, 512, 16));
+
+        long createdAfterWarmup = 0;
+        for (int frame = 0; frame < 3; frame++)
+        {
+            device.SetRenderPass(new(rt0, default, pipeline, 0, 0, 8, 4, AdditionalColorTargets: [rt2]));
+            device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 0, cb, 0, 16);
+            device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, sampler);
+            device.SetTextureMip(ShaderPreviewProgramKind.Pixel, 0, tex, 0);
+            device.DrawVertices(3);
+            device.SetTextureMip(ShaderPreviewProgramKind.Pixel, 0, tex, 1);
+            device.DrawVertices(3);
+            byte[] out0 = device.ReadPixels(rt0, 8, 4, PreviewTextureFormat.Rgba8Unorm);
+            Assert.Equal(new byte[] { 0, 255, 0, 255 }, out0[0..4]);
+            if (frame == 0) createdAfterWarmup = device.DescriptorsCreated;
+        }
+        Assert.Equal(createdAfterWarmup, device.DescriptorsCreated);
+        Assert.True(device.PersistentSrvTableHits >= 4L);
+
+        // Sparse AdditionalColorTargets overlap must still be rejected by ValidateReadAccess fast-path.
+        device.SetRenderPass(new(rt0, default, pipeline, 0, 0, 8, 4, AdditionalColorTargets: [rt2]));
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, rt2);
+        Assert.Contains("both reading and writing", Assert.Throws<InvalidOperationException>(() => device.DrawVertices(3)).Message);
+
+        device.DestroyTexture(rt0);
+        device.DestroyTexture(rt2);
+        device.DestroyTexture(tex);
+        device.DestroyBuffer(cb);
+        device.DestroySampler(sampler);
+        device.DestroyGraphicsPipeline(pipeline);
+        device.ValidateMessages();
+    }
 }

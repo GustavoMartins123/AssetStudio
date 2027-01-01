@@ -11,6 +11,7 @@ using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.SpirV;
 using AssetStudio.Avalonia.Services.VisualComparison;
 using AssetStudio.Avalonia.Services.Vulkan;
+using AssetStudio.Models;
 using Xunit;
 using static AssetStudio.Tests.ShaderTranslationDxbcFixtures;
 using Xunit.Abstractions;
@@ -51,6 +52,15 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
 
     private static IShaderPreviewDevice CreateDevice(BackendChoice backend) =>
         GraphicsTestProfile.CreateDevice(backend.Kind);
+
+    private long ProbeDeviceIdentity(BackendChoice backend)
+    {
+        GraphicsTestProfile.AssertBackendAvailable(backend.Kind);
+        using var device = CreateDevice(backend);
+        long adapterLuid = GraphicsTestProfile.VerifyDeviceIdentity(device, backend.Kind);
+        _output.WriteLine($"{backend.Kind}: device='{device.BackendName}', software={device.Capabilities.IsSoftwareRenderer}, adapterLuid={adapterLuid}");
+        return adapterLuid;
+    }
 
     private static void ValidateSpirV(byte[] spirv, string label, string targetEnv = "vulkan1.1")
     {
@@ -144,21 +154,35 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void CrossBackendSceneParity_HdrpAndSyntheticReferenceScenes_MatchPairwiseAcrossAllThreeBackends()
+    public void CrossBackendSceneParity_HdrpAndSyntheticReferenceScenes_MatchPairwiseAcrossBackends()
     {
         const int w = 192;
         const int h = 108;
         var service = new Scene3DVisualCaptureService();
         var backends = GetRequiredBackends();
 
-        var scenes = new (string Name, SyntheticVisualReferenceScene Scene)[]
+        if (OperatingSystem.IsWindows())
         {
-            ("HdrpExterior", HdrpVisualReferenceBuilder.BuildReferenceScene(HdrpReferenceSceneKind.Exterior, w, h)),
-            ("HdrpInterior", HdrpVisualReferenceBuilder.BuildReferenceScene(HdrpReferenceSceneKind.Interior, w, h)),
-            ("SyntheticAllProbes", SyntheticVisualReferenceBuilder.BuildReferenceScene(w, h, animationTimeSeconds: 0.25f, particleSimulationTimeSeconds: 0.25f))
+            Assert.Contains(backends, static b => b.Kind == ShaderPreviewBackendKind.Direct3D11);
+            Assert.Contains(backends, static b => b.Kind == ShaderPreviewBackendKind.Direct3D12);
+        }
+        Assert.Contains(backends, static b => b.Kind == ShaderPreviewBackendKind.Vulkan);
+        Assert.Contains(backends, static b => b.Kind == ShaderPreviewBackendKind.OpenGL);
+
+        var adapterLuids = new Dictionary<ShaderPreviewBackendKind, long>(backends.Length);
+        foreach (var backend in backends)
+        {
+            adapterLuids[backend.Kind] = ProbeDeviceIdentity(backend);
+        }
+
+        var scenes = new (string Name, bool IsHdrp, SyntheticVisualReferenceScene Scene)[]
+        {
+            ("HdrpExterior", true, HdrpVisualReferenceBuilder.BuildReferenceScene(HdrpReferenceSceneKind.Exterior, w, h)),
+            ("HdrpInterior", true, HdrpVisualReferenceBuilder.BuildReferenceScene(HdrpReferenceSceneKind.Interior, w, h)),
+            ("SyntheticAllProbes", false, SyntheticVisualReferenceBuilder.BuildReferenceScene(w, h, animationTimeSeconds: 0.25f, particleSimulationTimeSeconds: 0.25f))
         };
 
-        foreach (var (sceneName, scene) in scenes)
+        foreach (var (sceneName, isHdrp, scene) in scenes)
         {
             var captures = new Dictionary<ShaderPreviewBackendKind, VisualCaptureResult>();
             foreach (var backend in backends)
@@ -171,9 +195,29 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                     EnableShadows: true,
                     EnableSkybox: true,
                     EnableFog: true,
-                    CaptureHdrPixels: true));
+                    CaptureHdrPixels: true,
+                    CapturePrePostProcessingHdr: true));
+                Assert.Equal(backend.Kind, cap.Conditions.BackendKind);
+                Assert.Equal(backend.ForceSoftware, cap.Conditions.IsSoftwareBackend);
                 Assert.True(cap.RenderedDrawCount > 0, $"{sceneName}/{backend.Kind}: expected rendered draws.");
+                Assert.NotEmpty(cap.Image.Rgba8);
                 Assert.Equal(w * h * 4, cap.Image.Rgba8.Length);
+                Assert.NotEmpty(cap.PipelineTrace.Stages);
+                Assert.NotNull(cap.PreTonemapHdr);
+
+                if (isHdrp)
+                {
+                    Assert.Equal(PlayerRenderPipelineSettings.HighDefinition, cap.PipelineTrace.RenderPipeline);
+                    var lighting = cap.PipelineTrace.Stages.Single(static s => s.Stage == RendererPipelineStageKind.Lighting);
+                    var shadows = cap.PipelineTrace.Stages.Single(static s => s.Stage == RendererPipelineStageKind.Shadows);
+                    var reflections = cap.PipelineTrace.Stages.Single(static s => s.Stage == RendererPipelineStageKind.Reflections);
+                    var postFx = cap.PipelineTrace.Stages.Single(static s => s.Stage == RendererPipelineStageKind.PostProcessing);
+                    Assert.Contains("Hdrp", lighting.PrimaryComponents, StringComparison.OrdinalIgnoreCase);
+                    Assert.Contains("HDRP", shadows.ActiveMode, StringComparison.OrdinalIgnoreCase);
+                    Assert.Contains("HDRP", reflections.ActiveMode, StringComparison.OrdinalIgnoreCase);
+                    Assert.Contains("HDRP", postFx.ActiveMode, StringComparison.OrdinalIgnoreCase);
+                }
+
                 double meanLuma = 0;
                 for (int i = 0; i < cap.Image.Rgba8.Length; i += 4)
                 {
@@ -181,6 +225,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                 }
                 meanLuma /= w * h;
                 Assert.True(meanLuma > 1.0 && meanLuma < 254.0, $"{sceneName}/{backend.Kind}: unexpected mean luminance {meanLuma:F2}.");
+                _output.WriteLine($"{sceneName}/{backend.Kind} (LUID={adapterLuids[backend.Kind]}): draws={cap.RenderedDrawCount}, stages={cap.PipelineTrace.Stages.Count}, meanLuma={meanLuma:F2}");
                 captures[backend.Kind] = cap;
             }
 
@@ -334,6 +379,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
+            long luid = GraphicsTestProfile.VerifyDeviceIdentity(device, backend.Kind);
             using (device.EnterContextScope())
             {
                 var cmpSamp = device.CreateSampler(new PreviewSamplerDesc(FilterMode: 0, WrapMode: 1, Comparison: true, ComparisonFunc: ShaderPreviewDepth.LEqual));
@@ -389,7 +435,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                     device.DestroySampler(cmpSamp);
                 }
             }
-            _output.WriteLine($"{backend.Kind}: shader numeric parity verified.");
+            _output.WriteLine($"{backend.Kind} (LUID={luid}): shader numeric parity verified.");
         }
     }
 
@@ -448,6 +494,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
+            long luid = GraphicsTestProfile.VerifyDeviceIdentity(device, backend.Kind);
             using (device.EnterContextScope())
             {
                 var srgbTex = device.CreateTexture(
@@ -605,7 +652,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                     device.DestroyTexture(srgbTex);
                 }
             }
-            _output.WriteLine($"{backend.Kind}: sRGB byte-exact copy, Cube mip>1, Texture3D copy/mipgen, and A8 swizzle verified.");
+            _output.WriteLine($"{backend.Kind} (LUID={luid}): sRGB byte-exact copy, Cube mip>1, Texture3D copy/mipgen, and A8 swizzle verified.");
         }
     }
 
@@ -654,7 +701,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
         Assert.True(glDevice.ContextCapabilities.MajorVersion >= 3);
         Assert.True(glDevice.ContextCapabilities.SupportsTextureArrays);
 
-        // Shadow depth mirror comparison test for 2D, 2DArray, and Cube across all 3 backends.
+        // Shadow depth mirror comparison test for 2D, 2DArray, and Cube across all required backends.
         const string shadowAllPsHlsl = """
             Texture2D<float> gS2d : register(t0);
             Texture2DArray<float> gS2dArr : register(t1);
@@ -698,6 +745,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
+            long luid = GraphicsTestProfile.VerifyDeviceIdentity(device, backend.Kind);
             using (device.EnterContextScope())
             {
                 var cmpSamp = device.CreateSampler(new PreviewSamplerDesc(FilterMode: 0, WrapMode: 1, Comparison: true, ComparisonFunc: ShaderPreviewDepth.LEqual));
@@ -752,7 +800,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                     device.DestroySampler(cmpSamp);
                 }
             }
-            _output.WriteLine($"{backend.Kind}: shadow mirror comparison parity verified.");
+            _output.WriteLine($"{backend.Kind} (LUID={luid}): shadow mirror comparison parity verified.");
         }
     }
 
@@ -794,6 +842,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
         foreach (var backend in GetRequiredBackends())
         {
             using var device = CreateDevice(backend);
+            long luid = GraphicsTestProfile.VerifyDeviceIdentity(device, backend.Kind);
             using (device.EnterContextScope())
             {
                 var computePipe = device.CreateComputePipeline(new PreviewComputePipelineDesc(
@@ -932,7 +981,7 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
                     device.DestroyComputePipeline(computePipe);
                 }
             }
-            _output.WriteLine($"{backend.Kind}: compute->graphics barrier, depth/stencil clear preservation, and VRAM metrics verified.");
+            _output.WriteLine($"{backend.Kind} (LUID={luid}): compute->graphics barrier, depth/stencil clear preservation, and VRAM metrics verified.");
         }
     }
 }

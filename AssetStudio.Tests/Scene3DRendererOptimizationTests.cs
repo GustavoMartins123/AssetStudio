@@ -1678,6 +1678,238 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
         return (visible.ToArray(), frustumCulled, 0);
     }
 
+    [Fact]
+    public void UnifiedIncrementalSceneUpdates_SupportDeferredHdrpTransparentDuplicateKeysAndHeightFog_MatchingFullRebuild()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+
+        const int size = 96;
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.HighDefinition,
+            HdrpSettings = new Scene3DHdrpFrameSettings(LightLayers: false, Decals: false, DecalBufferCount: 0)
+        };
+        var prepareOptions = Scene3DShaderPrepareOptions.ForEnvironment(null, env);
+        var vsBytes = D3D11SourceCompiler.Compile(
+            """
+            cbuffer ShaderVariablesGlobal : register(b0)
+            {
+                row_major float4x4 _ViewProjMatrix;
+                float4 _WorldSpaceCameraPos_Internal;
+            };
+            cbuffer UnityPerDraw : register(b1)
+            {
+                row_major float4x4 unity_ObjectToWorld;
+            };
+            struct VSIn { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+            struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+            VSOut main(VSIn i)
+            {
+                float4 wp = mul(float4(i.pos.xyz, 1.0), unity_ObjectToWorld);
+                wp.xyz -= _WorldSpaceCameraPos_Internal.xyz;
+                VSOut o;
+                o.pos = mul(wp, _ViewProjMatrix);
+                o.uv = i.uv;
+                return o;
+            }
+            """,
+            "vs_5_0");
+        var vsStage = new ShaderPreviewStage(
+            vsBytes,
+            [
+                new ShaderPreviewBuffer("ShaderVariablesGlobal", 0, 80,
+                [
+                    new("_ViewProjMatrix", 0, 4, 4, true, 1, 0),
+                    new("_WorldSpaceCameraPos_Internal", 0, 1, 4, false, 1, 64)
+                ]),
+                new ShaderPreviewBuffer("UnityPerDraw", 1, 64,
+                [
+                    new("unity_ObjectToWorld", 0, 4, 4, true, 1, 0)
+                ])
+            ],
+            []);
+        var gbufPs = D3D11SourceCompiler.Compile(
+            """
+            struct PSOut
+            {
+                float4 g0 : SV_Target0;
+                float4 g1 : SV_Target1;
+                float4 g2 : SV_Target2;
+                float4 g3 : SV_Target3;
+            };
+            PSOut main(float4 pos : SV_Position, float2 uv : TEXCOORD0)
+            {
+                PSOut o;
+                o.g0 = float4(0.85, 0.25, 0.20, 1.0);
+                o.g1 = float4(0.5, 0.5, 1.0, 0.5);
+                o.g2 = float4(0.0, 0.0, 0.0, 0.0);
+                o.g3 = float4(0.1, 0.05, 0.05, 0.0);
+                return o;
+            }
+            """,
+            "ps_5_0");
+        var redTransPs = D3D11SourceCompiler.Compile(
+            "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return float4(0.95, 0.1, 0.1, 0.65); }",
+            "ps_5_0");
+        var blueTransPs = D3D11SourceCompiler.Compile(
+            "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return float4(0.1, 0.2, 0.95, 0.65); }",
+            "ps_5_0");
+        var fogPs = D3D11SourceCompiler.Compile(
+            "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return float4(0.2, 0.8, 0.3, 0.15); }",
+            "ps_5_0");
+
+        ShaderPreviewScene BuildHdrpScene(string name, string lightMode, string? queue, byte[] psBytes, bool blend)
+        {
+            var tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["RenderPipeline"] = "HDRenderPipeline" };
+            if (queue != null) tags["Queue"] = queue;
+            var pass = new IncrementalSyntheticPass(lightMode, lightMode, vsStage, new ShaderPreviewStage(psBytes, [], []))
+            {
+                State = new ShaderPreviewState
+                {
+                    Cull = ShaderPreviewCull.Off,
+                    ZTest = ShaderPreviewDepth.LEqual,
+                    ZWrite = !blend,
+                    Blend = blend,
+                    Source = blend ? ShaderPreviewBlend.SrcAlpha : ShaderPreviewBlend.One,
+                    Destination = blend ? ShaderPreviewBlend.OneMinusSrcAlpha : ShaderPreviewBlend.Zero
+                }
+            };
+            return ShaderPreviewService.PrepareFromReader(
+                new IncrementalSyntheticReader(name, [new ShaderPreviewSubShader(tags, "", [pass])]),
+                sceneOptions: prepareOptions);
+        }
+
+        var hdrpDeferredMat = BuildHdrpScene("Synthetic/IncHdrpDeferred", "GBuffer", null, gbufPs, blend: false);
+        var transRedMat = BuildHdrpScene("Synthetic/IncTransRed", "ForwardOnly", "Transparent", redTransPs, blend: true);
+        var transBlueMat = BuildHdrpScene("Synthetic/IncTransBlue", "ForwardOnly", "Transparent", blueTransPs, blend: true);
+        var fogMat = BuildHdrpScene("Synthetic/IncHeightFog", "ForwardOnly", "Transparent", fogPs, blend: true);
+
+        void PopulateRenderer(ShaderPreviewRenderer.SceneRenderer r)
+        {
+            r.AddMaterial(1, hdrpDeferredMat);
+            r.AddMaterial(2, transRedMat);
+            r.AddMaterial(3, transBlueMat);
+            r.AddMaterial(4, fogMat);
+            r.SetFallbackMaterial(5, new FallbackPbrMaterialData(
+                BaseColorLinear: new NVector4(0.2f, 0.75f, 0.25f, 1f),
+                EmissionColorLinear: NVector4.Zero,
+                UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+                IsDoubleSided: true));
+            ShaderPreviewRenderer.Vertex[] quad =
+            [
+                new(new(-1f, -1f, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), NVector4.One, new(0f, 0f, 0f, 0f), BlendWeights: NVector4.UnitX),
+                new(new( 1f, -1f, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), NVector4.One, new(1f, 0f, 0f, 0f), BlendWeights: NVector4.UnitX),
+                new(new( 1f,  1f, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), NVector4.One, new(1f, 1f, 0f, 0f), BlendWeights: NVector4.UnitX),
+                new(new(-1f,  1f, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), NVector4.One, new(0f, 1f, 0f, 0f), BlendWeights: NVector4.UnitX)
+            ];
+            r.AddMesh(1, quad, [0u, 1u, 2u, 0u, 2u, 3u]);
+        }
+
+        var camFog = new Scene3DHeightFog(new("scene", 42), 3000, NMatrix.Identity, []);
+        var sun = new Scene3DLightInfo("Sun", LightType.Directional, new NVector3(0f, 0f, -1f), NVector3.One, 2.5f, 0f, true);
+        var eye1 = new NVector3(0f, 0f, 6f);
+        var view1 = NMatrix.CreateLookAt(eye1, NVector3.Zero, NVector3.UnitY);
+        var proj1 = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.2f, 50f);
+        var lighting1 = Scene3DSceneBuilder.ComputeEffectiveLighting(
+            Scene3DSceneBuilder.FinalizeSceneLights([sun], env), true, env, eye1);
+        var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false, EnableFog = true };
+
+        // Mixed scene: HDRP deferred opaque + 2 duplicate (ItemIndex, MaterialKey, MeshKey) draws + 2 transparents + camera-relative height fog.
+        Scene3DShaderDraw[] frame1Draws =
+        [
+            new(0, 1, 1, NMatrix.CreateScale(1.4f, 1.4f, 1f) * NMatrix.CreateTranslation(-1.1f, 0f, 0f), 6f),
+            new(1, 5, 1, NMatrix.CreateScale(0.6f, 0.6f, 1f) * NMatrix.CreateTranslation(1.2f, 0.6f, 0f), 6f, IsFallbackPbr: true),
+            new(1, 5, 1, NMatrix.CreateScale(0.6f, 0.6f, 1f) * NMatrix.CreateTranslation(1.2f, -0.6f, 0f), 6f, IsFallbackPbr: true),
+            new(2, 2, 1, NMatrix.CreateScale(1.0f, 1.0f, 1f) * NMatrix.CreateTranslation(0f, 0f, 0.8f), 5.2f),
+            new(3, 3, 1, NMatrix.CreateScale(1.0f, 1.0f, 1f) * NMatrix.CreateTranslation(0.2f, 0f, 1.2f), 4.8f),
+            new(4, 4, 1, NMatrix.Identity, 0f, HeightFog: camFog)
+        ];
+
+        using var incRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        PopulateRenderer(incRenderer);
+        _ = incRenderer.Render(frame1Draws, view1, proj1, eye1, size, size, 0f, CancellationToken.None, opts, lighting1, 0.2f, 50f);
+        Assert.Equal(UnifiedDrawListCacheMode.FullRebuild, incRenderer.LastFrameUnifiedDrawListCacheMode);
+
+        // Frame 2: move deferred opaque, move second duplicate draw, swap transparent depths/order, and move camera (height fog).
+        var eye2 = new NVector3(0.25f, 0.1f, 6.5f);
+        var view2 = NMatrix.CreateLookAt(eye2, NVector3.Zero, NVector3.UnitY);
+        var proj2 = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.2f, 60f);
+        var lighting2 = Scene3DSceneBuilder.ComputeEffectiveLighting(
+            Scene3DSceneBuilder.FinalizeSceneLights([sun], env), true, env, eye2);
+        Scene3DShaderDraw[] frame2Draws =
+        [
+            frame1Draws[0] with { WorldUnity = NMatrix.CreateScale(1.4f, 1.4f, 1f) * NMatrix.CreateTranslation(-0.6f, 0.25f, 0f) },
+            frame1Draws[1],
+            frame1Draws[2] with { WorldUnity = NMatrix.CreateScale(0.6f, 0.6f, 1f) * NMatrix.CreateTranslation(0.6f, -0.8f, 0f) },
+            frame1Draws[3] with { WorldUnity = NMatrix.CreateScale(1.0f, 1.0f, 1f) * NMatrix.CreateTranslation(0f, 0f, 1.5f), ViewDepth = 5.0f },
+            frame1Draws[4] with { WorldUnity = NMatrix.CreateScale(1.0f, 1.0f, 1f) * NMatrix.CreateTranslation(0.2f, 0f, 0.6f), ViewDepth = 5.9f },
+            frame1Draws[5]
+        ];
+
+        var incFrame2 = incRenderer.Render(frame2Draws, view2, proj2, eye2, size, size, 0.1f, CancellationToken.None, opts, lighting2, 0.2f, 60f);
+        Assert.True(incRenderer.LastFrameUsedIncrementalSceneUpdate);
+        Assert.Equal(UnifiedDrawListCacheMode.IncrementalUpdate, incRenderer.LastFrameUnifiedDrawListCacheMode);
+        Assert.Equal(1L, incRenderer.UnifiedIncrementalUpdateHits);
+
+        using var freshControl = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        PopulateRenderer(freshControl);
+        var freshFrame2 = freshControl.Render(frame2Draws, view2, proj2, eye2, size, size, 0.1f, CancellationToken.None, opts, lighting2, 0.2f, 60f);
+        Assert.Equal(freshFrame2.RgbaPixels, incFrame2.RgbaPixels);
+
+        // Frame 3: mirror handedness flip must reject incremental update and fall back to exact full rebuild.
+        var frame3Draws = (Scene3DShaderDraw[])frame2Draws.Clone();
+        frame3Draws[0] = frame3Draws[0] with { WorldUnity = NMatrix.CreateScale(-1.4f, 1.4f, 1f) * NMatrix.CreateTranslation(-0.6f, 0.25f, 0f) };
+        var incFrame3 = incRenderer.Render(frame3Draws, view2, proj2, eye2, size, size, 0.2f, CancellationToken.None, opts, lighting2, 0.2f, 60f);
+        Assert.False(incRenderer.LastFrameUsedIncrementalSceneUpdate);
+        Assert.Equal(UnifiedDrawListCacheMode.FullRebuild, incRenderer.LastFrameUnifiedDrawListCacheMode);
+        Assert.Equal(1L, incRenderer.UnifiedIncrementalRejectionsHandednessFlip);
+
+        using var freshControl3 = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        PopulateRenderer(freshControl3);
+        var freshFrame3 = freshControl3.Render(frame3Draws, view2, proj2, eye2, size, size, 0.2f, CancellationToken.None, opts, lighting2, 0.2f, 60f);
+        Assert.Equal(freshFrame3.RgbaPixels, incFrame3.RgbaPixels);
+    }
+
+    private sealed record IncrementalSyntheticPass(
+        string PassName,
+        string Mode,
+        ShaderPreviewStage VertexStage,
+        ShaderPreviewStage PixelStage)
+        : ShaderPreviewPassDefinition(PassType.Normal, PassName, Mode, "", [0], [0])
+    {
+        public ShaderPreviewState State { get; init; } = new();
+        public override bool HasDirect3D11 => true;
+    }
+
+    private sealed class IncrementalSyntheticReader(
+        string name,
+        ShaderPreviewSubShader[] subShaders) : ShaderPreviewReader
+    {
+        public override string Name => name;
+        public override IReadOnlyList<ShaderPreviewSubShader> SubShaders => subShaders;
+        public override IReadOnlyDictionary<string, NVector4> Values { get; } = new Dictionary<string, NVector4>(StringComparer.Ordinal);
+        public override IReadOnlyDictionary<string, string> TextureDefaults { get; } = new Dictionary<string, string>(StringComparer.Ordinal);
+        public override IReadOnlyDictionary<string, string> Dependencies { get; } = new Dictionary<string, string>(StringComparer.Ordinal);
+        public override IReadOnlySet<string> PropertyKeywords { get; } = new HashSet<string>(StringComparer.Ordinal);
+
+        protected override IEnumerable<IReadOnlyList<string>> GetVariantKeywords(ShaderPreviewPassDefinition pass, ShaderPreviewProgramKind kind) =>
+            [Array.Empty<string>()];
+
+        public override LegacyShaderPreviewPass PreparePass(
+            ShaderPreviewSubShader subShader,
+            ShaderPreviewPassDefinition pass,
+            IReadOnlySet<string> enabledKeywords,
+            IReadOnlyDictionary<string, NVector4> passValues)
+        {
+            var p = (IncrementalSyntheticPass)pass;
+            return new LegacyShaderPreviewPass(Name, p.PassName, p.Mode, [], p.State, p.VertexStage, p.PixelStage);
+        }
+    }
+
     private static Scene3DOccluderMesh CreateUnitBoxOccluder(NVector3 min, NVector3 max)
     {
         float[] positions =
