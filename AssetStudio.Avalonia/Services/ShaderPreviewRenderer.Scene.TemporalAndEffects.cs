@@ -829,112 +829,19 @@ internal sealed partial class ShaderPreviewRenderer
             return _vulkanComputeSubmissionPlan;
         }
 
-        internal bool TrySubmitVulkanComputeSubmissionPlan()
+        internal bool TrySubmitVulkanComputeSubmissionPlan(
+            Func<nint, Vulkan.VulkanPlannedQueueBatch, int> recordBatch)
         {
-            if (!_device.Capabilities.SupportsDedicatedAsyncCompute || _device is not IAsyncComputePlanDevice asyncDevice)
-            {
+            ArgumentNullException.ThrowIfNull(recordBatch);
+            if (!_device.Capabilities.SupportsDedicatedAsyncCompute || _device is not Vulkan.VulkanPreviewDevice vulkan)
                 return false;
-            }
+
             var plan = BuildVulkanComputeSubmissionPlan();
             if (!plan.UsesAsyncComputeQueue || plan.QueueBatches.Count == 0)
-            {
                 return false;
-            }
-            asyncDevice.SubmitComputePlan(ToPreviewSubmissionPlan(plan));
+
+            vulkan.SubmitComputePlan(plan, recordBatch);
             return true;
-        }
-
-        private static PreviewAsyncComputeSubmissionPlan ToPreviewSubmissionPlan(Vulkan.VulkanAsyncComputeSubmissionPlan plan)
-        {
-            var t = plan.Topology;
-            var topo = new PreviewComputeQueueTopology(
-                t.GraphicsQueueFamilyIndex,
-                t.DedicatedComputeQueueFamilyIndex,
-                t.HasAsyncComputeQueueOnDevice,
-                t.TotalQueueFamilies,
-                t.ComputeCapableQueueCount);
-
-            var barriers = new PreviewPlannedQueueBarrier[plan.Barriers.Count];
-            for (int i = 0; i < barriers.Length; i++)
-            {
-                var b = plan.Barriers[i];
-                barriers[i] = new PreviewPlannedQueueBarrier(
-                    b.ProducerPassIndex,
-                    b.ConsumerPassIndex,
-                    b.IsBuffer,
-                    b.ResourceIndex,
-                    b.MipLevel,
-                    b.SrcStageMask,
-                    b.DstStageMask,
-                    b.SrcAccessMask,
-                    b.DstAccessMask,
-                    b.OldLayout,
-                    b.NewLayout,
-                    b.SrcQueueFamilyIndex,
-                    b.DstQueueFamilyIndex,
-                    b.IsExecutionOnly,
-                    b.IsQueueOwnershipRelease,
-                    b.IsQueueOwnershipAcquire);
-            }
-
-            var handoffs = new PreviewPlannedSemaphoreHandoff[plan.SemaphoreHandoffs.Count];
-            for (int i = 0; i < handoffs.Length; i++)
-            {
-                var s = plan.SemaphoreHandoffs[i];
-                handoffs[i] = new PreviewPlannedSemaphoreHandoff(
-                    s.SignalPassIndex,
-                    s.WaitPassIndex,
-                    s.Kind,
-                    s.SignalQueueFamily,
-                    s.WaitQueueFamily,
-                    s.WaitDstStageMask,
-                    s.SemaphoreId);
-            }
-
-            var batches = new PreviewPlannedQueueBatch[plan.QueueBatches.Count];
-            var waits = new List<PreviewPlannedSemaphoreWait>(plan.BatchWaitSemaphoreCount);
-            var signals = new List<int>(plan.BatchSignalSemaphoreCount);
-            for (int i = 0; i < batches.Length; i++)
-            {
-                var qb = plan.QueueBatches[i];
-                int waitStart = waits.Count;
-                var waitSpan = plan.GetBatchWaitSemaphores(i);
-                for (int w = 0; w < waitSpan.Length; w++)
-                {
-                    waits.Add(new PreviewPlannedSemaphoreWait(waitSpan[w].SemaphoreId, waitSpan[w].WaitDstStageMask));
-                }
-                int sigStart = signals.Count;
-                var sigSpan = plan.GetBatchSignalSemaphores(i);
-                for (int s = 0; s < sigSpan.Length; s++)
-                {
-                    signals.Add(sigSpan[s]);
-                }
-                batches[i] = new PreviewPlannedQueueBatch(
-                    qb.BatchIndex,
-                    qb.IsAsyncComputeQueue,
-                    qb.QueueFamilyIndex,
-                    qb.FirstPassIndex,
-                    qb.LastPassIndex,
-                    qb.PassCount,
-                    qb.WaitSemaphoreId,
-                    qb.WaitDstStageMask,
-                    qb.SignalSemaphoreId,
-                    waitStart,
-                    waitSpan.Length,
-                    sigStart,
-                    sigSpan.Length);
-            }
-
-            return new PreviewAsyncComputeSubmissionPlan(
-                topo,
-                plan.UsesAsyncComputeQueue,
-                plan.UsesQueueFamilyOwnershipTransfer,
-                plan.FellBackToSingleQueue,
-                barriers,
-                handoffs,
-                batches,
-                waits,
-                signals);
         }
 
         public void SetCameraTaaEnabled(bool enabled) => _enableCameraTaaJitter = enabled;

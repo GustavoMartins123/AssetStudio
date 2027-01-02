@@ -537,7 +537,10 @@ internal sealed partial class ShaderPreviewRenderer
             _device.SetComputeOutputIndirect(0, _cullIndirectArgsBuffer);
             _device.SetComputeOutput(1, _cullVisibilityStateBuffer);
             _device.SetComputeOutput(2, _cullVisibleIndicesBuffer);
-            DispatchCullComputeGroups((uint)((instanceCount + 63) >> 6), 1u, 1u, allowAsyncCompute: !hasUnityCompact && passMode == 0 && !useHiZ);
+            bool initialPass = !hasUnityCompact && passMode == 0;
+            DispatchCullComputeGroups((uint)((instanceCount + 63) >> 6), 1u, 1u,
+                allowAsyncCompute: initialPass && !useHiZ,
+                readsPreviousDepth: initialPass && useHiZ && hiZTexture == _prevHiZTexture);
 
             if (hasUnityCompact)
             {
@@ -615,8 +618,17 @@ internal sealed partial class ShaderPreviewRenderer
             return 0u;
         }
 
-        private void DispatchCullComputeGroups(uint groupsX, uint groupsY, uint groupsZ, bool allowAsyncCompute)
+        private void DispatchCullComputeGroups(uint groupsX, uint groupsY, uint groupsZ,
+            bool allowAsyncCompute, bool readsPreviousDepth)
         {
+            // Compact and indirect consumers acquire the produced buffers when
+            // they first use them. Do not drain the compute queue on the host.
+            if ((allowAsyncCompute || readsPreviousDepth) &&
+                _device is Vulkan.VulkanPreviewDevice { AsyncCullingEnabled: true } vk)
+            {
+                vk.DispatchAsyncCulling(groupsX, groupsY, groupsZ);
+                return;
+            }
             // Keep tightly coupled single-frame culling on DIRECT when serial execution avoids cross-queue fence overhead,
             // while supporting dedicated async compute queue routing when explicitly opted in via D3D12OptimizationPolicy.
             if (allowAsyncCompute && _device is D3D12PreviewDevice { AsyncComputeEnabled: true, AsyncComputeCullingEnabled: true, IsSoftware: false } d3d12)
