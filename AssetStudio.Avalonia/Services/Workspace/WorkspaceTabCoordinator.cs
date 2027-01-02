@@ -212,6 +212,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
     private bool _userInteractedDuringProjectLoad;
     private bool _isAutoRestoringPersistedProjectTab;
     private bool _savedForTeardown;
+    private bool _teardownCompleted;
 
     public WorkspaceTabCoordinator(
         IWorkspaceTabHost host,
@@ -248,6 +249,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
 
         _initialized = true;
         _savedForTeardown = false;
+        _teardownCompleted = false;
 
         var viewModel = _host.ViewModel;
         var projectKey = _host.GetCurrentProductivityProjectKey();
@@ -267,12 +269,17 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         SyncWorkspaceTabsCheckpoint();
     }
 
-    public void SnapshotAndSaveIfReady()
+    public void SnapshotAndSaveIfReady() => SnapshotAndSaveIfReady(deferFlush: false);
+
+    public void SnapshotAndSaveIfReady(bool deferFlush)
     {
         var viewModel = _host.ViewModel;
         if (!_initialized || _savedForTeardown || _hasPendingPersistedRestore)
         {
-            viewModel.WorkspaceTabs.FlushPendingSave();
+            if (!deferFlush)
+            {
+                viewModel.WorkspaceTabs.FlushPendingSave();
+            }
             return;
         }
 
@@ -281,6 +288,18 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         {
             SnapshotLightweightContextToTab(activeTab);
             CaptureTabScopeSnapshot(activeTab);
+        }
+
+        if (deferFlush)
+        {
+            if (viewModel.WorkspaceTabs.TabCount > 1
+                || viewModel.WorkspaceTabs.PinnedTabCount > 0
+                || activeTab?.HasContent == true)
+            {
+                viewModel.WorkspaceTabs.ScheduleSaveToStore();
+            }
+            _savedForTeardown = true;
+            return;
         }
 
         if (viewModel.WorkspaceTabs.TabCount > 1
@@ -303,20 +322,30 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         _activationGate.CancelCurrent();
     }
 
-    public void Teardown()
+    public void Teardown() => Teardown(flushSynchronously: true);
+
+    public void Teardown(bool flushSynchronously)
     {
         var viewModel = _host.ViewModel;
         if (!_initialized)
         {
-            viewModel.WorkspaceTabs.FlushPendingSave();
+            if (flushSynchronously && !_teardownCompleted)
+            {
+                viewModel.WorkspaceTabs.FlushPendingSave();
+            }
+            _teardownCompleted = true;
             return;
         }
 
-        SnapshotAndSaveIfReady();
-        viewModel.WorkspaceTabs.FlushPendingSave();
-        viewModel.SessionRecoveryService.FlushPendingCheckpoint();
+        SnapshotAndSaveIfReady(deferFlush: !flushSynchronously);
+        if (flushSynchronously)
+        {
+            viewModel.WorkspaceTabs.FlushPendingSave();
+            viewModel.SessionRecoveryService.FlushPendingCheckpoint();
+        }
 
         _savedForTeardown = true;
+        _teardownCompleted = true;
         _initialized = false;
         _hasPendingPersistedRestore = false;
         _activeScene3DTabState = null;
@@ -348,7 +377,10 @@ public sealed class WorkspaceTabCoordinator : IDisposable
             return;
         }
 
-        Teardown();
+        if (!_teardownCompleted)
+        {
+            Teardown();
+        }
         _activationGate.Dispose();
         _disposed = true;
     }

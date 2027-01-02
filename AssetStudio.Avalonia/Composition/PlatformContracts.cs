@@ -425,7 +425,7 @@ public sealed class AvaloniaUiDispatcher : IUiDispatcher
             return;
         }
 
-        await Dispatcher.UIThread.InvokeAsync(action, ToAvaloniaPriority(priority));
+        await Dispatcher.UIThread.InvokeAsync(action, ToAvaloniaPriority(priority)).GetTask().ConfigureAwait(false);
     }
 
     public async Task<T> InvokeAsync<T>(Func<T> func, UiDispatchPriority priority = UiDispatchPriority.Normal)
@@ -436,7 +436,7 @@ public sealed class AvaloniaUiDispatcher : IUiDispatcher
             return func();
         }
 
-        return await Dispatcher.UIThread.InvokeAsync(func, ToAvaloniaPriority(priority));
+        return await Dispatcher.UIThread.InvokeAsync(func, ToAvaloniaPriority(priority)).GetTask().ConfigureAwait(false);
     }
 
     public async Task InvokeAsync(Func<Task> asyncAction, UiDispatchPriority priority = UiDispatchPriority.Normal)
@@ -448,7 +448,7 @@ public sealed class AvaloniaUiDispatcher : IUiDispatcher
             return;
         }
 
-        await Dispatcher.UIThread.InvokeAsync(asyncAction, ToAvaloniaPriority(priority));
+        await Dispatcher.UIThread.InvokeAsync(asyncAction, ToAvaloniaPriority(priority)).ConfigureAwait(false);
     }
 
     public async Task<T> InvokeAsync<T>(Func<Task<T>> asyncFunc, UiDispatchPriority priority = UiDispatchPriority.Normal)
@@ -459,7 +459,7 @@ public sealed class AvaloniaUiDispatcher : IUiDispatcher
             return await asyncFunc().ConfigureAwait(false);
         }
 
-        return await Dispatcher.UIThread.InvokeAsync(asyncFunc, ToAvaloniaPriority(priority));
+        return await Dispatcher.UIThread.InvokeAsync(asyncFunc, ToAvaloniaPriority(priority)).ConfigureAwait(false);
     }
 
     private static DispatcherPriority ToAvaloniaPriority(UiDispatchPriority priority) => priority switch

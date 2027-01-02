@@ -3,6 +3,8 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Workspace;
 using AssetStudio.ProjectStorage;
@@ -2092,6 +2094,11 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
     public void FlushPendingSave()
     {
         _persistenceService.FlushPendingSave();
+    }
+
+    public Task FlushPendingSaveAsync(CancellationToken cancellationToken = default)
+    {
+        return _persistenceService.FlushPendingSaveAsync(cancellationToken);
     }
 
     public IDisposable SuspendPersistence(bool persistOnDispose = true)

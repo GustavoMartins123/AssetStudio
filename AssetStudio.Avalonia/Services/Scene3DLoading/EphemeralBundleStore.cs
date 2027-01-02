@@ -428,6 +428,16 @@ internal sealed class EphemeralBundleStore : IDisposable
         TryTrimLruToCapacity(blocking: true);
     }
 
+    public void TryTrimToCapacityNonBlocking()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        TryTrimLruToCapacity(blocking: false);
+    }
+
     public int ReleaseIdleStandaloneFileHeaders()
     {
         if (_disposed || !TryAddRefEvictionLock())
@@ -1672,7 +1682,7 @@ internal sealed class EphemeralBundleStore : IDisposable
 
     private void TryTrimLruToCapacity(bool blocking)
     {
-        if (_disposed || !TryAddRefEvictionLock())
+        if (_disposed || !NeedsLruTrim() || !TryAddRefEvictionLock())
         {
             return;
         }

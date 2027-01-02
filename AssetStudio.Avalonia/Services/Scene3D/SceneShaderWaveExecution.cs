@@ -92,7 +92,7 @@ internal sealed class SceneShaderWaveExecution(
         }
 
         await uploadHub.FlushAndAwaitAllAsync().ConfigureAwait(false);
-        session.TrimToCapacity();
+        session.TryTrimToCapacityNonBlocking();
         SceneRenderingCoordinator.TryReclaimStreamingWaveLohGarbage(ref _state.LastWaveLohTrimAllocatedBytes);
     }
 

@@ -2660,6 +2660,22 @@ namespace AssetStudio.Indexing
             return File.Exists(fullPath + "-wal") || File.Exists(fullPath + "-shm");
         }
 
+        private static (bool HasRow, int Busy, int LogFrames, int CheckpointedFrames) ExecuteWalCheckpointPragma(
+            SqliteConnection conn,
+            string mode,
+            int busyTimeoutSeconds)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandTimeout = Math.Max(1, busyTimeoutSeconds);
+            cmd.CommandText = $"PRAGMA wal_checkpoint({mode});";
+            using var reader = cmd.ExecuteReader();
+            var hasRow = reader.Read();
+            var busy = hasRow && reader.FieldCount > 0 && !reader.IsDBNull(0) ? reader.GetInt32(0) : 0;
+            var logFrames = hasRow && reader.FieldCount > 1 && !reader.IsDBNull(1) ? reader.GetInt32(1) : 0;
+            var checkpointedFrames = hasRow && reader.FieldCount > 2 && !reader.IsDBNull(2) ? reader.GetInt32(2) : 0;
+            return (hasRow, busy, logFrames, checkpointedFrames);
+        }
+
         private void CheckpointWalAndClearOwnedPools(string dbPath, int busyTimeoutSeconds = 0)
         {
             if (string.IsNullOrWhiteSpace(dbPath))
@@ -2676,27 +2692,41 @@ namespace AssetStudio.Indexing
             {
                 try
                 {
+                    int effectiveBusyTimeoutMs = busyTimeoutSeconds > 0 ? checked(busyTimeoutSeconds * 1000) : 0;
                     var csb = new SqliteConnectionStringBuilder
                     {
                         DataSource = fullPath,
                         Mode = SqliteOpenMode.ReadWrite,
                         Pooling = false,
-                        DefaultTimeout = busyTimeoutSeconds
+                        DefaultTimeout = Math.Max(1, busyTimeoutSeconds)
                     };
                     using var conn = new SqliteConnection(csb.ToString());
                     conn.Open();
-                    using var cmd = conn.CreateCommand();
-                    cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
-                    using var reader = cmd.ExecuteReader();
-                    var hasRow = reader.Read();
-                    var busy = hasRow && reader.FieldCount > 0 && !reader.IsDBNull(0) ? reader.GetInt32(0) : 0;
-                    var logFrames = hasRow && reader.FieldCount > 1 && !reader.IsDBNull(1) ? reader.GetInt32(1) : 0;
-                    var checkpointedFrames = hasRow && reader.FieldCount > 2 && !reader.IsDBNull(2) ? reader.GetInt32(2) : 0;
+                    using (var busyCmd = conn.CreateCommand())
+                    {
+                        busyCmd.CommandTimeout = Math.Max(1, busyTimeoutSeconds);
+                        busyCmd.CommandText = $"PRAGMA busy_timeout = {effectiveBusyTimeoutMs};";
+                        busyCmd.ExecuteNonQuery();
+                    }
 
-                    checkpointCleared = hasRow
-                        && busy == 0
-                        && (logFrames <= 0 || checkpointedFrames >= logFrames)
-                        && !HasNonEmptyWalFile(fullPath);
+                    // Run non-blocking PASSIVE checkpoint first so concurrent readers (such as ProjectManagerWindow)
+                    // are never stalled; only attempt TRUNCATE when no concurrent reader pins the WAL.
+                    var (passiveOk, passiveBusy, passiveLog, passiveCheckpointed) = ExecuteWalCheckpointPragma(conn, "PASSIVE", busyTimeoutSeconds);
+                    if (passiveOk && passiveBusy == 0)
+                    {
+                        var (truncateOk, truncateBusy, truncateLog, truncateCheckpointed) = ExecuteWalCheckpointPragma(conn, "TRUNCATE", busyTimeoutSeconds);
+                        checkpointCleared = truncateOk
+                            && truncateBusy == 0
+                            && (truncateLog <= 0 || truncateCheckpointed >= truncateLog)
+                            && !HasNonEmptyWalFile(fullPath);
+                    }
+                    else
+                    {
+                        checkpointCleared = passiveOk
+                            && passiveBusy == 0
+                            && (passiveLog <= 0 || passiveCheckpointed >= passiveLog)
+                            && !HasNonEmptyWalFile(fullPath);
+                    }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {

@@ -903,17 +903,29 @@ internal sealed class Scene3DShaderTransitionGate
     public void DrainSynchronous(TimeSpan timeout)
     {
         var current = CurrentTeardownTask;
-        if (!current.IsCompleted)
+        if (current.IsCompleted)
         {
-            try { current.Wait(timeout); }
-            catch (AggregateException ex)
+            if (current.IsFaulted && current.Exception != null)
             {
-                LogTeardownFault(ex, "Scene shader synchronous teardown drain failed");
+                LogTeardownFault(current.Exception, "Scene shader synchronous teardown drain failed");
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                Logger.Warning($"Scene shader synchronous teardown drain failed: {ex.Message}");
-            }
+            return;
+        }
+
+        if (SynchronizationContext.Current != null)
+        {
+            AsyncTaskObserver.Observe(current, "SceneShaderTransitionGate.DeferredDrain");
+            return;
+        }
+
+        try { current.Wait(timeout); }
+        catch (AggregateException ex)
+        {
+            LogTeardownFault(ex, "Scene shader synchronous teardown drain failed");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Logger.Warning($"Scene shader synchronous teardown drain failed: {ex.Message}");
         }
     }
 

@@ -82,18 +82,15 @@ public partial class MainWindow : IWorkspaceTabHost
         }
     }
 
-    private void SnapshotAndSaveWorkspaceTabsIfReady() => WorkspaceTabsCoordinator.SnapshotAndSaveIfReady();
+    private void SnapshotAndSaveWorkspaceTabsIfReady() => WorkspaceTabsCoordinator.SnapshotAndSaveIfReady(deferFlush: true);
 
     private void TeardownWorkspaceTabs()
     {
         var coordinator = Interlocked.Exchange(ref _workspaceTabCoordinator, null);
         if (coordinator != null)
         {
+            coordinator.Teardown(flushSynchronously: false);
             coordinator.Dispose();
-        }
-        else
-        {
-            ViewModel.WorkspaceTabs.FlushPendingSave();
         }
         if (_workspaceTabsUiEventsAttached)
         {

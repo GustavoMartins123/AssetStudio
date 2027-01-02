@@ -225,6 +225,8 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
     public void TrimToCapacity() => _bundleStore.TrimToCapacity();
 
+    public void TryTrimToCapacityNonBlocking() => _bundleStore.TryTrimToCapacityNonBlocking();
+
     internal void SetProtectedBundlePaths(IReadOnlyCollection<string>? bundlePaths)
     {
         if (_bundleStore is null || _bundleStore.IsDisposed)

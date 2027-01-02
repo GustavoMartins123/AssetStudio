@@ -26,6 +26,7 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
     private readonly Func<(double Width, double Height)>? _boundsProvider;
     private readonly Func<double>? _renderScalingProvider;
     private readonly TimeSpan _operationTimeout;
+    private readonly TimeSpan _resetDrainTimeout;
     private ID3D11PreviewSurfaceBackend? _d3d11Backend;
     private (nint Handle, int Width, int Height, IImportedGpuResource? Image)[] _images =
         new (nint, int, int, IImportedGpuResource?)[InitialSlotCapacity];
@@ -96,19 +97,24 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
     {
         _owner = owner ?? throw new ArgumentNullException(nameof(owner));
         _operationTimeout = CompositorOperationTimeout;
+        _resetDrainTimeout = CompositorOperationTimeout;
     }
 
     internal PreviewGpuSurface(
         ID3D11PreviewSurfaceBackend backend,
         Func<(double Width, double Height)>? boundsProvider = null,
         Func<double>? renderScalingProvider = null,
-        TimeSpan? operationTimeout = null)
+        TimeSpan? operationTimeout = null,
+        TimeSpan? resetDrainTimeout = null)
     {
         _d3d11Backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _backendKind = ShaderPreviewBackendKind.Direct3D11;
         _boundsProvider = boundsProvider;
         _renderScalingProvider = renderScalingProvider;
         _operationTimeout = operationTimeout is { TotalMilliseconds: > 0 } custom ? custom : CompositorOperationTimeout;
+        _resetDrainTimeout = resetDrainTimeout is { TotalMilliseconds: > 0 } customDrain
+            ? customDrain
+            : (_operationTimeout > CompositorOperationTimeout ? _operationTimeout : CompositorOperationTimeout);
     }
 
     internal long? AdapterLuid { get; private set; }
@@ -581,10 +587,10 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         else SetVisible(false);
         if (_vulkan != null)
         {
-            await _vulkan.ResetAsync(keepLastFrame).ConfigureAwait(true);
+            await _vulkan.ResetAsync(keepLastFrame).ConfigureAwait(false);
             return;
         }
-        await _presentGate.WaitAsync().ConfigureAwait(true);
+        await _presentGate.WaitAsync().ConfigureAwait(false);
         try
         {
             if (!keepLastFrame)
@@ -599,7 +605,7 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                 var pending = _update;
                 try
                 {
-                    await pending.WaitAsync(_operationTimeout).ConfigureAwait(true);
+                    await pending.WaitAsync(_operationTimeout).ConfigureAwait(false);
                 }
                 catch (TimeoutException)
                 {
@@ -629,16 +635,49 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                 {
                     pendingTasks[i] = pendingTimedOut[i].Operation;
                 }
-                await Task.WhenAll(pendingTasks)
-                    .ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
-                var retirementQueuedTasks = new Task[pendingTimedOut.Length];
+                var allPending = Task.WhenAll(pendingTasks);
+                try
+                {
+                    await allPending.WaitAsync(_resetDrainTimeout).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    Logger.Warning($"Timed out after {_resetDrainTimeout.TotalSeconds:F1}s waiting for {pendingTimedOut.Length} in-flight PreviewGpuSurface operation(s) during reset; deferring their resource retirement until completion.");
+                    AsyncTaskObserver.Observe(allPending, "TimedOutResetInFlightOperations");
+                }
+                catch
+                {
+                    // Individual operation faults are observed when each timed-out record completes.
+                }
+
+                List<Task>? retirementQueuedTasks = null;
                 for (int i = 0; i < pendingTimedOut.Length; i++)
                 {
-                    CompleteTimedOutOperation(pendingTimedOut[i]);
-                    retirementQueuedTasks[i] = pendingTimedOut[i].RetirementQueued;
+                    var record = pendingTimedOut[i];
+                    if (!record.Operation.IsCompleted)
+                    {
+                        continue;
+                    }
+                    CompleteTimedOutOperation(record);
+                    retirementQueuedTasks ??= new List<Task>(pendingTimedOut.Length);
+                    retirementQueuedTasks.Add(record.RetirementQueued);
                 }
-                await Task.WhenAll(retirementQueuedTasks)
-                    .ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
+                if (retirementQueuedTasks is { Count: > 0 })
+                {
+                    var allRetirementQueued = Task.WhenAll(retirementQueuedTasks);
+                    try
+                    {
+                        await allRetirementQueued.WaitAsync(_resetDrainTimeout).ConfigureAwait(false);
+                    }
+                    catch (TimeoutException)
+                    {
+                        Logger.Warning($"Timed out after {_resetDrainTimeout.TotalSeconds:F1}s waiting for PreviewGpuSurface retirement queueing during reset.");
+                        AsyncTaskObserver.Observe(allRetirementQueued, "TimedOutResetRetirementQueue");
+                    }
+                    catch
+                    {
+                    }
+                }
             }
             for (int slot = 0; slot < _images.Length; slot++)
             {
@@ -646,7 +685,16 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                 _images[slot] = default;
                 _retirement.Retire(image);
             }
-            await _retirement.DrainAsync().ConfigureAwait(true);
+            var drainTask = _retirement.DrainAsync();
+            try
+            {
+                await drainTask.WaitAsync(_resetDrainTimeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                Logger.Warning($"Timed out after {_resetDrainTimeout.TotalSeconds:F1}s draining PreviewGpuSurface resource retirement during reset.");
+                AsyncTaskObserver.Observe(drainTask, "TimedOutResetRetirementDrain");
+            }
         }
         finally
         {

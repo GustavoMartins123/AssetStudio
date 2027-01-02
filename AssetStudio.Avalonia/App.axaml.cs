@@ -651,6 +651,10 @@ public partial class App : Application
             },
             teardownCurrentWindow: () =>
             {
+                if (currentWindow.IsVisible)
+                {
+                    currentWindow.Hide();
+                }
                 currentWindow.TeardownProjectSession();
                 teardownTask = currentWindow.ProjectSessionTeardown;
                 gpuShutdownTask = currentWindow.GpuPresentationShutdownCompletion;

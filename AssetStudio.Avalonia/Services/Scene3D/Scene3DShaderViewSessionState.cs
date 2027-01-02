@@ -7,6 +7,7 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Numerics;
 using System.Threading;
+using System.Threading.Tasks;
 using AssetStudio.Avalonia.Composition;
 
 namespace AssetStudio.Avalonia.Services.Scene3D;
@@ -722,12 +723,43 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
         AssetSession = null;
 
         worker?.ClearPendingWork();
-        TransitionGate.DrainSynchronous(TimeSpan.FromSeconds(5));
-        try { worker?.Dispose(); } catch { }
-        try { session?.Dispose(); } catch { }
+        var currentTeardown = TransitionGate.CurrentTeardownTask;
+        if (!currentTeardown.IsCompleted && SynchronizationContext.Current != null)
+        {
+            AsyncTaskObserver.Observe(
+                DisposeAfterTeardownAsync(currentTeardown, worker, session),
+                "Scene3DShaderViewSessionState.DeferredDispose");
+        }
+        else
+        {
+            TransitionGate.DrainSynchronous(TimeSpan.FromSeconds(5));
+            try { worker?.Dispose(); } catch { }
+            try { session?.Dispose(); } catch { }
+        }
 
         ClearSceneState(clearStreamCaches: true);
         Clock.Reset();
         FastMeshConvertGate.Dispose();
+    }
+
+    private static async Task DisposeAfterTeardownAsync(
+        Task currentTeardown,
+        Scene3DShaderViewWorker? worker,
+        Scene3DShaderAssetSession? session)
+    {
+        try
+        {
+            await currentTeardown.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Logger.Warning($"Deferred scene shader teardown wait failed: {ex.Message}");
+        }
+
+        await Task.Run(() =>
+        {
+            try { worker?.Dispose(); } catch { }
+            try { session?.Dispose(); } catch { }
+        }).ConfigureAwait(false);
     }
 }

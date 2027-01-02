@@ -1052,6 +1052,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
 
         projectManager.Show();
         projectManager.Activate();
+        if (IsVisible) Hide();
         TeardownProjectSession();
         Close();
         projectManager.BeginRefreshProjects(currentProjectId);
@@ -1188,6 +1189,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             // Blocking here would prevent the producer from learning which
             // binary semaphore the compositor consumed.
             e.Cancel = true;
+            if (IsVisible && !ReferenceEquals(App.TryGetActiveMainWindow(), this)) Hide();
             if (!_waitingForGpuShutdown)
             {
                 _waitingForGpuShutdown = true;
@@ -1723,13 +1725,9 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         }
     }
 
-    void IResourceLifetimeTeardownHost.CloseConnectionsForTeardown()
-    {
-        try { ViewModel.WorkspaceTabs.FlushPendingSave(); }
-        catch (Exception ex) { Logger.Warning($"Failed to flush workspace tabs during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"); }
-        try { ViewModel.SessionRecoveryService.FlushPendingCheckpoint(); }
-        catch (Exception ex) { Logger.Warning($"Failed to flush session recovery checkpoint during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"); }
-    }
+    void IResourceLifetimeTeardownHost.CloseConnectionsForTeardown() => ResourceLifetimeCoordinator.FlushViewModelPersistence(ViewModel);
+
+    Task IResourceLifetimeTeardownHost.CloseConnectionsForTeardownAsync() => ResourceLifetimeCoordinator.FlushViewModelPersistenceAsync(ViewModel);
 
     async Task IResourceLifetimeTeardownHost.ReleaseFilesForTeardownAsync()
     {

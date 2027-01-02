@@ -1050,7 +1050,7 @@ internal sealed unsafe partial class D3D12PreviewDevice
             SHA256.HashData(stream, digest);
             stream.Position = 0;
             stream.Write(digest);
-            stream.Flush(flushToDisk: true);
+            stream.Flush();
         }
 
         private void ReleaseNative()

@@ -1360,17 +1360,23 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
         finally
         {
-            try
+            if (worker != null || session != null)
             {
-                if (worker != null)
+                await Task.Run(async () =>
                 {
-                    worker.Dispose();
-                    await worker.Completion.ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                session?.Dispose();
+                    try
+                    {
+                        if (worker != null)
+                        {
+                            worker.Dispose();
+                            await worker.Completion.ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        session?.Dispose();
+                    }
+                }).ConfigureAwait(false);
             }
         }
     }
@@ -2141,7 +2147,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             long nowTs = _timestampProvider();
             long nextCameraRevision = Interlocked.Increment(ref _cameraRevision);
             Volatile.Write(ref _lastInputTimestamp, nowTs);
-            _stallMonitor.NotifyPendingInput(_state.Generation, nextCameraRevision, nowTs);
+            if (CanRenderUnifiedContent())
+            {
+                _stallMonitor.NotifyPendingInput(_state.Generation, nextCameraRevision, nowTs);
+            }
         }
 
         _state.LastCapturedDirtyVersion = dirtyVersion;
@@ -2260,6 +2269,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         bool canRenderUnified = drawState.HasAnyRenderablePair || _state.HasSkybox || _state.HasRenderedUnifiedFrame;
         if (!canRenderUnified)
         {
+            _stallMonitor.Reset(_state.Generation);
             if (!isStreamingActive && !_state.EnvironmentLoading && !_state.DeferredLightmapLoading)
                 _presentationChange?.Fail(new InvalidOperationException("No drawable scene content was prepared."));
             Volatile.Write(ref _state.LastRenderedSignature, 0);
@@ -3914,6 +3924,11 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         if (stateChanged) _state.DrawStateDirty = true;
         if (needsRedraw) _state.AssetsChanged = true;
     }
+
+    private bool CanRenderUnifiedContent() =>
+        _state.HasRenderedUnifiedFrame
+        || _state.HasSkybox
+        || GetOrBuildDrawStateSnapshot().HasAnyRenderablePair;
 
     private Scene3DShaderDrawStateSnapshot GetOrBuildDrawStateSnapshot()
     {

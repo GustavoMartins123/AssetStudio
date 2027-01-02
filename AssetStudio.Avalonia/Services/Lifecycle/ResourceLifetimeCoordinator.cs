@@ -71,6 +71,11 @@ public interface IResourceLifetimeTeardownHost : IResourceLifetimeNavigationHost
     void UnregisterEventsForTeardown() { }
     void ReleaseNativeResourcesForTeardown(bool graphicsSynchronized) { }
     void CloseConnectionsForTeardown() { }
+    Task CloseConnectionsForTeardownAsync()
+    {
+        CloseConnectionsForTeardown();
+        return Task.CompletedTask;
+    }
     Task ReleaseFilesForTeardownAsync() => Task.CompletedTask;
     void ReleaseFilesForTeardown() { }
     void DisposeProjectContextForTeardown() { }
@@ -301,13 +306,16 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         if (deferFinalDispose && host.ProjectSessionScope != null)
         {
             var remainingTimeout = ComputeRemainingTimeout(indexingAwaitTimeout, awaitStopwatch?.Elapsed ?? TimeSpan.Zero);
-            await host.ProjectSessionScope.TeardownAsync(remainingTimeout).ConfigureAwait(false);
-            await host.ProjectSessionScope.DisposeAsync().ConfigureAwait(false);
-            host.OwnedCompositionRoot?.Dispose();
-            AsyncTaskObserver.Observe(
-                ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync(
-                    clearSharedCaches: !ActiveSessionRegistry.HasActiveSessions),
-                "post-close-memory-reclaim");
+            await RunOffUiThreadAsync(async () =>
+            {
+                await host.ProjectSessionScope.TeardownAsync(remainingTimeout).ConfigureAwait(false);
+                await host.ProjectSessionScope.DisposeAsync().ConfigureAwait(false);
+                host.OwnedCompositionRoot?.Dispose();
+                AsyncTaskObserver.Observe(
+                    ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync(
+                        clearSharedCaches: !ActiveSessionRegistry.HasActiveSessions),
+                    "post-close-memory-reclaim");
+            }).ConfigureAwait(false);
         }
 
         return true;
@@ -397,56 +405,65 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
             host.RestoreStaticHooks();
         }).ConfigureAwait(false);
 
-        host.AssetsManager.ShouldKeepFileCallback = null;
-        host.AssetsManager.ConfirmExternalCascadeCallback = null;
-        host.AssetsManager.DecompressionCache = null;
-        host.AssetsManager.InstanceCacheDirectory = string.Empty;
-        host.ProjectSessionScope?.ClearSessionCachesForTeardown();
-
-        var canClearProcessWideStaticCaches = !ActiveSessionRegistry.HasOtherActiveSessions(host.ProjectSessionScope);
-        if (canClearProcessWideStaticCaches)
+        await RunOffUiThreadAsync(() =>
         {
-            BundleFile.CacheDirectory = string.Empty;
-            host.ClearAuxiliaryStaticCaches();
-            SpriteHelper.ClearAtlasCache();
-            AssetExportHelper.ClearShaderGuidCache();
-            TryClearSharedBitmapCachesAndTempArtifacts();
-        }
+            host.AssetsManager.ShouldKeepFileCallback = null;
+            host.AssetsManager.ConfirmExternalCascadeCallback = null;
+            host.AssetsManager.DecompressionCache = null;
+            host.AssetsManager.InstanceCacheDirectory = string.Empty;
+            host.ProjectSessionScope?.ClearSessionCachesForTeardown();
 
-        lock (host.AssemblyLoader)
-        {
-            host.AssemblyLoader.Clear();
-        }
+            var canClearProcessWideStaticCaches = !ActiveSessionRegistry.HasOtherActiveSessions(host.ProjectSessionScope);
+            if (canClearProcessWideStaticCaches)
+            {
+                BundleFile.CacheDirectory = string.Empty;
+                host.ClearAuxiliaryStaticCaches();
+                SpriteHelper.ClearAtlasCache();
+                AssetExportHelper.ClearShaderGuidCache();
+                TryClearSharedBitmapCachesAndTempArtifacts();
+            }
+
+            lock (host.AssemblyLoader)
+            {
+                host.AssemblyLoader.Clear();
+            }
+        }).ConfigureAwait(false);
         await RunOnUiThreadAsync(host.DisposeAuxiliaryRuntimes).ConfigureAwait(false);
 
         RecordTeardownStage(TeardownStage.CloseConnections);
-        host.CloseConnectionsForTeardown();
-        if (host.ProjectSessionScope != null)
+        await RunOffUiThreadAsync(async () =>
         {
-            host.ProjectSessionScope.CloseConnectionsForTeardown();
-        }
-        else
-        {
-            host.SqliteCache.Dispose();
-            if (!ActiveSessionRegistry.HasActiveSessions)
+            await host.CloseConnectionsForTeardownAsync().ConfigureAwait(false);
+            if (host.ProjectSessionScope != null)
             {
-                try { SqliteConnection.ClearAllPools(); } catch (Exception ex) { Logger.Warning($"Failed to clear SQLite pools: {ex.Message}"); }
+                host.ProjectSessionScope.CloseConnectionsForTeardown();
             }
-        }
+            else
+            {
+                host.SqliteCache.Dispose();
+                if (!ActiveSessionRegistry.HasActiveSessions)
+                {
+                    try { SqliteConnection.ClearAllPools(); } catch (Exception ex) { Logger.Warning($"Failed to clear SQLite pools: {ex.Message}"); }
+                }
+            }
+        }).ConfigureAwait(false);
 
         RecordTeardownStage(TeardownStage.ReleaseFiles);
-        host.ReleaseFilesForTeardown();
-        await host.ReleaseFilesForTeardownAsync().ConfigureAwait(false);
-        if (host.ProjectSessionScope != null)
+        await RunOffUiThreadAsync(async () =>
         {
-            host.ProjectSessionScope.ReleaseFilesAndDisposeContextForTeardown();
-        }
-        else
-        {
-            host.PreviewResolutionCoordinatorService.Dispose();
-            host.ProjectSessionCoordinatorService.Dispose();
-            host.AssetsManager.Dispose(resetSharedState: !ActiveSessionRegistry.HasActiveSessions);
-        }
+            host.ReleaseFilesForTeardown();
+            await host.ReleaseFilesForTeardownAsync().ConfigureAwait(false);
+            if (host.ProjectSessionScope != null)
+            {
+                host.ProjectSessionScope.ReleaseFilesAndDisposeContextForTeardown();
+            }
+            else
+            {
+                host.PreviewResolutionCoordinatorService.Dispose();
+                host.ProjectSessionCoordinatorService.Dispose();
+                host.AssetsManager.Dispose(resetSharedState: !ActiveSessionRegistry.HasActiveSessions);
+            }
+        }).ConfigureAwait(false);
 
         RecordTeardownStage(TeardownStage.DisposeProjectContext, "release-handles");
         await RunOnUiThreadAsync(() =>
@@ -457,26 +474,29 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
             host.DisposeProjectContextForTeardown();
         }).ConfigureAwait(false);
 
-        _ownedResources.Dispose();
-        if (graphicsSynchronized)
+        await RunOffUiThreadAsync(async () =>
         {
-            host.RenderDeviceScope?.Dispose();
-        }
-        if (host.ProjectSessionScope != null)
-        {
-            await host.ProjectSessionScope.DisposeWorkspacesForTeardownAsync().ConfigureAwait(false);
-            await host.ProjectSessionScope.DisposeAsync().ConfigureAwait(false);
-        }
-        else if (host.WorkspaceScope != null)
-        {
-            await host.WorkspaceScope.DisposeAsync().ConfigureAwait(false);
-        }
+            _ownedResources.Dispose();
+            if (graphicsSynchronized)
+            {
+                host.RenderDeviceScope?.Dispose();
+            }
+            if (host.ProjectSessionScope != null)
+            {
+                await host.ProjectSessionScope.DisposeWorkspacesForTeardownAsync().ConfigureAwait(false);
+                await host.ProjectSessionScope.DisposeAsync().ConfigureAwait(false);
+            }
+            else if (host.WorkspaceScope != null)
+            {
+                await host.WorkspaceScope.DisposeAsync().ConfigureAwait(false);
+            }
 
-        host.OwnedCompositionRoot?.Dispose();
-        AsyncTaskObserver.Observe(
-            ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync(
-                clearSharedCaches: !ActiveSessionRegistry.HasActiveSessions),
-            "post-close-memory-reclaim");
+            host.OwnedCompositionRoot?.Dispose();
+            AsyncTaskObserver.Observe(
+                ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync(
+                    clearSharedCaches: !ActiveSessionRegistry.HasActiveSessions),
+                "post-close-memory-reclaim");
+        }).ConfigureAwait(false);
         return true;
     }
 
@@ -615,6 +635,24 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         return false;
     }
 
+    public static void FlushViewModelPersistence(MainWindowViewModel viewModel)
+    {
+        ArgumentNullException.ThrowIfNull(viewModel);
+        try { viewModel.WorkspaceTabs.FlushPendingSave(); }
+        catch (Exception ex) { Logger.Warning($"Failed to flush workspace tabs during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"); }
+        try { viewModel.SessionRecoveryService.FlushPendingCheckpoint(); }
+        catch (Exception ex) { Logger.Warning($"Failed to flush session recovery checkpoint during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"); }
+    }
+
+    public static async Task FlushViewModelPersistenceAsync(MainWindowViewModel viewModel)
+    {
+        ArgumentNullException.ThrowIfNull(viewModel);
+        try { await viewModel.WorkspaceTabs.FlushPendingSaveAsync().ConfigureAwait(false); }
+        catch (Exception ex) { Logger.Warning($"Failed to flush workspace tabs during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"); }
+        try { await viewModel.SessionRecoveryService.FlushPendingCheckpointAsync().ConfigureAwait(false); }
+        catch (Exception ex) { Logger.Warning($"Failed to flush session recovery checkpoint during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"); }
+    }
+
     private Task RunOnUiThreadAsync(Action action)
     {
         if (_uiDispatcher.CheckAccess())
@@ -624,6 +662,27 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         }
 
         return _uiDispatcher.InvokeAsync(action);
+    }
+
+    private Task RunOffUiThreadAsync(Action action)
+    {
+        if (!_uiDispatcher.CheckAccess())
+        {
+            action();
+            return Task.CompletedTask;
+        }
+
+        return Task.Run(action);
+    }
+
+    private Task RunOffUiThreadAsync(Func<Task> action)
+    {
+        if (!_uiDispatcher.CheckAccess())
+        {
+            return action();
+        }
+
+        return Task.Run(action);
     }
 
     // Maximum non-infinite TimeSpan accepted by Task.WaitAsync/Task.Delay (.NET Timer physical limit).
