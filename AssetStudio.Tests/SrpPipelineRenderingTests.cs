@@ -1100,10 +1100,23 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
     public void RealMultiVersionFixtures_Unity6000_3_6000_5_AndTuanjie2022_3_RenderLiveOnOpenGl(
         string corpusRoot, string relativePath, int expectedShaderCount)
     {
-        if (!IsLivePreviewAvailable())
-        {
-            return;
-        }
+        RenderLiveFixture(corpusRoot, relativePath, expectedShaderCount,
+            OperatingSystem.IsWindows() ? ShaderPreviewBackendKind.Direct3D11 : ShaderPreviewBackendKind.OpenGL);
+    }
+
+    [Theory]
+    [InlineData("Unity", "6000.3/fixture/StandaloneWindows64/lz4/fixture", 2)]
+    [InlineData("Unity", "6000.5/fixture/StandaloneWindows64/lz4/fixture", 2)]
+    [InlineData("Unity", "6000.5/player-mono/sharedassets0.assets", 3)]
+    [InlineData("Tuanjie", "2022.3.62t19/lz4/fixture", 2)]
+    public void VulkanRealMultiVersionFixturesRenderRepeatedFrames(string corpusRoot, string relativePath, int expectedShaderCount)
+    {
+        RenderLiveFixture(corpusRoot, relativePath, expectedShaderCount, ShaderPreviewBackendKind.Vulkan);
+    }
+
+    private void RenderLiveFixture(string corpusRoot, string relativePath, int expectedShaderCount, ShaderPreviewBackendKind backend)
+    {
+        GraphicsTestProfile.AssertBackendAvailable(backend);
 
         string path = Path.Combine(
             SyntheticSerializedFile.LocateRepositoryRoot(),
@@ -1139,13 +1152,29 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
                 VerifyDxbcChecksum(op.Pass.Fragment.Bytecode, $"{scene.ShaderName}/PS");
             }
 
-            using var device = CreateLivePreviewDevice();
+            using var device = GraphicsTestProfile.CreateDevice(backend);
             using var renderer = new ShaderPreviewRenderer(scene, device);
+            _output.WriteLine($"Rendering {scene.ShaderName} on {device.BackendName} with {relativePath}");
             var frame1 = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
+            var digest = System.Security.Cryptography.SHA256.HashData(frame1.RgbaPixels);
             var frame2 = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
 
             Assert.Equal(ShaderPreviewService.RenderSize, frame1.Width);
             Assert.Equal(ShaderPreviewService.RenderSize, frame1.Height);
+            Assert.Equal(digest, System.Security.Cryptography.SHA256.HashData(frame1.RgbaPixels));
+            Assert.Equal(frame1.RgbaPixels.Length, frame2.RgbaPixels.Length);
+            if (!frame1.RgbaPixels.AsSpan().SequenceEqual(frame2.RgbaPixels))
+            {
+                int first = -1, different = 0;
+                for (int i = 0; i < frame1.RgbaPixels.Length; i += 4)
+                {
+                    if (frame1.RgbaPixels.AsSpan(i, 4).SequenceEqual(frame2.RgbaPixels.AsSpan(i, 4))) continue;
+                    if (first < 0) first = i;
+                    different++;
+                }
+                _output.WriteLine($"{scene.ShaderName} differs at {different} pixels. First ({first / 4 % frame1.Width}, {first / 4 / frame1.Width}) " +
+                    $"{Convert.ToHexString(frame1.RgbaPixels.AsSpan(first, 4))} vs {Convert.ToHexString(frame2.RgbaPixels.AsSpan(first, 4))}");
+            }
             Assert.Equal(frame1.RgbaPixels, frame2.RgbaPixels);
             Assert.Equal(255, frame1.RgbaPixels[3]);
             Assert.Equal(255, frame1.RgbaPixels[^1]);
@@ -1189,10 +1218,12 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
                 matShader, mat, (_, _) => throw new InvalidDataException(),
                 manager.ResolveHandle, CancellationToken.None);
 
-            using var matDevice = CreateLivePreviewDevice();
+            using var matDevice = GraphicsTestProfile.CreateDevice(backend);
             using var matRenderer = new ShaderPreviewRenderer(matScene, matDevice);
             var matFrame = matRenderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
 
+            var repeatedMaterial = matRenderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
+            Assert.Equal(matFrame.RgbaPixels, repeatedMaterial.RgbaPixels);
             int size = matFrame.Width;
             int center = ((size / 2) * size + (size / 2)) * 4;
             int diff = Math.Abs(matFrame.RgbaPixels[center] - matFrame.RgbaPixels[0]) +
