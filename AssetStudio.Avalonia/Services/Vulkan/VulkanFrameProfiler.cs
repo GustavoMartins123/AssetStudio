@@ -37,14 +37,14 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
 
     private readonly VulkanPreviewDevice _device;
     private readonly VulkanContext _context;
-    private readonly Guid _generation = Guid.NewGuid();
+    private readonly Guid _generation;
     private readonly bool _useHostQueryReset;
     private readonly bool _useWriteTimestamp2;
     private readonly ulong _timestampMask;
     private readonly ulong _frequencyHz;
     private readonly double _millisecondsPerTick;
-    private readonly List<SlotEntry> _slots = new(VulkanContext.CommandRingSlots);
-    private readonly Queue<int> _pendingOrder = new(VulkanContext.CommandRingSlots);
+    private readonly List<SlotEntry> _slots;
+    private readonly Queue<int> _pendingOrder;
     private readonly double[] _lastValidMilliseconds = new double[TimestampCount];
     private int _nextSlot;
     private int _activeSlot = -1;
@@ -68,7 +68,10 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
     internal VulkanFrameProfiler(VulkanPreviewDevice device) : base(device)
     {
         _device = device;
+        _generation = device.Generation;
         _context = device.ProfilingContext;
+        _slots = new(_context.CommandSlotCount);
+        _pendingOrder = new(_context.CommandSlotCount);
         _useHostQueryReset = _context.Capabilities.SupportsHostQueryReset && _context.Api.ResetQueryPool != null;
         _useWriteTimestamp2 = _context.Capabilities.SupportsSynchronization2 && _context.Api.CmdWriteTimestamp2 != null;
         uint bits = _context.TimestampValidBits;
@@ -84,7 +87,7 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
 
         try
         {
-            for (int i = 0; i < VulkanContext.CommandRingSlots; i++)
+            for (int i = 0; i < _context.CommandSlotCount; i++)
             {
                 _slots.Add(new SlotEntry { Pool = CreatePool() });
             }

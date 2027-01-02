@@ -106,7 +106,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             _ => VK_ACCESS_2_SHADER_READ_BIT
         };
         _context.RecordGraphicsQueueAcquireBufferBarrier(cmd, buf.Buffer, 0UL, buf.AllocatedSize, dstStage, dstAccess);
-        buf.PendingTransferQueueAcquire = false;
+        buf.PendingTransferValue = 0;
         buf.LastUsedInBatchSeq = _batch.Sequence;
         _resources.PendingTransferAcquireBuffers.Remove(buf);
     }
@@ -128,7 +128,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             tex.CurrentLayout,
             (uint)tex.Desc.MipLevels,
             tex.ArrayLayers);
-        tex.PendingTransferQueueAcquire = false;
+        tex.PendingTransferValue = 0;
         tex.LastUsedInBatchSeq = _batch.Sequence;
         _resources.PendingTransferAcquireTextures.Remove(tex);
     }
@@ -282,8 +282,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             WaitForCompute();
         }
-        // Clear any transient ring redirection on destination buffer so subsequent reads see the GPU-copied base buffer.
-        if (dst.RingActiveBuffer != 0)
+        // A realigned uniform descriptor holds a copy, even if the backing did not change.
+        bool redirected = dst.RingActiveBuffer != 0;
+        if (redirected)
         {
             dst.RingActiveSlot = -1;
             dst.RingActiveBuffer = 0;
@@ -292,8 +293,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
             dst.RingDataBytes = 0;
             dst.RingCpuShadowLength = 0;
             _resources.RingBackedBuffers.Remove(dst);
-            MarkSetsForBufferDirty(dst.Handle);
         }
+        if (redirected || dst.Kind == PreviewBufferKind.Constant)
+            MarkSetsForBufferDirty(dst.Handle);
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
         // Prevent WAR hazards when overwriting a destination buffer that earlier draws/dispatches in this batch are still reading.
@@ -314,9 +316,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,
                 0, 0, null, 1, &preBarrier, 0, null);
+            _directBufferBarriers += 1;
+            _directBarrierGroups++;
         }
         var region = new VkBufferCopy { SrcOffset = (ulong)srcByteOffset, DstOffset = (ulong)dstByteOffset, Size = (ulong)byteCount };
         _dev.CmdCopyBuffer(cmd, src.Buffer, dst.Buffer, 1, &region);
+        dst.LastTransferWriteSequence = _batch.Sequence;
         var barrier = new VkBufferMemoryBarrier
         {
             SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -331,6 +336,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
         _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
             0, 0, null, 1, &barrier, 0, null);
+        _directBufferBarriers += 1;
+        _directBarrierGroups++;
         src.LastUsedInBatchSeq = _batch.Sequence;
         dst.LastUsedInBatchSeq = _batch.Sequence;
     }
@@ -480,6 +487,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 };
                 nint cmdResolve = EnsureBatchRecording();
                 EndActiveRenderPass();
+                tex.LastUsedInBatchSeq = _batch.Sequence;
                 _context.TransitionImageLayout(cmdResolve, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
                 _context.TransitionImageLayout(cmdResolve, tempResolved.Image, tempResolved.Format.AspectMask, tempResolved.CurrentLayout,
@@ -655,6 +663,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             };
             nint cmdBlit = EnsureBatchRecording();
             EndActiveRenderPass();
+            readSource.LastUsedInBatchSeq = _batch.Sequence;
             _context.TransitionImageLayout(cmdBlit, readSource.Image, readSource.Format.AspectMask, readSource.CurrentLayout,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (uint)readSource.Desc.MipLevels, readSource.ArrayLayers);
             _context.TransitionImageLayout(cmdBlit, tempBlit.Image, VK_IMAGE_ASPECT_COLOR_BIT, tempBlit.CurrentLayout,
@@ -671,10 +680,6 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
         finally
         {
-            if (readbackBytesUsed > 0)
-            {
-                _readback.RecordCompletedUse(_context, readbackBytesUsed, "vkMapMemory(ReadbackShrink)");
-            }
             if (tempBlit != null)
             {
                 _targets.ReturnTempTexture(tempBlit);
@@ -683,15 +688,24 @@ internal sealed unsafe partial class VulkanPreviewDevice
             {
                 _targets.ReturnTempTexture(tempResolved);
             }
+            // Return both intermediates before a staging resize can fail.
+            if (readbackBytesUsed > 0)
+            {
+                _readback.RecordCompletedUse(_context, readbackBytesUsed, "vkMapMemory(ReadbackShrink)");
+            }
         }
     }
 
     private void CopyImageToStagingBuffer(VkTextureResource src, int width, int height, int bytesPerPixel, uint aspectMask, out int byteCount)
     {
         byteCount = checked(width * height * bytesPerPixel);
+        // A deferred MSAA clear can fail while creating its framebuffer. Finish those
+        // allocations before recording any reference to the reusable readback buffer.
+        MaterializeAllPendingClears();
         if (_readback.Capacity < byteCount)
         {
-            FlushPendingCommands();
+            // This staging buffer belongs exclusively to synchronous reads. Its previous copy
+            // completed before returning to the caller. Record the new copy with its producer.
             _readback.EnsureCapacity(_context, byteCount, "vkMapMemory(Readback)");
         }
 
@@ -712,12 +726,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
+        src.LastUsedInBatchSeq = _batch.Sequence;
         _context.TransitionImageLayout(cmd, src.Image, src.Format.AspectMask, src.CurrentLayout,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (uint)src.Desc.MipLevels, src.ArrayLayers);
         var profiler = ActiveProfiler is { IsFinalCopy: true } active ? active : null;
         profiler?.BeginTransfer(byteCount);
         _dev.CmdCopyImageToBuffer(cmd, src.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _readback.Buffer, 1, &region);
+        _context.SubmissionJournal?.RecordImageReadback(byteCount);
         profiler?.EndTransfer();
+        _context.EmitBufferBarrier2(cmd, _readback.Buffer, 0, (ulong)byteCount,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
         src.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         FlushPendingCommands();
         _readback.InvalidateAfterGpuWrite(_context, 0UL, (ulong)byteCount);

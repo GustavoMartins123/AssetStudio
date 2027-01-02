@@ -90,6 +90,7 @@ internal static unsafe class VulkanApi
     internal const uint VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO = 33;
     internal const uint VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO = 34;
     internal const uint VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET = 35;
+    internal const uint VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET = 36;
     internal const uint VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO = 37;
     internal const uint VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO = 38;
     internal const uint VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39;
@@ -2425,6 +2426,20 @@ internal static unsafe class VulkanApi
         public VkDescriptorImageInfo* PImageInfo;
         public VkDescriptorBufferInfo* PBufferInfo;
         public ulong* PTexelBufferView;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkCopyDescriptorSet
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong SrcSet;
+        public uint SrcBinding;
+        public uint SrcArrayElement;
+        public ulong DstSet;
+        public uint DstBinding;
+        public uint DstArrayElement;
+        public uint DescriptorCount;
     }
 
     [StructLayout(LayoutKind.Sequential)]

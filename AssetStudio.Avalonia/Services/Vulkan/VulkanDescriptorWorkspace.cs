@@ -14,6 +14,8 @@ internal sealed class VulkanDescriptorWorkspace
     internal ulong[] ScratchTexelBufferViews = new ulong[32];
     internal byte[] ScratchTemplateData = new byte[4096];
     internal VkWriteDescriptorSet[] ScratchWrites = new VkWriteDescriptorSet[32];
+    internal readonly List<(int Index, PersistentDescriptorSlot Slot)> BindlessChanges = new();
+    internal readonly List<VkCopyDescriptorSet> BindlessCopies = new();
     internal readonly List<VkTextureResource> ScratchSampledTextures = new(32);
     internal readonly List<VkTextureResource> ScratchStorageTextures = new(16);
     internal readonly List<VkSamplerResource> ScratchSamplers = new(16);
@@ -34,8 +36,11 @@ internal sealed class VulkanDescriptorWorkspace
     internal readonly List<ulong> PersistentSamplersScratch = new(16);
     internal readonly List<ulong> PersistentTexelViewsScratch = new(8);
 
-    internal void ClearScratch()
+    internal bool ForAsyncCompute { get; private set; }
+
+    internal void ClearScratch(bool asynchronous = false)
     {
+        ForAsyncCompute = asynchronous;
         ScratchSampledTextures.Clear();
         ScratchStorageTextures.Clear();
         ScratchSamplers.Clear();

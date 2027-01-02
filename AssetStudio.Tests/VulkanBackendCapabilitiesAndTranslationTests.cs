@@ -321,9 +321,7 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
     [Fact]
     public void VulkanPreviewDevice_BindlessSparseUpdateAfterBindAndMdi_MatchDirectDrawsWithZeroPerFrameOverhead()
     {
-        if (!EnsureVulkanAvailable()) return;
-
-        using var device = new VulkanPreviewDevice(forceSoftware: false);
+        using var device = new VulkanPreviewDevice(GraphicsTestProfile.Software);
         const int size = 128;
         const int drawCount = 32;
 
@@ -919,14 +917,27 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
             // Draw 1 (left strip): set 0 UBO=(1,1,1,1), set 1 slot 0=red -> (255, 0, 0, 255)
             device.DrawIndexed(6, 0);
 
-            // Overwrite set 1 slot 0 in-place within the SAME batch -> forces FlushPendingCommands() inside ResolvePersistentBindlessSet!
-            // Set 0 transient UBO descriptor set MUST survive because bindless sets resolve before transient allocation.
+            var beforeOverwrite = device.Stats;
             device.SetTexture(ShaderPreviewProgramKind.Pixel, set1Slot0, texYellow);
             device.DrawIndexed(6, 6);
+            var afterOverwrite = device.Stats;
+            Assert.Equal(beforeOverwrite.Submissions, afterOverwrite.Submissions);
+            Assert.Equal(beforeOverwrite.GpuWaits, afterOverwrite.GpuWaits);
+            Assert.Equal(1, device.BindlessSetVersions);
 
-            // Mutate set 0 UBO in the SAME post-flush batch -> verifies UBO LastUsedInBatchSeq was stamped with post-flush _batchSeq!
+            // The original UBO and the earlier bindless version remain live in this batch.
             device.UpdateBuffer<NumericsVector4>(ubo, [new NumericsVector4(0.5f, 0.25f, 1f, 1f)]);
             device.DrawIndexed(6, 12);
+
+            // Sample the unchanged slot from the new allocation before submission.
+            var copiedTarget = device.CreateTexture(new PreviewTextureDesc(size, size, PreviewTextureFormat.Rgba8Unorm,
+                PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+            for (int i = 5; i < verts.Length; i += 6) verts[i] = 1;
+            var copiedVertices = device.CreateBuffer<float>(verts, PreviewBufferKind.Vertex, mutable: true);
+            device.SetRenderPass(new PreviewRenderPassDesc(copiedTarget, default, pipe, 0, 0, size, size));
+            device.SetGeometry(copiedVertices, ibHandle, 24, PreviewPrimitiveTopology.TriangleList);
+            device.DrawIndexed(6, 6);
+            Assert.Equal(beforeOverwrite.Submissions, device.Stats.Submissions);
 
             byte[] pixels = device.ReadPixels(rt, size, size, PreviewTextureFormat.Rgba8Unorm);
 
@@ -947,6 +958,10 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
             Assert.InRange(pixels[rightOff + 0], (byte)125, (byte)130);
             Assert.InRange(pixels[rightOff + 1], (byte)61, (byte)66);
             Assert.InRange(pixels[rightOff + 2], (byte)0, (byte)2);
+            var copied = device.ReadPixels(copiedTarget, size, size, PreviewTextureFormat.Rgba8Unorm);
+            Assert.Equal(0, copied[midOff]);
+            Assert.InRange(copied[midOff + 1], (byte)61, (byte)66);
+            Assert.Equal(0, copied[midOff + 2]);
         }
     }
 

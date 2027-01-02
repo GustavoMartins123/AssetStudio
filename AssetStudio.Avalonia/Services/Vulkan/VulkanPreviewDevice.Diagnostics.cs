@@ -324,6 +324,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     internal void ResetStats()
     {
+        _counterEpoch++;
         _context.ResetCounters();
         _translator.ResetCounters();
         _drawCalls = 0;
@@ -334,6 +335,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
         _pipelines.PipelinesCreatedDuringDraw = 0;
         _descriptorSetsAllocated = 0;
         _descriptorSetsReused = 0;
+        DescriptorShadowHits = 0;
+        DynamicOffsetReuses = 0;
+        _directOffsetDraws = 0;
+        _secondaryIndexedDraws = _overlappingSurfacePasses = _surfaceRecordTicks = 0;
+        SecondaryCommandBuffersRecorded = 0;
+        _asyncCullDispatches = 0;
+        DescriptorWrites = 0;
+        UniformRepacks = 0;
+        DynamicOffsetsBound = 0;
+        PushDescriptorWrites = 0;
+        BindlessSetVersions = 0;
         _bindlessDescriptorUpdates = 0;
         _targets.FramebuffersCreated = 0;
     }

@@ -12,7 +12,7 @@ namespace AssetStudio.Avalonia.Services.Vulkan;
 /// off-frame DXBC/GLSL translation, batched command recording with render-pass coalescing,
 /// real capability-gated bindless descriptor indexing, and Multi-Draw Indirect.
 /// </summary>
-internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
+internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice, IPreviewSurfaceRecorder
 {
     private const int DummyBufferBytes = 65536;
 
@@ -22,6 +22,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     private readonly VulkanContext _context;
     private readonly DeviceDispatch _dev;
     internal string AdapterName => _caps.DeviceName;
+    internal uint MaxUniformBufferRange => _limits.MaxUniformBufferRange;
 
     internal GpuFrameProfiler? ActiveProfiler
     {
@@ -71,6 +72,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     public ShaderPreviewBackendKind BackendKind => ShaderPreviewBackendKind.Vulkan;
     public PreviewDeviceCapabilities Capabilities { get; }
     internal VulkanContextCapabilities ContextCapabilities => _caps;
+    internal bool AsyncCullingEnabled { get; }
     internal VulkanZeroCopyCapabilities ZeroCopyCapabilities => _context.ZeroCopyCapabilities;
     internal VulkanShaderTargetProfile ShaderTargetProfile => _shaderTargetProfile;
     internal VulkanShaderTranslator ShaderTranslator => _translator;
@@ -86,119 +88,152 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     internal VulkanPreviewDevice(VulkanContextOptions options)
     {
         _context = VulkanContext.Create(options);
-        _dev = _context.Api;
-        _caps = _context.Capabilities;
-        _batch = new VulkanCommandBatch(_context);
-        _compute = new VulkanComputeSubmission(_context);
-        _barriers = new VulkanImageBarriers(_dev);
-        _retirement = new VulkanResourceRetirement(_context, _batch)
-        {
-            OnFreeBindlessSet = UnregisterPersistentBindlessSet
-        };
-        _targets = new VulkanRenderTargetCache(_context, _retirement);
-        _formats = new VulkanTextureFormats(_caps);
-        _uploads = new VulkanUploadRing(_context, _retirement);
-        _context.OnSlotCompleted = OnContextSlotCompleted;
-        _context.MemoryAllocator.SetRecoveryHooks(PollDeferredDestructionsForRecovery, TrimForOomRecovery);
-
-        VkPhysicalDeviceProperties physProps = default;
-        _context.InstanceApi.GetPhysicalDeviceProperties(_context.PhysicalDevice, &physProps);
-        _limits = physProps.Limits;
-        VkPhysicalDeviceFeatures supportedFeatures = default;
-        _context.InstanceApi.GetPhysicalDeviceFeatures(_context.PhysicalDevice, &supportedFeatures);
-        int uboAlignment = (int)Math.Clamp(physProps.Limits.MinUniformBufferOffsetAlignment, 16UL, 4096UL);
-        _uboOffsetAlignment = Math.Max(16UL, physProps.Limits.MinUniformBufferOffsetAlignment);
-
-        _artifactHub = options.ArtifactShareHub ?? ShaderArtifactShareHub.Default;
-        _shaderTargetProfile = VulkanShaderTargetProfile.FromCapabilities(_caps, supportedFeatures.ImageCubeArray != 0);
-        _translator = new VulkanShaderTranslator(_shaderTargetProfile, _artifactHub);
-
-        BackendName = $"Vulkan {_caps.ApiMajor}.{_caps.ApiMinor}";
-        Capabilities = new PreviewDeviceCapabilities(
-            SupportsCompute: _caps.SupportsCompute,
-            SupportsAppendBuffer: _caps.SupportsFragmentStoresAndAtomics,
-            SupportsVertexRenderTargetArrayIndex: _caps.SupportsShaderOutputLayer,
-            SupportsClipControlZeroToOne: true,
-            SupportsS3tc: _caps.SupportsTextureCompressionBc,
-            SupportsRgtc: _caps.SupportsTextureCompressionBc,
-            SupportsBptc: _caps.SupportsTextureCompressionBc,
-            MaxMsaaSamples: _caps.MaxMsaaSamples,
-            IsSoftwareRenderer: _caps.IsSoftwareRenderer,
-            SupportsNativeSpirV: true,
-            SupportsNativeDxil: false,
-            SupportsSeparateSamplers: true,
-            MaxColorAttachments: Math.Min(8, _caps.MaxColorAttachments),
-            SupportsConstantBufferRange: true,
-            ConstantBufferOffsetAlignment: uboAlignment,
-            SupportsMapNoOverwriteCb: true,
-            SupportsInstancedDrawing: true,
-            SupportsIndirectDrawing: true,
-            SupportsIndex16: true,
-            SupportsIndexBufferOffset: true,
-            MaxMultiDrawIndirectCount: _caps.MaxDrawIndirectCount,
-            MaxBindlessTextures: _caps.MaxBindlessTextures,
-            SupportsIndirectCount: _caps.DrawIndirectCount,
-            SupportsAsyncCompute: _caps.AsyncCompute,
-            SupportsParallelRecording: true,
-            SupportsPartiallyBoundDescriptors: _caps.SupportsPartiallyBoundDescriptors,
-            SupportsUpdateAfterBindDescriptors: _caps.SupportsUpdateAfterBindSampledImages,
-            SupportsVariableDescriptorCount: _caps.SupportsVariableDescriptorCount,
-            SupportsZeroCopyPresentation: _caps.SupportsZeroCopyPresentation,
-            ZeroCopyHandleType: _caps.ZeroCopyHandleType,
-            SupportsZeroCopyExternalSemaphores: _caps.SupportsZeroCopyExternalSemaphores,
-            SupportsEtc2: _caps.SupportsTextureCompressionEtc2,
-            SupportsAstcLdr: _caps.SupportsTextureCompressionAstcLdr,
-            MaxTexture2DDimension: (int)Math.Min(int.MaxValue, _limits.MaxImageDimension2D))
-        {
-            SupportsDrawIndirectFirstInstance = _caps.DrawIndirectFirstInstance,
-            SupportsNativeTexelBuffers = _dev.CreateBufferView != null && _dev.DestroyBufferView != null,
-            SupportsPushConstants = _caps.MaxPushConstantsSize > 0u && _dev.CmdPushConstants != null,
-            SupportsGlobalBindlessHeap = _caps.BindlessTextures && _caps.SupportsPartiallyBoundDescriptors && _caps.SupportsUpdateAfterBindSampledImages && _caps.MaxBindlessTextures > 0,
-            SupportsDynamicRendering = _caps.SupportsDynamicRendering && _dev.CmdBeginRendering != null && _dev.CmdEndRendering != null,
-            SupportsSynchronization2 = _caps.SupportsSynchronization2 && _dev.CmdPipelineBarrier2 != null && _dev.QueueSubmit2 != null,
-            SupportsTimelineSemaphore = _caps.SupportsTimelineSemaphore && _dev.WaitSemaphores != null && _dev.SignalSemaphore != null && _dev.GetSemaphoreCounterValue != null,
-            SupportsDedicatedAsyncCompute = _caps.HasDedicatedComputeFamily && _context.AsyncComputeQueue != 0,
-            SupportsDedicatedTransferQueue = _caps.HasDedicatedTransferFamily && _context.HasDedicatedTransferQueue,
-            SupportsExtendedDynamicState = _caps.SupportsExtendedDynamicState && _dev.CmdSetCullMode != null && _dev.CmdSetFrontFace != null && _dev.CmdSetPrimitiveTopology != null
-        };
-
-        _persistentDescriptors = new VulkanPersistentDescriptorCache(_context, IsBatchSequenceInUse);
-        _texelBufferViews = new VulkanTexelBufferViewCache(
-            _context,
-            _limits.MinTexelBufferOffsetAlignment,
-            IsBatchSequenceInUse,
-            (view, retireSeq) => _persistentDescriptors.InvalidateTexelView(view, retireSeq));
-        _uploads.SetChunkBufferDestroyedCallback(buf =>
-        {
-            _texelBufferViews.InvalidateBuffer(buf, 0UL);
-            _persistentDescriptors.InvalidateBuffer(buf, 0UL);
-        });
-        _uploads.SetChunkRewoundCallback(buf =>
-        {
-            _texelBufferViews.InvalidateBuffer(buf, 0UL);
-            _persistentDescriptors.InvalidateBuffer(buf, 0UL);
-        });
-        if (Capabilities.SupportsGlobalBindlessHeap)
-        {
-            _globalBindlessHeap = new VulkanGlobalBindlessHeap(_context, _caps, _limits);
-        }
-
-        var reflector = new VulkanSpirVReflector(_shaderTargetProfile.MaxSpirVVersion, _limits,
-            _caps.SupportsUpdateAfterBindSampledImages, Capabilities, _artifactHub);
-        _layouts = new VulkanPipelineLayouts(_context, _caps, _limits);
-        _pipelines = new VulkanPipelineLibrary(_context, _caps, _shaderTargetProfile, _translator,
-            reflector, _layouts, _formats, _targets, _artifactHub);
-
         try
         {
+            _recorderPoolsBySlot = CreateRecorderPools(_context.CommandSlotCount);
+            _dev = _context.Api;
+            _caps = _context.Capabilities;
+            if (options.AsyncCulling && (!_caps.AsyncCompute || !_context.UsesTimelineSync || _caps.IsSoftwareRenderer))
+                throw new NotSupportedException("Asynchronous Vulkan culling requires a hardware compute queue and timeline semaphores.");
+            AsyncCullingEnabled = options.AsyncCulling;
+            _batch = new VulkanCommandBatch(_context);
+            _compute = new VulkanComputeSubmission(_context);
+            _barriers = new VulkanImageBarriers(_dev);
+            _retirement = new VulkanResourceRetirement(_context, _batch)
+            {
+                OnFreeBindlessSet = UnregisterPersistentBindlessSet
+            };
+            _targets = new VulkanRenderTargetCache(_context, _retirement);
+            _formats = new VulkanTextureFormats(_caps);
+            _uploads = new VulkanUploadRing(_context, _retirement);
+            VkPhysicalDeviceProperties physProps = default;
+            _context.InstanceApi.GetPhysicalDeviceProperties(_context.PhysicalDevice, &physProps);
+            _limits = physProps.Limits;
+            VkPhysicalDeviceFeatures supportedFeatures = default;
+            _context.InstanceApi.GetPhysicalDeviceFeatures(_context.PhysicalDevice, &supportedFeatures);
+            _uboOffsetAlignment = Math.Max(16UL, physProps.Limits.MinUniformBufferOffsetAlignment);
+            int uboAlignment = checked((int)_uboOffsetAlignment);
+
+            _artifactHub = options.ArtifactShareHub ?? ShaderArtifactShareHub.Default;
+            _shaderTargetProfile = VulkanShaderTargetProfile.FromCapabilities(_caps, supportedFeatures.ImageCubeArray != 0);
+            _translator = new VulkanShaderTranslator(_shaderTargetProfile, _artifactHub);
+
+            BackendName = $"Vulkan {_caps.ApiMajor}.{_caps.ApiMinor}";
+            Capabilities = new PreviewDeviceCapabilities(
+                SupportsCompute: _caps.SupportsCompute,
+                SupportsAppendBuffer: _caps.SupportsFragmentStoresAndAtomics,
+                SupportsVertexRenderTargetArrayIndex: _caps.SupportsShaderOutputLayer,
+                SupportsClipControlZeroToOne: true,
+                SupportsS3tc: _caps.SupportsTextureCompressionBc,
+                SupportsRgtc: _caps.SupportsTextureCompressionBc,
+                SupportsBptc: _caps.SupportsTextureCompressionBc,
+                MaxMsaaSamples: _caps.MaxMsaaSamples,
+                IsSoftwareRenderer: _caps.IsSoftwareRenderer,
+                SupportsNativeSpirV: true,
+                SupportsNativeDxil: false,
+                SupportsSeparateSamplers: true,
+                MaxColorAttachments: Math.Min(8, _caps.MaxColorAttachments),
+                SupportsConstantBufferRange: true,
+                ConstantBufferOffsetAlignment: uboAlignment,
+                SupportsMapNoOverwriteCb: true,
+                SupportsInstancedDrawing: true,
+                SupportsIndirectDrawing: true,
+                SupportsIndex16: true,
+                SupportsIndexBufferOffset: true,
+                MaxMultiDrawIndirectCount: _caps.MaxDrawIndirectCount,
+                MaxBindlessTextures: _caps.MaxBindlessTextures,
+                SupportsIndirectCount: _caps.DrawIndirectCount,
+                SupportsAsyncCompute: _caps.AsyncCompute,
+                SupportsParallelRecording: true,
+                SupportsPartiallyBoundDescriptors: _caps.SupportsPartiallyBoundDescriptors,
+                SupportsUpdateAfterBindDescriptors: _caps.SupportsUpdateAfterBindSampledImages,
+                SupportsVariableDescriptorCount: _caps.SupportsVariableDescriptorCount,
+                SupportsZeroCopyPresentation: _caps.SupportsZeroCopyPresentation,
+                ZeroCopyHandleType: _caps.ZeroCopyHandleType,
+                SupportsZeroCopyExternalSemaphores: _caps.SupportsZeroCopyExternalSemaphores,
+                SupportsEtc2: _caps.SupportsTextureCompressionEtc2,
+                SupportsAstcLdr: _caps.SupportsTextureCompressionAstcLdr,
+                MaxTexture2DDimension: (int)Math.Min(int.MaxValue, _limits.MaxImageDimension2D))
+            {
+                SupportsDrawIndirectFirstInstance = _caps.DrawIndirectFirstInstance,
+                SupportsBufferRangeUpdate = true,
+                SupportsNativeTexelBuffers = _dev.CreateBufferView != null && _dev.DestroyBufferView != null,
+                SupportsPushConstants = _caps.MaxPushConstantsSize > 0u && _dev.CmdPushConstants != null,
+                SupportsGlobalBindlessHeap = _caps.BindlessTextures && _caps.SupportsPartiallyBoundDescriptors && _caps.SupportsUpdateAfterBindSampledImages && _caps.MaxBindlessTextures > 0,
+                SupportsDynamicRendering = _caps.SupportsDynamicRendering && _dev.CmdBeginRendering != null && _dev.CmdEndRendering != null,
+                SupportsSynchronization2 = _caps.SupportsSynchronization2 && _dev.CmdPipelineBarrier2 != null && _dev.QueueSubmit2 != null,
+                SupportsTimelineSemaphore = _caps.SupportsTimelineSemaphore && _dev.WaitSemaphores != null && _dev.SignalSemaphore != null && _dev.GetSemaphoreCounterValue != null,
+                SupportsDedicatedAsyncCompute = _caps.HasDedicatedComputeFamily && _context.AsyncComputeQueue != 0,
+                SupportsDedicatedTransferQueue = _caps.HasDedicatedTransferFamily && _context.HasDedicatedTransferQueue,
+                SupportsExtendedDynamicState = _caps.SupportsExtendedDynamicState && _dev.CmdSetCullMode != null && _dev.CmdSetFrontFace != null && _dev.CmdSetPrimitiveTopology != null
+            };
+
+            _persistentDescriptors = new VulkanPersistentDescriptorCache(_context, IsBatchSequenceInUse);
+            _texelBufferViews = new VulkanTexelBufferViewCache(
+                _context,
+                _limits.MinTexelBufferOffsetAlignment,
+                IsBatchSequenceInUse,
+                (view, retireSeq) => _persistentDescriptors.InvalidateTexelView(view, retireSeq));
+            _uploads.SetChunkBufferDestroyedCallback(buf =>
+            {
+                _texelBufferViews.InvalidateBuffer(buf, 0UL);
+                _persistentDescriptors.InvalidateBuffer(buf, 0UL);
+                InvalidatePersistentBindlessBuffer(buf);
+            });
+            _uploads.SetChunkRewoundCallback(buf =>
+            {
+                _texelBufferViews.InvalidateBuffer(buf, 0UL);
+                _persistentDescriptors.RewindBuffer(buf);
+                InvalidatePersistentBindlessBuffer(buf);
+            });
+            var reflector = new VulkanSpirVReflector(_shaderTargetProfile.MaxSpirVVersion, _limits,
+                _caps.SupportsUpdateAfterBindSampledImages, Capabilities, _artifactHub);
+            _layouts = new VulkanPipelineLayouts(_context, _caps, _limits);
+            _pipelines = new VulkanPipelineLibrary(_context, _caps, _shaderTargetProfile, _translator,
+                reflector, _layouts, _formats, _targets, _artifactHub)
+            {
+                UseClassicRenderPasses = options.UseClassicRenderPasses
+            };
+
+            _context.OnSlotCompleted = OnContextSlotCompleted;
+            _context.MemoryAllocator.SetRecoveryHooks(PollDeferredDestructionsForRecovery, TrimForOomRecovery);
+
             using (_context.EnterScope())
             {
+                if (Capabilities.SupportsGlobalBindlessHeap)
+                {
+                    _globalBindlessHeap = new VulkanGlobalBindlessHeap(_context, _caps, _limits);
+                }
                 InitializeFallbackResources();
             }
         }
-        catch
+        catch (Exception initializationError)
         {
-            Dispose();
+            try
+            {
+                if (_pipelines != null)
+                {
+                    Dispose();
+                }
+                else
+                {
+                    // No device-owned commands or heap exist before the pipeline
+                    // library is constructed. The context still owns native handles.
+                    try
+                    {
+                        _texelBufferViews?.Dispose();
+                        _persistentDescriptors?.Dispose();
+                    }
+                    finally
+                    {
+                        _context.Dispose();
+                    }
+                }
+            }
+            catch (Exception cleanupError)
+            {
+                throw new AggregateException("Vulkan device initialization and cleanup failed.", initializationError, cleanupError);
+            }
             throw;
         }
     }
@@ -401,7 +436,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         {
             _context.OnSlotCompleted = null;
             _context.ActiveProfiler = null;
-            _translator.ClearCache();
+            RunCleanup(_translator.ClearCache);
             try
             {
                 _context.Dispose();

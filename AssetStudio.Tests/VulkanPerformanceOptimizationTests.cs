@@ -17,20 +17,6 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
 
-    private static readonly Lazy<(bool Available, string? Reason)> VulkanAvailability = new(static () =>
-    {
-        bool available = VulkanPreviewDevice.IsAvailable(out string? reason, forceSoftware: false);
-        return (available, reason);
-    });
-
-    private bool EnsureVulkanAvailable()
-    {
-        var (available, reason) = VulkanAvailability.Value;
-        if (available) return true;
-        _output.WriteLine($"Skipping live Vulkan GPU test: {reason}");
-        return false;
-    }
-
     [Fact]
     public void CommandRingAndZeroCopyRing_AreTripleBuffered()
     {
@@ -41,9 +27,7 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
     [Fact]
     public void DynamicUniformBuffers_ReuseSingleDescriptorSetAcrossManyRingOffsets_WithExactPixelParity()
     {
-        if (!EnsureVulkanAvailable()) return;
-
-        using var device = new VulkanPreviewDevice(forceSoftware: false);
+        using var device = new VulkanPreviewDevice(GraphicsTestProfile.Software);
         using var scope = device.EnterContextScope();
         const int size = 64;
         const int stripCount = 16;
@@ -100,8 +84,9 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
         var stats = device.Stats;
 
         _output.WriteLine($"Dynamic UBO 16-offset stats: dsAlloc={stats.DescriptorSetsAllocated}, dsReuse={stats.DescriptorSetsReused}, rp={stats.RenderPassesBegun}, sub={stats.Submissions}");
-        Assert.Equal(1, stats.DescriptorSetsAllocated);
-        Assert.Equal(stripCount - 1, stats.DescriptorSetsReused);
+        Assert.Equal(0, stats.DescriptorSetsAllocated);
+        Assert.Equal(stripCount, stats.DescriptorSetsReused);
+        Assert.Equal(0, device.DescriptorWrites);
         Assert.Equal(1, stats.RenderPassesBegun);
         Assert.Equal(1, stats.Submissions);
 
@@ -121,9 +106,7 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
     [Fact]
     public void UpdateBufferMidRenderPass_DoesNotBreakRenderPassOrStall_AndPersistsAcrossFrames()
     {
-        if (!EnsureVulkanAvailable()) return;
-
-        using var device = new VulkanPreviewDevice(forceSoftware: false);
+        using var device = new VulkanPreviewDevice(GraphicsTestProfile.Software);
         using var scope = device.EnterContextScope();
         const int size = 64;
 
@@ -189,9 +172,7 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
     [Fact]
     public void MapDynamicBufferDiscard_OrphansWithoutMidFrameFlushOrGpuWait()
     {
-        if (!EnsureVulkanAvailable()) return;
-
-        using var device = new VulkanPreviewDevice(forceSoftware: false);
+        using var device = new VulkanPreviewDevice(GraphicsTestProfile.Software);
         using var scope = device.EnterContextScope();
         const int size = 32;
 
@@ -205,6 +186,8 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
         var cb = device.CreateBuffer(new byte[256], PreviewBufferKind.Constant, mutable: true);
         var pipe = CreateSolidColorUboPipeline(device);
 
+        var writer = Assert.IsAssignableFrom<IPreviewBufferRangeWriter>(device);
+        Assert.True(writer.CanRewindConstantBuffer(cb));
         device.ResetStats();
         for (int i = 0; i < 3; i++)
         {
@@ -222,6 +205,7 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
             device.SetGeometry(vb, ib, 12, PreviewPrimitiveTopology.TriangleList);
             device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 0, cb, 0, 256);
             device.DrawIndexed(6, 0);
+            Assert.False(writer.CanRewindConstantBuffer(cb));
             if (i < 2)
             {
                 device.SubmitOffscreenFrame();
@@ -233,6 +217,7 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
         Assert.Equal(0, device.Stats.GpuWaits);
 
         byte[] px = device.ReadPixels(rt, size, size, PreviewTextureFormat.Rgba8Unorm);
+        Assert.True(writer.CanRewindConstantBuffer(cb));
         int center = ((size / 2) * size + (size / 2)) * 4;
         Assert.InRange(px[center + 0], (byte)0, (byte)2);
         Assert.InRange(px[center + 1], (byte)0, (byte)2);
@@ -242,9 +227,7 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
     [Fact]
     public void DeferredResourceDestruction_DoesNotStallInFlightFrames_AndReclaimsAfterFence()
     {
-        if (!EnsureVulkanAvailable()) return;
-
-        using var device = new VulkanPreviewDevice(forceSoftware: false);
+        using var device = new VulkanPreviewDevice(GraphicsTestProfile.Software);
         using var scope = device.EnterContextScope();
         const int size = 32;
 
@@ -284,9 +267,7 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
     [Fact]
     public void MemorySlabSuballocator_SuballocatesCoalescesAndFallsBackForOversized()
     {
-        if (!EnsureVulkanAvailable()) return;
-
-        using var device = new VulkanPreviewDevice(forceSoftware: false);
+        using var device = new VulkanPreviewDevice(GraphicsTestProfile.Software);
         using var scope = device.EnterContextScope();
 
         int slabsBefore = device.MemoryAllocator.SlabCount;
@@ -342,12 +323,10 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
         Assert.False(VulkanContext.IsValidPipelineCacheHeader(validBlob, 0x1002u, 0x7480u, wrongUuid));
         Assert.False(VulkanContext.IsValidPipelineCacheHeader(validBlob.AsSpan(0, 16), 0x1002u, 0x7480u, uuid));
 
-        if (!EnsureVulkanAvailable()) return;
-
         string tempPath = Path.Combine(Path.GetTempPath(), $"AssetStudio_VkCacheTest_{Guid.NewGuid():N}.bin");
         try
         {
-            using var device = new VulkanPreviewDevice(forceSoftware: false);
+            using var device = new VulkanPreviewDevice(GraphicsTestProfile.Software);
             using var scope = device.EnterContextScope();
             _ = CreateSolidColorUboPipeline(device);
             bool saved = device.TrySavePipelineCache(tempPath);
@@ -368,9 +347,8 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
     [Fact]
     public void ShaderOutputLayerCapability_MatchesContextCapabilities_AndTranslatorFailsExplicitlyWhenUnsupported()
     {
-        if (EnsureVulkanAvailable())
+        using (var device = new VulkanPreviewDevice(GraphicsTestProfile.Software))
         {
-            using var device = new VulkanPreviewDevice(forceSoftware: false);
             Assert.Equal(device.ContextCapabilities.SupportsShaderOutputLayer, device.Capabilities.SupportsVertexRenderTargetArrayIndex);
         }
 
@@ -442,9 +420,7 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
     [Fact]
     public void CompactUnityInstancedCbCs_ReadsIndirectArgsAtScalarUintElementIndex_OnVulkan()
     {
-        if (!EnsureVulkanAvailable()) return;
-
-        using var device = new VulkanPreviewDevice(forceSoftware: false);
+        using var device = new VulkanPreviewDevice(GraphicsTestProfile.Software);
         using var scope = device.EnterContextScope();
 
         var compactPipe = device.CreateComputePipeline(new PreviewComputePipelineDesc(
@@ -527,7 +503,7 @@ public sealed class VulkanPerformanceOptimizationTests(ITestOutputHelper output)
         Assert.Equal(2u, outWords[16]);
     }
 
-    private static GpuGraphicsPipelineHandle CreateSolidColorUboPipeline(VulkanPreviewDevice device)
+    internal static GpuGraphicsPipelineHandle CreateSolidColorUboPipeline(VulkanPreviewDevice device)
     {
         byte[] vs = BuildPos3VertexSpirV();
         byte[] fs = BuildUboColorFragmentSpirV();

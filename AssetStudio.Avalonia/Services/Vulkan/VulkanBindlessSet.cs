@@ -20,8 +20,15 @@ internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount
     private readonly Dictionary<ulong, List<int>> _samplerSlots = new();
     private readonly List<int> _invalidateScratch = new();
 
-    public ulong Pool { get; } = pool;
-    public ulong Set { get; } = set;
+    public ulong Pool { get; private set; } = pool;
+    public ulong Set { get; private set; } = set;
+
+    internal void ReplaceAllocation(ulong pool, ulong set)
+    {
+        Pool = pool;
+        Set = set;
+        LastUsedInBatchSeq = 0;
+    }
     public int SetIndex { get; } = setIndex;
     public bool UsesUpdateAfterBind { get; } = usesUpdateAfterBind;
     public bool HasBuffers { get; } = hasBuffers;

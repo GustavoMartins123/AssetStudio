@@ -36,7 +36,8 @@ internal sealed class VkTextureResource(
     public bool HasPendingDepthClear { get; set; }
     public float PendingDepthClearValue { get; set; }
     public bool PendingDepthClearStencil { get; set; }
-    public bool PendingTransferQueueAcquire { get; set; }
+    public ulong PendingTransferValue { get; set; }
+    public bool PendingTransferQueueAcquire => PendingTransferValue != 0;
     public uint PendingTransferQueueFamily { get; set; }
     public uint PendingAcquireOldLayout { get; set; }
     public Dictionary<(int ArraySlice, int MipSlice), ulong>? SubresourceAttachmentViews { get; set; }

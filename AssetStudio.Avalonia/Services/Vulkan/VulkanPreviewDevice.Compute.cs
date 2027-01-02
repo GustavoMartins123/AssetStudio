@@ -16,14 +16,11 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
 
     internal void SubmitComputePlan(
         VulkanAsyncComputeSubmissionPlan plan,
-        Action<nint, VulkanPlannedQueueBatch>? recordBatch = null)
+        Func<nint, VulkanPlannedQueueBatch, int> recordBatch)
     {
         ArgumentNullException.ThrowIfNull(plan);
         _compute.SubmitComputePlan(plan, recordBatch, SubmitOffscreenFrame);
     }
-
-    void IAsyncComputePlanDevice.SubmitComputePlan(PreviewAsyncComputeSubmissionPlan plan) =>
-        SubmitComputePlan(VulkanAsyncComputeSubmissionPlan.FromPreviewPlan(plan));
 
     public void Dispatch(uint groupsX, uint groupsY, uint groupsZ) => DispatchCore(groupsX, groupsY, groupsZ, false);
 
@@ -34,6 +31,16 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
     }
 
     public void WaitForCompute() => _compute.Wait();
+
+    internal void DispatchAsyncCulling(uint groupsX, uint groupsY, uint groupsZ)
+    {
+        if (!AsyncCullingEnabled)
+            throw new InvalidOperationException("Asynchronous culling is not enabled on this device.");
+        if (groupsX == 0 || groupsY == 0 || groupsZ == 0)
+            throw new ArgumentOutOfRangeException(nameof(groupsX), "Culling requires a nonempty dispatch.");
+        DispatchAsync(groupsX, groupsY, groupsZ);
+        _asyncCullDispatches++;
+    }
 
     private void SynchronizeGraphicsWithPendingCompute(ulong consumerStageMask)
     {
@@ -50,7 +57,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
             if (_batch.IsOpen && _compute.HasPendingGraphicsAcquires)
             {
                 EndActiveRenderPass();
-                _compute.EmitPendingGraphicsAcquires(_batch.Command, _barriers, IsLiveComputeQfotBuffer);
+                _compute.EmitPendingGraphicsAcquires(_batch.Command, _barriers, _batch.Sequence);
             }
             return;
         }
@@ -65,7 +72,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
             return;
         }
 
-        if (asynchronous)
+        if (asynchronous && !_compute.TryPollComplete())
         {
             WaitForCompute();
         }
@@ -75,11 +82,12 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
         {
             FlushAllPendingTransferAcquires();
         }
-        _descriptors.ClearScratch();
+        _descriptors.ClearScratch(asynchronous);
+        bool handingOffOwnership = false;
 
         try
         {
-            bool usePushDescriptorSet0 = _pipelines.UsesPushDescriptorSet0(pipeline.PipelineLayout);
+            bool usePushDescriptorSet0 = pipeline.UsesPushDescriptorSet0;
             int descriptorSetCount = 0;
             int dynamicOffsetCount = 0;
             int pushWriteCount = 0;
@@ -129,17 +137,17 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
 
             if (asynchronous)
             {
+                nint computeCmd = _compute.Begin();
                 ulong computeSequence = _compute.BeginBufferTracking();
                 pipeline.RecordComputeUse(computeSequence);
                 CommitResolvedDescriptorUses(graphicsSequence: 0, computeSequence: computeSequence);
 
                 if (dedicatedAsyncFamily)
                 {
+                    handingOffOwnership = true;
                     EmitGraphicsReleaseToAsyncCompute(computeFamily);
                 }
                 SubmitOffscreenFrame();
-
-                nint computeCmd = _compute.Begin();
 
                 if (dedicatedAsyncFamily)
                 {
@@ -154,6 +162,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                 if (usePushDescriptorSet0)
                 {
                     PushResolvedDescriptorSet0(computeCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.PipelineLayout, pushWriteCount);
+                    PushDescriptorWrites += pushWriteCount;
                 }
                 else if (descriptorSetCount > 0)
                 {
@@ -162,11 +171,13 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                     {
                         _dev.CmdBindDescriptorSets(computeCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.PipelineLayout,
                             0, (uint)descriptorSetCount, pSets, (uint)dynamicOffsetCount, dynamicOffsetCount > 0 ? pDyn : null);
+                        DynamicOffsetsBound += dynamicOffsetCount;
                     }
                 }
-                BindPendingPushConstantsForLayout(computeCmd, pipeline.PipelineLayout);
+                BindPendingPushConstantsForLayout(computeCmd, pipeline.PipelineLayout, pipeline.PushConstantRanges);
                 _dev.CmdDispatch(computeCmd, groupsX, groupsY, groupsZ);
                 _computeDispatches++;
+                _context.SubmissionJournal?.RecordDispatch();
 
                 if (dedicatedAsyncFamily)
                 {
@@ -183,6 +194,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                 }
 
                 _compute.Submit();
+                handingOffOwnership = false;
                 return;
             }
 
@@ -195,6 +207,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
             if (usePushDescriptorSet0)
             {
                 PushResolvedDescriptorSet0(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.PipelineLayout, pushWriteCount);
+                PushDescriptorWrites += pushWriteCount;
             }
             else if (descriptorSetCount > 0)
             {
@@ -203,12 +216,14 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                 {
                     _dev.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.PipelineLayout,
                         0, (uint)descriptorSetCount, pSets, (uint)dynamicOffsetCount, dynamicOffsetCount > 0 ? pDyn : null);
+                    DynamicOffsetsBound += dynamicOffsetCount;
                 }
             }
-            BindPendingPushConstantsForLayout(cmd, pipeline.PipelineLayout);
+            BindPendingPushConstantsForLayout(cmd, pipeline.PipelineLayout, pipeline.PushConstantRanges);
 
             _dev.CmdDispatch(cmd, groupsX, groupsY, groupsZ);
             _computeDispatches++;
+            _context.SubmissionJournal?.RecordDispatch();
 
             bool hasBufferOutputs =
                 _boundComputeOutputBuffers.Count > 0 ||
@@ -245,6 +260,11 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                 dstStages,
                 dstAccess);
         }
+        catch (Exception error) when (handingOffOwnership)
+        {
+            _context.MarkSubmissionFailed(error, "compute ownership transfer");
+            throw;
+        }
         finally
         {
             if (asynchronous)
@@ -274,8 +294,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
             {
                 if (useSync2)
                 {
-                    _barriers.Append2(st, st.Format.AspectMask, targetLayout, ref barrierCount,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                    // Subsequent draws reuse the sampled layout without another transition.
+                    _barriers.Append2(st, st.Format.AspectMask, targetLayout, ref barrierCount);
                 }
                 else
                 {
@@ -348,7 +368,6 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                 _barriers.Append2Qfot(st, st.Format.AspectMask, st.CurrentLayout, VK_IMAGE_LAYOUT_GENERAL,
                     srcStage, srcAccess, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
                     _context.QueueFamilyIndex, computeFamily, ref imgBarriers);
-                st.CurrentLayout = VK_IMAGE_LAYOUT_GENERAL;
                 st.LastUsedInBatchSeq = _batch.Sequence;
             }
             for (int i = 0; i < _descriptors.ScratchSampledTextures.Count; i++)
@@ -360,7 +379,6 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                 _barriers.Append2Qfot(st, st.Format.AspectMask, st.CurrentLayout, targetLayout,
                     srcStage, srcAccess, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
                     _context.QueueFamilyIndex, computeFamily, ref imgBarriers);
-                st.CurrentLayout = targetLayout;
                 st.LastUsedInBatchSeq = _batch.Sequence;
             }
             if (imgBarriers > 0)
@@ -376,7 +394,6 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                 if (st.Image == 0 || !_scratchQfotImages.Add(st.Image)) continue;
                 _context.TransitionImageLayout(gfxCmd, st.Image, st.Format.AspectMask, st.CurrentLayout, VK_IMAGE_LAYOUT_GENERAL,
                     (uint)st.Desc.MipLevels, st.ArrayLayers, srcQueueFamilyIndex: _context.QueueFamilyIndex, dstQueueFamilyIndex: computeFamily);
-                st.CurrentLayout = VK_IMAGE_LAYOUT_GENERAL;
                 st.LastUsedInBatchSeq = _batch.Sequence;
             }
             for (int i = 0; i < _descriptors.ScratchSampledTextures.Count; i++)
@@ -386,7 +403,6 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                 uint targetLayout = st.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 _context.TransitionImageLayout(gfxCmd, st.Image, st.Format.AspectMask, st.CurrentLayout, targetLayout,
                     (uint)st.Desc.MipLevels, st.ArrayLayers, srcQueueFamilyIndex: _context.QueueFamilyIndex, dstQueueFamilyIndex: computeFamily);
-                st.CurrentLayout = targetLayout;
                 st.LastUsedInBatchSeq = _batch.Sequence;
             }
         }
@@ -446,6 +462,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
 
     private void EmitAsyncComputeAcquireFromGraphics(nint computeCmd, uint computeFamily)
     {
+        // Both halves of an ownership transfer must specify the same layout pair.
+        // Commit the new layout only after recording the acquire.
         _scratchQfotImages.Clear();
         _scratchQfotBuffers.Clear();
 
@@ -456,20 +474,23 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
             {
                 var st = _descriptors.ScratchStorageTextures[i];
                 if (st.Image == 0 || !_scratchQfotImages.Add(st.Image)) continue;
-                _barriers.Append2Qfot(st, st.Format.AspectMask, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                _barriers.Append2Qfot(st, st.Format.AspectMask, st.CurrentLayout, VK_IMAGE_LAYOUT_GENERAL,
                     VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                     VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                     _context.QueueFamilyIndex, computeFamily, ref imgBarriers);
+                st.CurrentLayout = VK_IMAGE_LAYOUT_GENERAL;
             }
             for (int i = 0; i < _descriptors.ScratchSampledTextures.Count; i++)
             {
                 var st = _descriptors.ScratchSampledTextures[i];
                 if (st.Image == 0 || !_scratchQfotImages.Add(st.Image)) continue;
-                _barriers.Append2Qfot(st, st.Format.AspectMask, st.CurrentLayout, st.CurrentLayout,
+                uint targetLayout = st.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                _barriers.Append2Qfot(st, st.Format.AspectMask, st.CurrentLayout, targetLayout,
                     VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                     _context.QueueFamilyIndex, computeFamily, ref imgBarriers);
+                st.CurrentLayout = targetLayout;
             }
             if (imgBarriers > 0)
             {
@@ -482,15 +503,20 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
             {
                 var st = _descriptors.ScratchStorageTextures[i];
                 if (st.Image == 0 || !_scratchQfotImages.Add(st.Image)) continue;
-                _context.TransitionImageLayout(computeCmd, st.Image, st.Format.AspectMask, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                    (uint)st.Desc.MipLevels, st.ArrayLayers, srcQueueFamilyIndex: _context.QueueFamilyIndex, dstQueueFamilyIndex: computeFamily);
+                _context.TransitionImageLayout(computeCmd, st.Image, st.Format.AspectMask, st.CurrentLayout, VK_IMAGE_LAYOUT_GENERAL,
+                    (uint)st.Desc.MipLevels, st.ArrayLayers, srcQueueFamilyIndex: _context.QueueFamilyIndex, dstQueueFamilyIndex: computeFamily,
+                    recordedOnDedicatedCompute: true);
+                st.CurrentLayout = VK_IMAGE_LAYOUT_GENERAL;
             }
             for (int i = 0; i < _descriptors.ScratchSampledTextures.Count; i++)
             {
                 var st = _descriptors.ScratchSampledTextures[i];
                 if (st.Image == 0 || !_scratchQfotImages.Add(st.Image)) continue;
-                _context.TransitionImageLayout(computeCmd, st.Image, st.Format.AspectMask, st.CurrentLayout, st.CurrentLayout,
-                    (uint)st.Desc.MipLevels, st.ArrayLayers, srcQueueFamilyIndex: _context.QueueFamilyIndex, dstQueueFamilyIndex: computeFamily);
+                uint targetLayout = st.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                _context.TransitionImageLayout(computeCmd, st.Image, st.Format.AspectMask, st.CurrentLayout, targetLayout,
+                    (uint)st.Desc.MipLevels, st.ArrayLayers, srcQueueFamilyIndex: _context.QueueFamilyIndex, dstQueueFamilyIndex: computeFamily,
+                    recordedOnDedicatedCompute: true);
+                st.CurrentLayout = targetLayout;
             }
         }
 
@@ -582,7 +608,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                 var st = _descriptors.ScratchStorageTextures[i];
                 if (st.Image == 0 || !_scratchQfotImages.Add(st.Image)) continue;
                 _context.TransitionImageLayout(computeCmd, st.Image, st.Format.AspectMask, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                    (uint)st.Desc.MipLevels, st.ArrayLayers, srcQueueFamilyIndex: computeFamily, dstQueueFamilyIndex: _context.QueueFamilyIndex);
+                    (uint)st.Desc.MipLevels, st.ArrayLayers, srcQueueFamilyIndex: computeFamily, dstQueueFamilyIndex: _context.QueueFamilyIndex,
+                    recordedOnDedicatedCompute: true);
                 _compute.PendingGraphicsAcquireImages.Add(new PendingComputeQfotImage(st, VK_IMAGE_LAYOUT_GENERAL, computeFamily));
             }
             for (int i = 0; i < _descriptors.ScratchSampledTextures.Count; i++)
@@ -590,7 +617,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                 var st = _descriptors.ScratchSampledTextures[i];
                 if (st.Image == 0 || !_scratchQfotImages.Add(st.Image)) continue;
                 _context.TransitionImageLayout(computeCmd, st.Image, st.Format.AspectMask, st.CurrentLayout, st.CurrentLayout,
-                    (uint)st.Desc.MipLevels, st.ArrayLayers, srcQueueFamilyIndex: computeFamily, dstQueueFamilyIndex: _context.QueueFamilyIndex);
+                    (uint)st.Desc.MipLevels, st.ArrayLayers, srcQueueFamilyIndex: computeFamily, dstQueueFamilyIndex: _context.QueueFamilyIndex,
+                    recordedOnDedicatedCompute: true);
                 _compute.PendingGraphicsAcquireImages.Add(new PendingComputeQfotImage(st, st.CurrentLayout, computeFamily));
             }
         }
@@ -603,7 +631,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
                 computeFamily, _context.QueueFamilyIndex);
-            _compute.PendingGraphicsAcquireBuffers.Add(new PendingComputeQfotBuffer(cb.Buffer, (ulong)cb.ByteSize, computeFamily));
+            _compute.PendingGraphicsAcquireBuffers.Add(new PendingComputeQfotBuffer(cb, cb.Buffer, (ulong)cb.ByteSize, computeFamily));
         }
         for (int i = 0; i < _descriptors.ScratchIndirectBuffers.Count; i++)
         {
@@ -613,7 +641,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
                 computeFamily, _context.QueueFamilyIndex);
-            _compute.PendingGraphicsAcquireBuffers.Add(new PendingComputeQfotBuffer(ind.Buffer, VK_WHOLE_SIZE, computeFamily));
+            _compute.PendingGraphicsAcquireBuffers.Add(new PendingComputeQfotBuffer(ind, ind.Buffer, VK_WHOLE_SIZE, computeFamily));
         }
         for (int i = 0; i < _descriptors.ScratchAppendBuffers.Count; i++)
         {
@@ -624,7 +652,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
                     computeFamily, _context.QueueFamilyIndex);
-                _compute.PendingGraphicsAcquireBuffers.Add(new PendingComputeQfotBuffer(ap.DataBuffer, VK_WHOLE_SIZE, computeFamily));
+                _compute.PendingGraphicsAcquireBuffers.Add(new PendingComputeQfotBuffer(ap, ap.DataBuffer, VK_WHOLE_SIZE, computeFamily));
             }
             if (ap.CounterBuffer != 0 && _scratchQfotBuffers.Add(ap.CounterBuffer))
             {
@@ -632,7 +660,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
                     computeFamily, _context.QueueFamilyIndex);
-                _compute.PendingGraphicsAcquireBuffers.Add(new PendingComputeQfotBuffer(ap.CounterBuffer, sizeof(uint), computeFamily));
+                _compute.PendingGraphicsAcquireBuffers.Add(new PendingComputeQfotBuffer(ap, ap.CounterBuffer, sizeof(uint), computeFamily));
             }
         }
         for (int i = 0; i < _descriptors.ScratchBuffers.Count; i++)
@@ -643,7 +671,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IAsyncComputePlanDevi
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_NONE,
                 VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
                 computeFamily, _context.QueueFamilyIndex);
-            _compute.PendingGraphicsAcquireBuffers.Add(new PendingComputeQfotBuffer(backing, VK_WHOLE_SIZE, computeFamily));
+            _compute.PendingGraphicsAcquireBuffers.Add(new PendingComputeQfotBuffer(buf, backing, VK_WHOLE_SIZE, computeFamily));
         }
     }
 

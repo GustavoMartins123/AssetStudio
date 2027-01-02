@@ -18,8 +18,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
         internal int NextBatchIndex;
     }
 
-    private readonly SlotRecorderPool[] _recorderPoolsBySlot = CreateRecorderPools();
+    private readonly SlotRecorderPool[] _recorderPoolsBySlot;
+    private nint[] _secondaryCommands = Array.Empty<nint>();
+    private uint[] _secondaryColorFormats = Array.Empty<uint>();
 
+    internal bool RetainInlineGraphicsState { get; init; }
+    internal bool SpecializeSingleVertexBinding { get; init; }
     private bool _inRenderPass;
     private bool _inDynamicRendering;
     private ulong _activeRpHandle;
@@ -33,9 +37,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
     private readonly VkTextureResource[] _scratchColorTargets = new VkTextureResource[8];
     private readonly ulong[] _scratchAttachmentViews = new ulong[9];
 
-    private static SlotRecorderPool[] CreateRecorderPools()
+    private static SlotRecorderPool[] CreateRecorderPools(int commandSlotCount)
     {
-        var pools = new SlotRecorderPool[VulkanContext.CommandRingSlots];
+        var pools = new SlotRecorderPool[commandSlotCount];
         for (int i = 0; i < pools.Length; i++)
         {
             pools[i] = new SlotRecorderPool();
@@ -72,10 +76,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
         Action<int, nint> recordWorker)
     {
         ArgumentNullException.ThrowIfNull(recordWorker);
-        int workers = Math.Max(1, workerCount);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workerCount);
+        int workers = workerCount;
         var recorders = GetRecorders(workers);
         int dop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
-            WorkloadKind.GpuBound,
+            WorkloadKind.CpuBound,
             WorkloadPriority.High,
             workers);
 
@@ -91,16 +96,23 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 lane.End();
             });
 
-        nint* commands = stackalloc nint[workers];
-        for (int i = 0; i < workers; i++)
-        {
-            commands[i] = recorders[i].Command;
-        }
-        _dev.CmdExecuteCommands(primaryCmd, (uint)workers, commands);
+        ExecuteSecondaries(primaryCmd, recorders, workers);
+    }
+
+    private void ExecuteSecondaries(nint primary, List<VulkanCommandLane> recorders, int workers)
+    {
+        if (_secondaryCommands.Length < workers) _secondaryCommands = new nint[workers];
+        for (int i = 0; i < workers; i++) _secondaryCommands[i] = recorders[i].Command;
+        fixed (nint* commands = _secondaryCommands)
+            _dev.CmdExecuteCommands(primary, (uint)workers, commands);
+        // vkCmdExecuteCommands leaves the primary graphics state undefined.
+        _passState.Reset();
+        SecondaryCommandBuffersRecorded += workers;
     }
 
     public void DrawIndexed(int indexCount, int startIndex = 0)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(startIndex);
         var pipeline = _activeGraphicsPipeline ?? throw new InvalidOperationException("No active graphics pipeline for DrawIndexed.");
         if (_boundVertexStreamCount == 0 || _boundIndexBuffer == null)
         {
@@ -111,6 +123,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     public void DrawIndexedInstanced(int indexCount, int instanceCount, int startIndex = 0, int baseVertex = 0, int startInstance = 0)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(startInstance);
+        ArgumentOutOfRangeException.ThrowIfNegative(startIndex);
         if (indexCount <= 0 || instanceCount <= 0)
         {
             return;
@@ -266,6 +280,28 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
     }
 
+    private (ulong Handle, ulong Offset)[] _secondaryVertexBindings = [];
+    private (ulong Handle, ulong Offset) _secondaryIndexBinding;
+
+    private void PrepareSecondaryGeometry(bool useVertexBuffer, bool indexed)
+    {
+        // Resolving a previous slot can migrate a ring slice or acquire a transfer.
+        // Only the primary recorder may change those resources.
+        if (useVertexBuffer)
+        {
+            if (_secondaryVertexBindings.Length < _boundVertexStreamCount)
+                _secondaryVertexBindings = new (ulong, ulong)[_boundVertexStreamCount];
+            for (int i = 0; i < _boundVertexStreamCount; i++)
+            {
+                if (_boundVertexStreams[i].Buffer is not { } stream) continue;
+                ResolveActiveBufferAndBaseOffset(stream, out ulong handle, out ulong offset);
+                _secondaryVertexBindings[i] = (handle, offset);
+            }
+        }
+        if (indexed)
+            ResolveActiveBufferAndBaseOffset(_boundIndexBuffer!, out _secondaryIndexBinding.Handle, out _secondaryIndexBinding.Offset);
+    }
+
     private void StampDrawResourcesInActiveBatch(
         bool useVertexBuffer,
         bool indexed,
@@ -298,6 +334,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void ExecuteGraphicsDraw(
         VkGraphicsPipelineResource pipeline,
         bool indexed,
@@ -320,6 +357,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             return;
         }
 
+        long stageStart = MeasureDrawStages ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         ulong indirectBuffer = indirectArgs?.Buffer ?? 0UL;
         ulong counter = counterResource?.Buffer ?? 0UL;
 
@@ -373,7 +411,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
             useLoadOpClearStencil = false;
             baseRpKey = _passState.ActiveBaseRpKey;
             baseRenderPass = _passState.ActiveBaseRenderPass;
-            renderPass = _passState.ActiveRenderPass;
+            // A split resumes the attachment contents. Only secondary inheritance uses the original clear variant.
+            renderPass = baseRenderPass;
             framebuffer = _passState.ActiveFramebuffer;
             samePassTarget = true;
 
@@ -520,31 +559,53 @@ internal sealed unsafe partial class VulkanPreviewDevice
         };
 
         FlushPendingTransferAcquiresForBoundGeometry(useVertexBuffer, indexed);
+        if (_surfaceWorkers != 0)
+        {
+            if (workers != 0 || !indexed || !useVertexBuffer || indirectBuffer != 0 || nonIndexedIndirectBuffer != 0 ||
+                instanceCount != 1 || startInstance != 0 || baseVertex != 0 || pipeline.UsesPushDescriptorSet0 ||
+                pipeline.PushConstantRanges.Length != 0 || _activeRenderPass.AppendTarget.IsValid)
+                throw new InvalidOperationException("The surface recorder accepts only direct indexed surface draws.");
+            PrepareSecondaryGeometry(useVertexBuffer, indexed);
+        }
+        if (MeasureDrawStages)
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            _targetAndPipelineTicks += now - stageStart;
+            stageStart = now;
+        }
 
-        bool usePushDescriptorSet0 = _pipelines.UsesPushDescriptorSet0(pipeline.PipelineLayout);
+        bool usePushDescriptorSet0 = pipeline.UsesPushDescriptorSet0;
 
-        // O(1) fast path: active pass, identical pipeline, no pending clears, and zero mutations on this pipeline's sets.
+        // A compatible draw may change just the dynamic offsets of set zero.
         if (workers == 0 && samePassTarget &&
             _passState.ShadowBoundPipeline == vkPipeline &&
             _passState.ShadowDescriptorPipeline == vkPipeline &&
-            AllPipelineSetsMatchShadow(pipeline))
+            AllPipelineSetsMatchShadow(pipeline, usePushDescriptorSet0, out int updatedOffsets))
         {
             WaitForComputeIfDrawTargetsOrStreamsInUse(colorCount, depthTarget, useVertexBuffer, indexed, indirectArgs, counterResource);
             StampDrawResourcesInActiveBatch(useVertexBuffer, indexed, indirectArgs, counterResource);
+            if (updatedOffsets != 0)
+            {
+                BindChangedUniformOffsets(pipeline.PipelineLayout, updatedOffsets);
+                if (MeasureDrawStages)
+                    _descriptorResolutionTicks += System.Diagnostics.Stopwatch.GetTimestamp() - stageStart;
+            }
             if (!usePushDescriptorSet0)
             {
                 _descriptorSetsReused += _passState.ShadowDescriptorSetCount;
+                DescriptorShadowHits += _passState.ShadowDescriptorSetCount;
             }
             for (int i = 0; i < colorCount; i++) _scratchColorTargets[i].LastUsedInBatchSeq = _batch.Sequence;
             if (depthTarget != null) depthTarget.LastUsedInBatchSeq = _batch.Sequence;
             _drawCalls++;
+            _context.SubmissionJournal?.RecordDraw();
             RecordDraw(_batch.Command, pipeline, vkPipeline, topology, colorCount, hasDepth, hasStencil, sampleBits,
                 viewport, scissor, _passState.ShadowDescriptorSets, _passState.ShadowDescriptorSetCount,
                 _passState.ShadowDynamicOffsets, _passState.ShadowDynamicOffsetCount,
                 usePushDescriptorSet0, pushWriteCount: 0,
                 useVertexBuffer, indexed, count, instanceCount, startIndex, baseVertex, startInstance,
                 indirectBuffer, indirectOffset, counter, counterOffset, nonIndexedIndirectBuffer,
-                individual: false, useShadowState: true);
+                useShadowState: true);
             return;
         }
 
@@ -638,6 +699,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 out _);
         }
 
+        if (MeasureDrawStages)
+            _descriptorResolutionTicks += System.Diagnostics.Stopwatch.GetTimestamp() - stageStart;
         // Synchronize against pending async compute only when this draw actually references a resource in flight on compute.
         WaitForComputeIfDrawResourcesInUse(colorCount, depthTarget, useVertexBuffer, indexed, indirectArgs, counterResource);
 
@@ -646,6 +709,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
         nint cmd = EnsureBatchRecording();
         CommitResolvedDescriptorUses(_batch.Sequence, computeSequence: 0);
+        if (workers != 0) PrepareSecondaryGeometry(useVertexBuffer, indexed);
         StampDrawResourcesInActiveBatch(useVertexBuffer, indexed, indirectArgs, counterResource);
         bool canCoalesce = workers == 0 && _inRenderPass && samePassTarget && !needsTransitions;
 
@@ -679,19 +743,20 @@ internal sealed unsafe partial class VulkanPreviewDevice
             for (int i = 0; i < colorCount; i++)
             {
                 var ct = _scratchColorTargets[i];
-                if (ct.CurrentLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                // Dynamic rendering has no external subpass dependency for LOAD after STORE.
+                if (useDynamicRendering || ct.CurrentLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
                 {
-                    if (useSync2) _barriers.Append2(ct, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, ref barrierCount);
-                    else _barriers.Append(ct, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, ref barrierCount, ref unionSrcStage, ref unionDstStage);
+                    if (useSync2) _barriers.Append2(ct, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, ref barrierCount, synchronizeAccess: useDynamicRendering);
+                    else _barriers.Append(ct, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, ref barrierCount, ref unionSrcStage, ref unionDstStage, synchronizeAccess: useDynamicRendering);
                 }
                 ct.LastUsedInBatchSeq = _batch.Sequence;
             }
             if (depthTarget != null)
             {
-                if (depthTarget.CurrentLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                if (useDynamicRendering || depthTarget.CurrentLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                 {
-                    if (useSync2) _barriers.Append2(depthTarget, depthTarget.Format.AspectMask, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, ref barrierCount);
-                    else _barriers.Append(depthTarget, depthTarget.Format.AspectMask, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, ref barrierCount, ref unionSrcStage, ref unionDstStage);
+                    if (useSync2) _barriers.Append2(depthTarget, depthTarget.Format.AspectMask, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, ref barrierCount, synchronizeAccess: useDynamicRendering);
+                    else _barriers.Append(depthTarget, depthTarget.Format.AspectMask, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, ref barrierCount, ref unionSrcStage, ref unionDstStage, synchronizeAccess: useDynamicRendering);
                 }
                 depthTarget.LastUsedInBatchSeq = _batch.Sequence;
             }
@@ -773,7 +838,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 var renderingInfo = new VkRenderingInfo
                 {
                     SType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                    Flags = workers == 0 ? 0u : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
+                    Flags = workers == 0 && _surfaceWorkers == 0 ? 0u : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
                     RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = fbWidth, Height = fbHeight } },
                     LayerCount = Math.Max(1u, fbLayers),
                     ViewMask = 0u,
@@ -784,6 +849,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 };
                 _dev.CmdBeginRendering(cmd, &renderingInfo);
                 _renderPassesBegun++;
+                _context.SubmissionJournal?.RecordPass();
                 if (workers == 0)
                 {
                     _inRenderPass = true;
@@ -795,7 +861,6 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     _activeFbWidth = fbWidth;
                     _activeFbHeight = fbHeight;
                     _activeFbLayers = fbLayers;
-                    _passState.Reset();
                     if (reusedActivePassSnapshot)
                     {
                         colorCount = _activeRenderPass.CopyColorTargets(colorHandles);
@@ -862,8 +927,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     ClearValueCount = clearValueCount,
                     PClearValues = clearValueCount > 0 ? clearValues : null
                 };
-                _dev.CmdBeginRenderPass(cmd, &beginInfo, workers == 0 ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+                _dev.CmdBeginRenderPass(cmd, &beginInfo, workers == 0 && _surfaceWorkers == 0 ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
                 _renderPassesBegun++;
+                _context.SubmissionJournal?.RecordPass();
                 if (workers == 0)
                 {
                     _inRenderPass = true;
@@ -873,7 +939,6 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     _activeFbWidth = fbWidth;
                     _activeFbHeight = fbHeight;
                     _activeFbLayers = fbLayers;
-                    _passState.Reset();
                     if (reusedActivePassSnapshot)
                     {
                         colorCount = _activeRenderPass.CopyColorTargets(colorHandles);
@@ -882,7 +947,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                         colorCount, colorHandles, _scratchColorTargets, colorFormats, _scratchAttachmentViews,
                         _activeRenderPass.DepthTarget, depthTarget, depthFormat, depthView,
                         _activeRenderPass.RenderTargetArraySlice, _activeRenderPass.RenderTargetMipSlice,
-                        baseRpKey, baseRenderPass, baseRenderPass, framebuffer,
+                        baseRpKey, baseRenderPass, renderPass, framebuffer,
                         sampleBits, fbWidth, fbHeight, fbLayers, hasDepth, hasStencil);
                     _passState.CacheCompiledPipeline(pipeline, topology, vkPipeline);
                 }
@@ -894,59 +959,108 @@ internal sealed unsafe partial class VulkanPreviewDevice
             if (depthTarget != null) depthTarget.LastUsedInBatchSeq = _batch.Sequence;
         }
 
-        _drawCalls++;
         if (workers == 0)
         {
-            RecordDraw(cmd, pipeline, vkPipeline, topology, colorCount, hasDepth, hasStencil, sampleBits,
-                viewport, scissor, _descriptors.ScratchDescriptorSets, descriptorSetCount,
-                _descriptors.ScratchDynamicOffsets, dynamicOffsetCount,
-                usePushDescriptorSet0, pushWriteCount,
-                useVertexBuffer, indexed,
-                count, instanceCount, startIndex, baseVertex, startInstance, indirectBuffer, indirectOffset,
-                counter, counterOffset, nonIndexedIndirectBuffer, individual: false, useShadowState: true);
-            CacheResolvedSetStates(pipeline, descriptorSetCount);
-            _passState.ShadowDescriptorPipeline = vkPipeline;
+            try
+            {
+                RecordDraw(cmd, pipeline, vkPipeline, topology, colorCount, hasDepth, hasStencil, sampleBits,
+                    viewport, scissor, _descriptors.ScratchDescriptorSets, descriptorSetCount,
+                    _descriptors.ScratchDynamicOffsets, dynamicOffsetCount,
+                    usePushDescriptorSet0, pushWriteCount,
+                    useVertexBuffer, indexed,
+                    count, instanceCount, startIndex, baseVertex, startInstance, indirectBuffer, indirectOffset,
+                    counter, counterOffset, nonIndexedIndirectBuffer, useShadowState: true);
+                CacheResolvedSetStates(pipeline, descriptorSetCount);
+                _passState.ShadowDescriptorPipeline = vkPipeline;
+            }
+            catch
+            {
+                // A native bind may precede a failure resolving the geometry.
+                // Never reuse its handles with the preceding shader's sources.
+                _passState.InvalidateDescriptorBindings();
+                _shadowDescriptorSources = [];
+                throw;
+            }
+            _drawCalls++;
+            _context.SubmissionJournal?.RecordDraw();
         }
         else
         {
+            _drawCalls++;
+            _context.SubmissionJournal?.RecordDraw();
             uint stencilFormat = hasStencil ? depthFormat : VK_FORMAT_UNDEFINED;
-            RecordParallel(cmd, workers, pipeline, vkPipeline, topology, colorCount, colorFormats[..colorCount],
-                depthFormat, stencilFormat, hasDepth, hasStencil, sampleBits, useDynamicRendering,
-                viewport, scissor, _descriptors.ScratchDescriptorSets, descriptorSetCount,
-                _descriptors.ScratchDynamicOffsets, dynamicOffsetCount,
-                usePushDescriptorSet0, pushWriteCount,
-                renderPass, framebuffer, count, indirectBuffer, indirectOffset);
-            if (useDynamicRendering)
+            try
             {
-                _dev.CmdEndRendering(cmd);
+                RecordParallel(cmd, workers, pipeline, vkPipeline, topology, colorCount, colorFormats[..colorCount],
+                    depthFormat, stencilFormat, hasDepth, hasStencil, sampleBits, useDynamicRendering,
+                    viewport, scissor, _descriptors.ScratchDescriptorSets, descriptorSetCount,
+                    _descriptors.ScratchDynamicOffsets, dynamicOffsetCount,
+                    usePushDescriptorSet0, pushWriteCount,
+                    renderPass, framebuffer, count, indirectBuffer, indirectOffset);
+                // Each secondary starts with unbound state. Account for them on the
+                // recording thread after all workers have finished.
+                DynamicOffsetsBound += (long)dynamicOffsetCount * workers;
+                _graphicsPipelineBinds += workers;
+                PushDescriptorWrites += (long)pushWriteCount * workers;
             }
-            else
+            finally
             {
-                _dev.CmdEndRenderPass(cmd);
+                if (useDynamicRendering) _dev.CmdEndRendering(cmd);
+                else _dev.CmdEndRenderPass(cmd);
             }
         }
     }
 
-    private bool AllPipelineSetsMatchShadow(VkGraphicsPipelineResource pipeline)
+    private bool AllPipelineSetsMatchShadow(VkGraphicsPipelineResource pipeline, bool pushSet, out int updatedOffsets)
     {
+        updatedOffsets = 0;
         int setCount = pipeline.SetLayouts.Length;
-        if (_passState.ShadowDescriptorSetCount != setCount)
+        if (_passState.ShadowDescriptorSetCount != setCount || !ReferenceEquals(_shadowDescriptorSources, pipeline.SetsByIndex))
         {
             return false;
         }
-        for (int i = 0; i < setCount; i++)
+        // Check the other sets before resolving offsets. The slow path still owns
+        // layout changes, static bindings, runtime arrays and backing changes.
+        for (int i = setCount - 1; i >= 0; i--)
         {
             if (!_passState.CanReuseSetState(i, pipeline.SetLayouts[i], GetSetGeneration(i),
                 _unpackedBufferGen, _unpackedTextureGen, _unpackedSamplerGen, _batch.Sequence))
             {
-                return false;
+                if (i != 0 || pushSet || _passState.ShadowDescriptorPipelineLayout != pipeline.PipelineLayout ||
+                    pipeline.SetHasRuntimeArray[0] || pipeline.RequiredCountsPerSet[0].UniformBuffers != 0 ||
+                    pipeline.SetsByIndex[0] is not { } set ||
+                    !TryReuseDynamicUniformSet(set, pipeline.SetLayouts[0], _descriptors.ScratchDynamicOffsets))
+                    return false;
+                updatedOffsets = _passState.ShadowSetDynamicOffsetCounts[0];
             }
         }
         return true;
     }
 
+    private void BindChangedUniformOffsets(ulong layout, int count)
+    {
+        var offsets = _descriptors.ScratchDynamicOffsets.AsSpan(0, count);
+        var previous = _passState.ShadowDynamicOffsets.AsSpan(0, count);
+        if (!offsets.SequenceEqual(previous))
+        {
+            if (_surfaceWorkers == 0)
+            {
+                ulong set = _passState.ShadowDescriptorSets[0];
+                fixed (uint* dynamicOffsets = offsets)
+                    _dev.CmdBindDescriptorSets(_batch.Command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                        0, 1, &set, (uint)count, dynamicOffsets);
+                DynamicOffsetsBound += count;
+            }
+            offsets.CopyTo(previous);
+        }
+        _passState.ShadowSetGenerations[0] = _setGenerations[0];
+        DynamicOffsetReuses++;
+        _directOffsetDraws++;
+    }
+
     private void CacheResolvedSetStates(VkGraphicsPipelineResource pipeline, int descriptorSetCount)
     {
+        _shadowDescriptorSources = pipeline.SetsByIndex;
         for (int i = 0; i < descriptorSetCount; i++)
         {
             _passState.CacheSetState(
@@ -1152,9 +1266,16 @@ internal sealed unsafe partial class VulkanPreviewDevice
         ulong indirectOffset)
     {
         var recorders = GetRecorders(workers);
-        uint[]? dynamicFormatsCopy = useDynamicRendering && colorCount > 0 ? colorFormats.ToArray() : null;
+        if (useDynamicRendering && colorCount > 0)
+        {
+            if (_secondaryColorFormats.Length < colorCount) _secondaryColorFormats = new uint[colorCount];
+            colorFormats.CopyTo(_secondaryColorFormats);
+        }
+        uint limit = VulkanIndirectRecordingPlan.ReadsDrawIndex(pipeline.Stages)
+            ? 1u : Capabilities.MaxMultiDrawIndirectCount;
+        var plan = new VulkanIndirectRecordingPlan(count, workers, limit);
         int dop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
-            WorkloadKind.GpuBound,
+            WorkloadKind.CpuBound,
             WorkloadPriority.High,
             workers);
         // Each pool has one writer. Replay in slice order even when workers finish out of order.
@@ -1164,12 +1285,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
             new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = dop },
             i =>
             {
-                int first = (int)((long)count * i / workers);
-                int end = (int)((long)count * (i + 1) / workers);
+                int firstCall = plan.FirstCall(i);
+                int endCall = plan.FirstCall(i + 1);
                 var lane = recorders[i];
                 if (useDynamicRendering)
                 {
-                    lane.BeginDynamicRendering(dynamicFormatsCopy ?? ReadOnlySpan<uint>.Empty, depthFormat, stencilFormat, sampleBits);
+                    lane.BeginDynamicRendering(_secondaryColorFormats.AsSpan(0, colorCount), depthFormat, stencilFormat, sampleBits);
                 }
                 else
                 {
@@ -1178,13 +1299,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 RecordDraw(lane.Command, pipeline, vkPipeline, topology, colorCount, hasDepth, hasStencil, sampleBits,
                     viewport, scissor, descriptorSets, descriptorSetCount,
                     dynamicOffsets, dynamicOffsetCount, usePushDescriptorSet0, pushWriteCount, true, true,
-                    end - first, 1, 0, 0, 0, indirectBuffer, indirectOffset + (ulong)first * IndirectStride, 0, 0, 0,
-                    individual: true, useShadowState: false);
+                    plan.CommandCount(firstCall), 1, 0, 0, 0, indirectBuffer,
+                    indirectOffset + (ulong)plan.FirstCommand(firstCall) * IndirectStride, 0, 0, 0, useShadowState: false);
+                for (int call = firstCall + 1; call < endCall; call++)
+                    _dev.CmdDrawIndexedIndirect(lane.Command, indirectBuffer,
+                        indirectOffset + (ulong)plan.FirstCommand(call) * IndirectStride,
+                        (uint)plan.CommandCount(call), IndirectStride);
                 lane.End();
             });
-        nint* commands = stackalloc nint[workers];
-        for (int i = 0; i < workers; i++) commands[i] = recorders[i].Command;
-        _dev.CmdExecuteCommands(primary, (uint)workers, commands);
+        ExecuteSecondaries(primary, recorders, workers);
+        NativeIndexedIndirectCalls += plan.NativeCalls;
+        _multiDrawIndirectCalls += plan.MultiDrawCalls;
     }
 
     private void RecordExtendedDynamicStates(
@@ -1465,6 +1590,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void RecordDraw(
         nint cmd,
         VkGraphicsPipelineResource pipeline,
@@ -1494,13 +1620,22 @@ internal sealed unsafe partial class VulkanPreviewDevice
         ulong counter,
         ulong counterOffset,
         ulong nonIndexedIndirectBuffer,
-        bool individual,
         bool useShadowState)
     {
+        if (_surfaceWorkers != 0)
+        {
+            CaptureSurfaceDraw(pipeline, vkPipeline, viewport, scissor, descriptorSets, descriptorSetCount,
+                dynamicOffsets, dynamicOffsetCount, count, startIndex);
+            return;
+        }
         if (!useShadowState || _passState.ShadowBoundPipeline != vkPipeline)
         {
             _dev.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkPipeline);
-            if (useShadowState) _passState.ShadowBoundPipeline = vkPipeline;
+            if (useShadowState)
+            {
+                _graphicsPipelineBinds++;
+                _passState.ShadowBoundPipeline = vkPipeline;
+            }
         }
         if (!useShadowState || !_passState.HasShadowViewport ||
             _passState.ShadowViewport.X != viewport.X || _passState.ShadowViewport.Y != viewport.Y ||
@@ -1542,9 +1677,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 PushResolvedDescriptorSet0(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.PipelineLayout, pushWriteCount);
                 if (useShadowState)
                 {
+                    PushDescriptorWrites += pushWriteCount;
                     if (_passState.ShadowDescriptorPipelineLayout != pipeline.PipelineLayout)
                     {
-                        _passState.ShadowDescriptorPipelineLayout = pipeline.PipelineLayout;
+                        _passState.CacheDescriptorLayout(pipeline);
                         _passState.TrimSetStateCount(0);
                     }
                     _passState.CacheDescriptorSets(_descriptors.ScratchDescriptorSets.AsSpan(0, 1));
@@ -1580,8 +1716,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     compatiblePrefix = commonCount;
                 }
                 else if (prevLayout != 0UL &&
-                         !_pipelines.HasPushConstantRanges(prevLayout) &&
-                         !_pipelines.HasPushConstantRanges(pipeline.PipelineLayout))
+                         !_passState.ShadowLayoutHasPushConstants &&
+                         pipeline.PushConstantRanges.Length == 0)
                 {
                     // Vulkan pipeline layout compatibility: consecutive sets 0..N remain valid across
                     // layouts with identical push constant ranges (both empty here) and identical set layouts.
@@ -1605,8 +1741,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     {
                         _dev.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.PipelineLayout,
                             0, (uint)descriptorSetCount, pSets, (uint)dynamicOffsetCount, dynamicOffsetCount > 0 ? pDyn : null);
+                        DynamicOffsetsBound += dynamicOffsetCount;
                     }
-                    _passState.ShadowDescriptorPipelineLayout = pipeline.PipelineLayout;
+                    _passState.CacheDescriptorLayout(pipeline);
                     _passState.TrimSetStateCount(0);
                     _passState.CacheDescriptorSets(descriptorSets.AsSpan(0, descriptorSetCount));
                     _passState.CacheDynamicOffsets(dynamicOffsets.AsSpan(0, dynamicOffsetCount));
@@ -1650,8 +1787,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
                         {
                             _dev.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.PipelineLayout,
                                 (uint)firstDiff, (uint)rangeCount, pSets + firstDiff, (uint)dynCount, dynCount > 0 ? pDyn + dynStart : null);
+                            DynamicOffsetsBound += dynCount;
                         }
-                        _passState.ShadowDescriptorPipelineLayout = pipeline.PipelineLayout;
+                        _passState.CacheDescriptorLayout(pipeline);
                         _passState.CacheDescriptorSets(descriptorSets.AsSpan(0, descriptorSetCount));
                         _passState.CacheDynamicOffsets(dynamicOffsets.AsSpan(0, dynamicOffsetCount));
                     }
@@ -1659,7 +1797,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                              descriptorSetCount != _passState.ShadowDescriptorSetCount ||
                              dynamicOffsetCount != _passState.ShadowDynamicOffsetCount)
                     {
-                        _passState.ShadowDescriptorPipelineLayout = pipeline.PipelineLayout;
+                        _passState.CacheDescriptorLayout(pipeline);
                         _passState.CacheDescriptorSets(descriptorSets.AsSpan(0, descriptorSetCount));
                         _passState.CacheDynamicOffsets(dynamicOffsets.AsSpan(0, dynamicOffsetCount));
                     }
@@ -1669,40 +1807,59 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
         if (_pendingPushConstantLength > 0)
         {
-            BindPendingPushConstantsForLayout(cmd, pipeline.PipelineLayout);
+            BindPendingPushConstantsForLayout(cmd, pipeline.PipelineLayout, pipeline.PushConstantRanges);
         }
 
         if (useVertexBuffer && pipeline.VertexBindings.Length > 0)
         {
             int bindCount = Math.Max(_boundVertexStreamCount, pipeline.VertexBindings.Length);
-            ulong* vbs = stackalloc ulong[bindCount];
-            ulong* offsets = stackalloc ulong[bindCount];
-            bool vbChanged = !useShadowState || _passState.ShadowVertexCount != bindCount;
-            for (int i = 0; i < bindCount; i++)
+            if (SpecializeSingleVertexBinding && useShadowState && bindCount == 1 && _boundVertexStreamCount == 1 &&
+                _boundVertexStreams[0].Buffer is { } single)
             {
-                if (i < _boundVertexStreamCount && _boundVertexStreams[i].Buffer is { } streamBuf)
+                ResolveActiveBufferAndBaseOffset(single, out ulong buffer, out ulong offset);
+                offset += (ulong)Math.Max(0, _boundVertexStreams[0].Offset);
+                if (_passState.ShadowVertexCount != 1 || _passState.ShadowVertexBuffers[0] != buffer ||
+                    _passState.ShadowVertexOffsets[0] != offset)
                 {
-                    ResolveActiveBufferAndBaseOffset(streamBuf, out ulong vbHandle, out ulong vbBaseOffset);
-                    vbs[i] = vbHandle;
-                    offsets[i] = vbBaseOffset + (ulong)Math.Max(0, _boundVertexStreams[i].Offset);
-                }
-                else
-                {
-                    vbs[i] = _resources.DummyBuffer;
-                    offsets[i] = 0;
-                }
-                if (!vbChanged && (_passState.ShadowVertexBuffers[i] != vbs[i] || _passState.ShadowVertexOffsets[i] != offsets[i]))
-                {
-                    vbChanged = true;
+                    _dev.CmdBindVertexBuffers(cmd, 0, 1, &buffer, &offset);
+                    _passState.ShadowVertexCount = 1;
+                    _passState.ShadowVertexBuffers[0] = buffer;
+                    _passState.ShadowVertexOffsets[0] = offset;
                 }
             }
-            if (vbChanged)
+            else
             {
-                _dev.CmdBindVertexBuffers(cmd, 0, (uint)bindCount, vbs, offsets);
-                if (useShadowState)
+                ulong* vbs = stackalloc ulong[bindCount];
+                ulong* offsets = stackalloc ulong[bindCount];
+                bool vbChanged = !useShadowState || _passState.ShadowVertexCount != bindCount;
+                for (int i = 0; i < bindCount; i++)
                 {
-                    _passState.ShadowVertexCount = bindCount;
-                    for (int i = 0; i < bindCount; i++) { _passState.ShadowVertexBuffers[i] = vbs[i]; _passState.ShadowVertexOffsets[i] = offsets[i]; }
+                    if (i < _boundVertexStreamCount && _boundVertexStreams[i].Buffer is { } streamBuf)
+                    {
+                        ulong vbHandle, vbBaseOffset;
+                        if (useShadowState) ResolveActiveBufferAndBaseOffset(streamBuf, out vbHandle, out vbBaseOffset);
+                        else (vbHandle, vbBaseOffset) = _secondaryVertexBindings[i];
+                        vbs[i] = vbHandle;
+                        offsets[i] = vbBaseOffset + (ulong)Math.Max(0, _boundVertexStreams[i].Offset);
+                    }
+                    else
+                    {
+                        vbs[i] = _resources.DummyBuffer;
+                        offsets[i] = 0;
+                    }
+                    if (!vbChanged && (_passState.ShadowVertexBuffers[i] != vbs[i] || _passState.ShadowVertexOffsets[i] != offsets[i]))
+                    {
+                        vbChanged = true;
+                    }
+                }
+                if (vbChanged)
+                {
+                    _dev.CmdBindVertexBuffers(cmd, 0, (uint)bindCount, vbs, offsets);
+                    if (useShadowState)
+                    {
+                        _passState.ShadowVertexCount = bindCount;
+                        for (int i = 0; i < bindCount; i++) { _passState.ShadowVertexBuffers[i] = vbs[i]; _passState.ShadowVertexOffsets[i] = offsets[i]; }
+                    }
                 }
             }
         }
@@ -1710,7 +1867,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (indexed)
         {
             uint indexType = _boundIndexBuffer!.Kind == PreviewBufferKind.Index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-            ResolveActiveBufferAndBaseOffset(_boundIndexBuffer, out ulong idxHandle, out ulong idxBaseOffset);
+            ulong idxHandle, idxBaseOffset;
+            if (useShadowState) ResolveActiveBufferAndBaseOffset(_boundIndexBuffer, out idxHandle, out idxBaseOffset);
+            else (idxHandle, idxBaseOffset) = _secondaryIndexBinding;
             ulong indexOffset = idxBaseOffset + (ulong)_boundIndexByteOffset;
             if (!useShadowState || !_passState.HasShadowIndex || _passState.ShadowIndexBuffer != idxHandle ||
                 _passState.ShadowIndexOffset != indexOffset || _passState.ShadowIndexType != indexType)
@@ -1726,11 +1885,6 @@ internal sealed unsafe partial class VulkanPreviewDevice
             }
             if (counter != 0)
                 _dev.CmdDrawIndexedIndirectCount(cmd, indirectBuffer, indirectOffset, counter, counterOffset, (uint)count, IndirectStride);
-            else if (individual)
-            {
-                for (int i = 0; i < count; i++)
-                    _dev.CmdDrawIndexedIndirect(cmd, indirectBuffer, indirectOffset + (ulong)i * IndirectStride, 1, IndirectStride);
-            }
             else if (indirectBuffer != 0)
                 _dev.CmdDrawIndexedIndirect(cmd, indirectBuffer, indirectOffset, (uint)count, IndirectStride);
             else

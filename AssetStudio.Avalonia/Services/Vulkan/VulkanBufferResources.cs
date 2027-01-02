@@ -4,7 +4,12 @@ using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
-internal sealed unsafe class IndirectBuffer(ulong buffer, VulkanMemoryAllocation allocation, int capacity)
+internal interface IVulkanGraphicsBuffer
+{
+    ulong LastUsedInBatchSeq { get; set; }
+}
+
+internal sealed unsafe class IndirectBuffer(ulong buffer, VulkanMemoryAllocation allocation, int capacity) : IVulkanGraphicsBuffer
 {
     public ulong Buffer { get; } = buffer;
     public VulkanMemoryAllocation Allocation { get; } = allocation;
@@ -37,8 +42,9 @@ internal sealed unsafe class BufferBackingSlice(ulong buffer, VulkanMemoryAlloca
     public ulong LastUsedInBatchSeq { get; set; }
 }
 
-internal sealed unsafe class VkBufferResource(ulong buffer, VulkanMemoryAllocation allocation, PreviewBufferKind kind, long byteSize, ulong allocatedSize, int structureStride, bool mutable, uint usage, bool isDeviceLocal = false)
+internal sealed unsafe class VkBufferResource(ulong buffer, VulkanMemoryAllocation allocation, PreviewBufferKind kind, long byteSize, ulong allocatedSize, int structureStride, bool mutable, uint usage, bool isDeviceLocal = false) : IVulkanGraphicsBuffer
 {
+    internal ulong LastTransferWriteSequence;
     public ulong Buffer { get; set; } = buffer;
     public VulkanMemoryAllocation Allocation { get; set; } = allocation;
     public void* MappedPtr { get; set; } = allocation.MappedPtr;
@@ -92,11 +98,12 @@ internal sealed unsafe class VkBufferResource(ulong buffer, VulkanMemoryAllocati
     public byte[]? RingCpuShadow { get; set; }
     public int RingCpuShadowLength { get; set; }
     public GpuBufferHandle Handle { get; set; }
-    public bool PendingTransferQueueAcquire { get; set; }
+    public ulong PendingTransferValue { get; set; }
+    public bool PendingTransferQueueAcquire => PendingTransferValue != 0;
     public uint PendingTransferQueueFamily { get; set; }
 }
 
-internal sealed unsafe class VkComputeBufferResource(ulong buffer, VulkanMemoryAllocation allocation, int elementCount, int elementStride, int byteSize)
+internal sealed unsafe class VkComputeBufferResource(ulong buffer, VulkanMemoryAllocation allocation, int elementCount, int elementStride, int byteSize) : IVulkanGraphicsBuffer
 {
     public ulong Buffer { get; } = buffer;
     public VulkanMemoryAllocation Allocation { get; } = allocation;
@@ -121,7 +128,7 @@ internal sealed unsafe class VkComputeBufferResource(ulong buffer, VulkanMemoryA
         pendingSequence != 0 && _computeUseSequence == pendingSequence;
 }
 
-internal sealed unsafe class VkAppendBufferResource(ulong dataBuffer, VulkanMemoryAllocation dataAllocation, ulong counterBuffer, VulkanMemoryAllocation counterAllocation, int capacity, int elementStride)
+internal sealed unsafe class VkAppendBufferResource(ulong dataBuffer, VulkanMemoryAllocation dataAllocation, ulong counterBuffer, VulkanMemoryAllocation counterAllocation, int capacity, int elementStride) : IVulkanGraphicsBuffer
 {
     public ulong DataBuffer { get; } = dataBuffer;
     public VulkanMemoryAllocation DataAllocation { get; } = dataAllocation;

@@ -910,11 +910,26 @@ internal readonly record struct PreviewRenderPassDesc(
     }
 }
 
+internal interface IPreviewBufferRangeWriter
+{
+    bool CanRewindConstantBuffer(GpuBufferHandle buffer);
+    (int Bytes, int Ranges) UpdateStructuredElements(GpuBufferHandle buffer, ReadOnlySpan<byte> source,
+        int stride, ReadOnlySpan<int> slots);
+    void RecordMappedWrite(GpuBufferHandle buffer, int offset, int length);
+}
+
+internal interface IPreviewSurfaceRecorder
+{
+    void BeginSurfaceRecording(int workers);
+    void EndSurfaceRecording();
+}
+
 internal interface IShaderPreviewDevice : IDisposable
 {
     string BackendName { get; }
     ShaderPreviewBackendKind BackendKind { get; }
     PreviewDeviceCapabilities Capabilities { get; }
+    IPreviewBufferRangeWriter? BufferRangeWriter => null;
     bool TranslatesSpirvGraphics => false;
     bool TranslatesSpirvCompute => false;
 

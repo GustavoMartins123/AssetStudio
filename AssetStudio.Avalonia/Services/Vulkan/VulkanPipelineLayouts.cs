@@ -16,7 +16,11 @@ internal readonly record struct PipelineLayoutBuildResult(
     int[] EntriesPerSet,
     VulkanDescriptorCounts[] RequiredCountsPerSet,
     bool[] SetUsesUpdateAfterBind,
-    bool[] SetHasRuntimeArray);
+    bool[] SetHasRuntimeArray)
+{
+    internal bool UsesPushDescriptorSet0 { get; init; }
+    internal VkPushConstantRange[] PushConstantRanges { get; init; } = [];
+}
 
 internal sealed record MergedDescriptorBinding(
     int Set,
@@ -34,7 +38,30 @@ internal sealed record MergedDescriptorBinding(
     bool IsDxbcUav = false,
     string? BufferName = null);
 
-internal sealed record MergedDescriptorSet(int SetIndex, MergedDescriptorBinding[] Bindings);
+internal sealed record MergedDescriptorSet(int SetIndex, MergedDescriptorBinding[] Bindings)
+{
+    // The native layout omits the source register, stage lookup order and
+    // translation rules. They must agree before using another shader's set.
+    internal bool HasSameSources(MergedDescriptorSet? previous)
+    {
+        if (ReferenceEquals(this, previous)) return true;
+        if (previous == null || previous.SetIndex != SetIndex || Bindings.Length != previous.Bindings.Length)
+            return false;
+        for (int i = 0; i < Bindings.Length; i++)
+        {
+            var a = Bindings[i];
+            var b = previous.Bindings[i];
+            if (a.Set != b.Set || a.Binding != b.Binding || a.DescriptorType != b.DescriptorType ||
+                a.DescriptorCount != b.DescriptorCount || a.StageFlags != b.StageFlags ||
+                a.SourceSlot != b.SourceSlot || a.FromDxbc != b.FromDxbc || a.Strict != b.Strict ||
+                a.AssociatedSamplerSlot != b.AssociatedSamplerSlot || a.TextureDimension != b.TextureDimension ||
+                a.IsDxbcUav != b.IsDxbcUav || a.IsRuntimeArray != b.IsRuntimeArray || a.BufferName != b.BufferName ||
+                !a.Stages.AsSpan().SequenceEqual(b.Stages))
+                return false;
+        }
+        return true;
+    }
+}
 
 /// <summary>Builds and deduplicates device-owned descriptor set and pipeline layouts.</summary>
 internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, VulkanContextCapabilities caps, VkPhysicalDeviceLimits limits)

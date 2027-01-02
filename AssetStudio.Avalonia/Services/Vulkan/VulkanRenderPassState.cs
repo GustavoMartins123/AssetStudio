@@ -366,20 +366,49 @@ internal sealed class VulkanRenderPassState
     internal readonly ulong[] ShadowVertexBuffers = new ulong[8];
     internal readonly ulong[] ShadowVertexOffsets = new ulong[8];
     internal int ShadowVertexCount;
-    internal ulong ShadowDescriptorPipelineLayout;
+    internal ulong ShadowDescriptorPipelineLayout { get; private set; }
+    internal bool ShadowLayoutHasPushConstants { get; private set; }
+
+    internal void CacheDescriptorLayout(VkGraphicsPipelineResource pipeline)
+    {
+        ShadowDescriptorPipelineLayout = pipeline.PipelineLayout;
+        ShadowLayoutHasPushConstants = pipeline.PushConstantRanges.Length != 0;
+    }
     internal ulong ShadowDescriptorPipeline;
     internal VkGraphicsPipelineResource? ShadowEdsPipeline;
     internal PreviewPrimitiveTopology ShadowEdsTopology;
     internal bool ShadowEdsHasDepth;
     internal bool ShadowEdsHasStencil;
 
+    internal void InvalidateDescriptorBindings()
+    {
+        ShadowDescriptorPipelineLayout = 0;
+        ShadowLayoutHasPushConstants = false;
+        ShadowDescriptorSetCount = 0;
+        ShadowDynamicOffsetCount = 0;
+        ShadowSetStateCount = 0;
+        ShadowDescriptorPipeline = 0;
+    }
+
     internal void Reset()
     {
-        ShadowBoundPipeline = 0;
         HasShadowViewport = false;
         HasShadowScissor = false;
         HasShadowStencilRef = false;
         HasShadowDepthBias = false;
+        HasShadowIndex = false;
+        ShadowIndexBuffer = 0;
+        ShadowIndexOffset = 0;
+        ShadowIndexType = 0;
+        ShadowVertexCount = 0;
+        EndPass();
+    }
+
+    // Dynamic viewport, scissor, bias, stencil reference and geometry persist on
+    // the primary command buffer across inline render passes.
+    internal void EndPass()
+    {
+        ShadowBoundPipeline = 0;
         HasShadowCullMode = false;
         HasShadowFrontFace = false;
         HasShadowPrimitiveTopology = false;
@@ -398,16 +427,7 @@ internal sealed class VulkanRenderPassState
         ShadowColorBlendEnableCount = 0;
         ShadowColorBlendEquationCount = 0;
         ShadowColorWriteMaskCount = 0;
-        HasShadowIndex = false;
-        ShadowIndexBuffer = 0;
-        ShadowIndexOffset = 0;
-        ShadowIndexType = 0;
-        ShadowVertexCount = 0;
-        ShadowDescriptorPipelineLayout = 0;
-        ShadowDescriptorSetCount = 0;
-        ShadowDynamicOffsetCount = 0;
-        ShadowSetStateCount = 0;
-        ShadowDescriptorPipeline = 0;
+        InvalidateDescriptorBindings();
         ShadowEdsPipeline = null;
         ShadowEdsHasDepth = false;
         ShadowEdsHasStencil = false;

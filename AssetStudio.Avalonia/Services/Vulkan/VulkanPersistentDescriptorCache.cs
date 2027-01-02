@@ -40,9 +40,39 @@ internal sealed unsafe class VulkanPersistentDescriptorCache(
         internal ulong LastScannedCompletedSeq;
     }
 
+    // Each entry belongs to one physical layout and one completed command slot.
+    // Dynamic offsets are supplied at bind time and never form part of the native write.
+    internal sealed class TransientSet(ulong handle)
+    {
+        private ulong[]? _key;
+        private ulong _generation;
+        private bool _valid;
+
+        internal ulong Handle { get; } = handle;
+
+        internal bool Matches(ulong generation, ReadOnlySpan<ulong> key) =>
+            _valid && _generation == generation && key.SequenceEqual(_key);
+
+        internal void BeginWrite(ReadOnlySpan<ulong> key)
+        {
+            _valid = false;
+            if (_key == null || _key.Length != key.Length)
+                _key = new ulong[key.Length];
+            key.CopyTo(_key);
+        }
+
+        internal void CommitWrite(ulong generation)
+        {
+            _generation = generation;
+            _valid = true;
+        }
+    }
+
+    internal ulong ResourceGeneration { get; private set; }
+
     private sealed class TransientLayoutSlab
     {
-        internal List<ulong> Sets { get; } = new();
+        internal List<TransientSet> Sets { get; } = new();
         internal int Cursor;
         internal bool IsActive;
     }
@@ -58,7 +88,7 @@ internal sealed unsafe class VulkanPersistentDescriptorCache(
     private readonly Dictionary<ulong, List<CacheEntry>> _bucketsByHash = new();
     private readonly Dictionary<ulong, FreeSetPool> _freeSetsByLayout = new();
     private readonly Dictionary<ulong, ulong> _emptySetsByLayout = new();
-    private readonly TransientSlotArena[] _transientSlots = CreateTransientSlotArenas();
+    private readonly TransientSlotArena[] _transientSlots = CreateTransientSlotArenas(context.CommandSlotCount);
     private readonly Dictionary<ulong, HashSet<CacheEntry>> _entriesByBuffer = new();
     private readonly Dictionary<ulong, HashSet<CacheEntry>> _entriesByImageView = new();
     private readonly Dictionary<ulong, HashSet<CacheEntry>> _entriesBySampler = new();
@@ -66,9 +96,9 @@ internal sealed unsafe class VulkanPersistentDescriptorCache(
     private int _liveEntryCount;
     private bool _disposed;
 
-    private static TransientSlotArena[] CreateTransientSlotArenas()
+    private static TransientSlotArena[] CreateTransientSlotArenas(int commandSlotCount)
     {
-        var arenas = new TransientSlotArena[VulkanContext.CommandRingSlots];
+        var arenas = new TransientSlotArena[commandSlotCount];
         for (int i = 0; i < arenas.Length; i++)
         {
             arenas[i] = new TransientSlotArena();
@@ -122,7 +152,7 @@ internal sealed unsafe class VulkanPersistentDescriptorCache(
         return allocated;
     }
 
-    internal ulong AcquireTransientSet(
+    internal TransientSet AcquireTransientSet(
         int commandSlot,
         ulong activeBatchSeq,
         ulong setLayout,
@@ -163,7 +193,7 @@ internal sealed unsafe class VulkanPersistentDescriptorCache(
             return slab.Sets[slab.Cursor++];
         }
 
-        ulong set = AcquireOrAllocateSet(setLayout, required, out reused, activeBatchSeq);
+        var set = new TransientSet(AcquireOrAllocateSet(setLayout, required, out reused, activeBatchSeq));
         slab.Sets.Add(set);
         slab.Cursor = slab.Sets.Count;
         return set;
@@ -307,6 +337,10 @@ internal sealed unsafe class VulkanPersistentDescriptorCache(
     internal void InvalidateBuffer(ulong buffer, ulong fallbackBatchSeq = 0UL) =>
         InvalidateByIndex(_entriesByBuffer, buffer, fallbackBatchSeq);
 
+    // Rewinding an upload page changes its bytes, but preserves the native buffer.
+    internal void RewindBuffer(ulong buffer) =>
+        InvalidateByIndex(_entriesByBuffer, buffer, 0UL, rewound: true);
+
     internal void InvalidateImageView(ulong imageView, ulong fallbackBatchSeq = 0UL) =>
         InvalidateByIndex(_entriesByImageView, imageView, fallbackBatchSeq);
 
@@ -316,9 +350,13 @@ internal sealed unsafe class VulkanPersistentDescriptorCache(
     internal void InvalidateTexelView(ulong texelView, ulong fallbackBatchSeq = 0UL) =>
         InvalidateByIndex(_entriesByTexelView, texelView, fallbackBatchSeq);
 
-    private void InvalidateByIndex(Dictionary<ulong, HashSet<CacheEntry>> index, ulong handle, ulong fallbackBatchSeq)
+    private void InvalidateByIndex(Dictionary<ulong, HashSet<CacheEntry>> index, ulong handle, ulong fallbackBatchSeq, bool rewound = false)
     {
-        if (_disposed || handle == 0UL || !index.Remove(handle, out var entries))
+        if (_disposed || handle == 0UL) return;
+        // Transient descriptors have no reverse index. A recycled native handle can
+        // compare equal to the old key even when no persistent set referenced it.
+        if (!rewound) ResourceGeneration++;
+        if (!index.Remove(handle, out var entries))
         {
             return;
         }

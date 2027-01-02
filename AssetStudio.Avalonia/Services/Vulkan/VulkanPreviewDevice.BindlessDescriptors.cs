@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -104,7 +105,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
         int flatSlot = 0;
         bool overwrittenPreviouslyBound = false;
         byte unpackedFallbackMask = 0;
-        List<(int Index, PersistentDescriptorSlot Slot)>? pendingSlots = null;
+        var pendingSlots = _descriptors.BindlessChanges;
+        pendingSlots.Clear();
 
         try
         {
@@ -162,7 +164,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                                 {
                                     overwrittenPreviouslyBound = true;
                                 }
-                                (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, false, tex.SampledView, sampler, layout, HadPriorBinding: true)));
+                                pendingSlots.Add((flatSlot, new PersistentDescriptorSlot(true, false, tex.SampledView, sampler, layout, HadPriorBinding: true)));
                                 int imgIdx = imgCursor++;
                                 _descriptors.ScratchImgInfos[imgIdx] = new VkDescriptorImageInfo { Sampler = sampler, ImageView = tex.SampledView, ImageLayout = layout };
                                 _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
@@ -197,7 +199,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                                 if (!cur.Valid || !cur.IsBuffer || cur.HandleA != buf || cur.HandleB != offset || cur.Extra != range)
                                 {
                                     if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
-                                    (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, true, buf, offset, range, HadPriorBinding: true)));
+                                    pendingSlots.Add((flatSlot, new PersistentDescriptorSlot(true, true, buf, offset, range, HadPriorBinding: true)));
                                     int bIdx = bufCursor++;
                                     _descriptors.ScratchBufInfos[bIdx] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
                                     _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
@@ -219,7 +221,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                                 if (!cur.Valid || !cur.IsBuffer || cur.HandleA != buf || cur.HandleB != offset || cur.Extra != range)
                                 {
                                     if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
-                                    (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, true, buf, offset, range, HadPriorBinding: true)));
+                                    pendingSlots.Add((flatSlot, new PersistentDescriptorSlot(true, true, buf, offset, range, HadPriorBinding: true)));
                                     int bIdx = bufCursor++;
                                     _descriptors.ScratchBufInfos[bIdx] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
                                     _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
@@ -241,7 +243,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                                 if (!cur.Valid || cur.IsBuffer || cur.HandleB != sampler)
                                 {
                                     if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
-                                    (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, false, 0, sampler, 0, HadPriorBinding: true)));
+                                    pendingSlots.Add((flatSlot, new PersistentDescriptorSlot(true, false, 0, sampler, 0, HadPriorBinding: true)));
                                     int iIdx = imgCursor++;
                                     _descriptors.ScratchImgInfos[iIdx] = new VkDescriptorImageInfo { Sampler = sampler };
                                     _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
@@ -265,7 +267,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                                 if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.SampledView || cur.Extra != layout)
                                 {
                                     if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
-                                    (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, false, tex.SampledView, 0, layout, HadPriorBinding: true)));
+                                    pendingSlots.Add((flatSlot, new PersistentDescriptorSlot(true, false, tex.SampledView, 0, layout, HadPriorBinding: true)));
                                     int iIdx = imgCursor++;
                                     _descriptors.ScratchImgInfos[iIdx] = new VkDescriptorImageInfo { ImageView = tex.SampledView, ImageLayout = layout };
                                     _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
@@ -290,7 +292,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                                 if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.SampledView || cur.HandleB != sampler || cur.Extra != layout)
                                 {
                                     if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
-                                    (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, false, tex.SampledView, sampler, layout, HadPriorBinding: true)));
+                                    pendingSlots.Add((flatSlot, new PersistentDescriptorSlot(true, false, tex.SampledView, sampler, layout, HadPriorBinding: true)));
                                     int iIdx = imgCursor++;
                                     _descriptors.ScratchImgInfos[iIdx] = new VkDescriptorImageInfo { Sampler = sampler, ImageView = tex.SampledView, ImageLayout = layout };
                                     _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
@@ -313,7 +315,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                                 if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.AttachmentView)
                                 {
                                     if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
-                                    (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, false, tex.AttachmentView, 0, VK_IMAGE_LAYOUT_GENERAL, HadPriorBinding: true)));
+                                    pendingSlots.Add((flatSlot, new PersistentDescriptorSlot(true, false, tex.AttachmentView, 0, VK_IMAGE_LAYOUT_GENERAL, HadPriorBinding: true)));
                                     int iIdx = imgCursor++;
                                     _descriptors.ScratchImgInfos[iIdx] = new VkDescriptorImageInfo { ImageView = tex.AttachmentView, ImageLayout = VK_IMAGE_LAYOUT_GENERAL };
                                     _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
@@ -336,35 +338,35 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 if (writeCount > 0)
                 {
                     bool openBatchUsesSet = _batch.IsOpen && persistent.LastUsedInBatchSeq == _batch.Sequence;
-                    bool inFlightBatchUsesSet = _context.IsBatchSeqInFlight(persistent.LastUsedInBatchSeq);
-                    if ((openBatchUsesSet || inFlightBatchUsesSet) && (!usesUpdateAfterBind || overwrittenPreviouslyBound))
+                    if ((!usesUpdateAfterBind || overwrittenPreviouslyBound) &&
+                        (openBatchUsesSet || _context.IsBatchSeqInFlight(persistent.LastUsedInBatchSeq)))
                     {
-                        if (openBatchUsesSet)
-                        {
-                            FlushPendingCommands();
-                        }
-                        _context.WaitForBatchSequence(persistent.LastUsedInBatchSeq);
+                        VersionBindlessSet(persistent, setLayout, requiredCounts, mergedSet, writeCount);
                     }
-                    fixed (VkWriteDescriptorSet* pWrites = _descriptors.ScratchWrites)
+                    else
                     {
-                        _dev.UpdateDescriptorSets(_context.Device, (uint)writeCount, pWrites, 0, null);
+                        fixed (VkWriteDescriptorSet* pWrites = _descriptors.ScratchWrites)
+                            _dev.UpdateDescriptorSets(_context.Device, (uint)writeCount, pWrites, 0, null);
                     }
                     _bindlessDescriptorUpdates += writeCount;
                 }
             }
 
-            if (pendingSlots != null)
+            if (pendingSlots.Count != 0)
             {
                 var target = persistent;
                 for (int p = 0; p < pendingSlots.Count; p++)
                 {
                     var (idx, value) = pendingSlots[p];
-                    target.SetSlot(
-                        idx,
-                        value,
-                        view => RemoveSetFromIndex(_bindlessSetsByView, view, target),
-                        buf => RemoveSetFromIndex(_bindlessSetsByBuffer, buf, target),
-                        samp => RemoveSetFromIndex(_bindlessSetsBySampler, samp, target));
+                    var prior = target.GetSlot(idx);
+                    target.SetSlot(idx, value);
+                    if (prior.Valid && prior.IsBuffer && !target.HasBuffer(prior.HandleA))
+                        RemoveSetFromIndex(_bindlessSetsByBuffer, prior.HandleA, target);
+                    if (prior.Valid && !prior.IsBuffer)
+                    {
+                        if (!target.HasImageView(prior.HandleA)) RemoveSetFromIndex(_bindlessSetsByView, prior.HandleA, target);
+                        if (!target.HasSampler(prior.HandleB)) RemoveSetFromIndex(_bindlessSetsBySampler, prior.HandleB, target);
+                    }
                     if (value.Valid)
                     {
                         if (value.IsBuffer)
@@ -404,6 +406,73 @@ internal sealed unsafe partial class VulkanPreviewDevice
         _descriptors.ScratchPersistentBindlessSets.Add(persistent);
         return persistent.Set;
     }
+
+    private void VersionBindlessSet(PersistentBindlessSet current, ulong layout,
+        VulkanDescriptorCounts required, MergedDescriptorSet merged, int writeCount)
+    {
+        // Already recorded command buffers must keep their original set. Vulkan
+        // applies copies after writes, so skip every changed slot and every hole.
+        var changes = _descriptors.BindlessChanges;
+        var copies = _descriptors.BindlessCopies;
+        copies.Clear();
+        int flat = 0, changed = 0;
+        foreach (var binding in merged.Bindings)
+        {
+            int count = Math.Max(1, binding.DescriptorCount);
+            int start = 0;
+            for (int element = 0; element < count; element++, flat++)
+            {
+                bool written = changed < changes.Count && changes[changed].Index == flat;
+                if (written) changed++;
+                if (written || !current.GetSlot(flat).Valid)
+                {
+                    if (element != start)
+                        copies.Add(MakeBindlessCopy(current.Set, binding.Binding, start, element - start));
+                    start = element + 1;
+                }
+            }
+            if (start != count)
+                copies.Add(MakeBindlessCopy(current.Set, binding.Binding, start, count - start));
+        }
+
+        var (pool, set) = _context.AllocateDescriptorSet(layout, required, current.UsesUpdateAfterBind);
+        try
+        {
+            for (int w = 0; w < writeCount; w++) _descriptors.ScratchWrites[w].DstSet = set;
+            var copySpan = CollectionsMarshal.AsSpan(copies);
+            foreach (ref var copy in copySpan) copy.DstSet = set;
+            fixed (VkWriteDescriptorSet* writes = _descriptors.ScratchWrites)
+            fixed (VkCopyDescriptorSet* ranges = copySpan)
+                _dev.UpdateDescriptorSets(_context.Device, (uint)writeCount, writes, (uint)copies.Count, ranges);
+            _retirement.Enqueue(new DeferredDestroyEntry
+            {
+                Kind = DeferredDestroyKind.DescriptorSet,
+                DescriptorPool = current.Pool,
+                Handle = current.Set,
+                LastUsedBatchSeq = current.LastUsedInBatchSeq
+            });
+        }
+        catch
+        {
+            _context.FreeDescriptorSet(pool, set);
+            throw;
+        }
+        current.ReplaceAllocation(pool, set);
+        _descriptorSetsReused--;
+        _descriptorSetsAllocated++;
+        BindlessSetVersions++;
+    }
+
+    private static VkCopyDescriptorSet MakeBindlessCopy(ulong source, int binding, int start, int count) => new()
+    {
+        SType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+        SrcSet = source,
+        SrcBinding = (uint)binding,
+        DstBinding = (uint)binding,
+        SrcArrayElement = (uint)start,
+        DstArrayElement = (uint)start,
+        DescriptorCount = (uint)count
+    };
 
     private bool TryResolveStrictSampledTexture(MergedDescriptorBinding binding, int slot, out VkTextureResource texture)
     {

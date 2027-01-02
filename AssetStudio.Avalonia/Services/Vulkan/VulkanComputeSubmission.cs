@@ -10,6 +10,7 @@ internal readonly record struct PendingComputeQfotImage(
     uint ComputeQueueFamilyIndex);
 
 internal readonly record struct PendingComputeQfotBuffer(
+    IVulkanGraphicsBuffer Owner,
     ulong Buffer,
     ulong Size,
     uint ComputeQueueFamilyIndex);
@@ -21,7 +22,24 @@ internal sealed unsafe class VulkanComputeSubmission(VulkanContext context) : ID
     private ulong _bufferSequence;
     private ulong _recordingBufferSequence;
     internal bool IsPending { get; private set; }
+    private bool _graphicsWaitQueued;
     internal readonly List<(ulong Pool, ulong Set)> AllocatedSets = new();
+    private List<(ulong Buffer, VulkanMemoryAllocation Allocation, VulkanResourceRetirement Retirement, ulong GraphicsSequence)>? _uniformCopies;
+
+    // A graphics upload slot may rewind before the compute lane completes.
+    // Give incompatible UBO ranges their own suballocation for that dispatch.
+    internal UploadRingSlice AllocateUniformCopy(ulong size, VulkanResourceRetirement retirement, ulong graphicsCopySequence)
+    {
+        var copies = _uniformCopies ??= new();
+        copies.EnsureCapacity(copies.Count + 1);
+        bool gpuCopy = graphicsCopySequence != 0;
+        context.CreateBufferSuballocated(size, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            gpuCopy ? VulkanMemoryDomain.DeviceLocal : VulkanMemoryDomain.HostUpload,
+            out ulong buffer, out var allocation,
+            concurrentFamilies: gpuCopy ? [context.QueueFamilyIndex, ComputeQueueFamilyIndex] : []);
+        copies.Add((buffer, allocation, retirement, graphicsCopySequence));
+        return new UploadRingSlice(buffer, 0, (nint)allocation.MappedPtr, -1);
+    }
     internal readonly List<PendingComputeQfotImage> PendingGraphicsAcquireImages = new(8);
     internal readonly List<PendingComputeQfotBuffer> PendingGraphicsAcquireBuffers = new(8);
 
@@ -53,6 +71,7 @@ internal sealed unsafe class VulkanComputeSubmission(VulkanContext context) : ID
     {
         _lane!.End();
         _lane.SubmitCompute(waitGraphicsTimelineOverride);
+        _graphicsWaitQueued = false;
         IsPending = true;
         _recordingBufferSequence = 0UL;
     }
@@ -60,10 +79,10 @@ internal sealed unsafe class VulkanComputeSubmission(VulkanContext context) : ID
     internal bool TryPollComplete()
     {
         if (!IsPending) return true;
+        ulong signal = PendingTimelineValue;
         if (_lane != null && _lane.TryPollComplete())
         {
-            IsPending = false;
-            ReleaseUnsubmittedSets();
+            CompleteOnHost(signal);
             return true;
         }
         return false;
@@ -75,11 +94,27 @@ internal sealed unsafe class VulkanComputeSubmission(VulkanContext context) : ID
         {
             return false;
         }
-        context.QueueGraphicsWaitOnComputeTimeline(_lane.PendingTimelineValue, waitStageMask);
+        context.QueueGraphicsWaitOnComputeTimeline(_lane.PendingTimelineValue,
+            HasPendingGraphicsAcquires ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : waitStageMask);
+        _graphicsWaitQueued = true;
         return true;
     }
 
-    internal void EmitPendingGraphicsAcquires(nint graphicsCmd, VulkanImageBarriers barriers, Func<ulong, bool>? isBufferLive = null)
+    internal void ForgetPendingAcquires(IVulkanGraphicsBuffer owner)
+    {
+        for (int i = PendingGraphicsAcquireBuffers.Count - 1; i >= 0; i--)
+            if (ReferenceEquals(PendingGraphicsAcquireBuffers[i].Owner, owner))
+                PendingGraphicsAcquireBuffers.RemoveAt(i);
+    }
+
+    internal void ForgetPendingAcquires(VkTextureResource texture)
+    {
+        for (int i = PendingGraphicsAcquireImages.Count - 1; i >= 0; i--)
+            if (ReferenceEquals(PendingGraphicsAcquireImages[i].Texture, texture))
+                PendingGraphicsAcquireImages.RemoveAt(i);
+    }
+
+    internal void EmitPendingGraphicsAcquires(nint graphicsCmd, VulkanImageBarriers barriers, ulong batchSequence)
     {
         if (!HasPendingGraphicsAcquires)
         {
@@ -95,6 +130,7 @@ internal sealed unsafe class VulkanComputeSubmission(VulkanContext context) : ID
                 {
                     var item = PendingGraphicsAcquireImages[i];
                     if (item.Texture.Image == 0) continue;
+                    item.Texture.LastUsedInBatchSeq = batchSequence;
                     (ulong dstStage, ulong dstAccess) = VulkanContext.LayoutToStageAccess2(item.Layout, isSource: false);
                     barriers.Append2Qfot(
                         item.Texture,
@@ -120,6 +156,7 @@ internal sealed unsafe class VulkanComputeSubmission(VulkanContext context) : ID
                 {
                     var item = PendingGraphicsAcquireImages[i];
                     if (item.Texture.Image == 0) continue;
+                    item.Texture.LastUsedInBatchSeq = batchSequence;
                     context.TransitionImageLayout(
                         graphicsCmd,
                         item.Texture.Image,
@@ -152,7 +189,8 @@ internal sealed unsafe class VulkanComputeSubmission(VulkanContext context) : ID
             for (int i = 0; i < PendingGraphicsAcquireBuffers.Count; i++)
             {
                 var item = PendingGraphicsAcquireBuffers[i];
-                if (item.Buffer == 0 || (isBufferLive != null && !isBufferLive(item.Buffer))) continue;
+                // The acquire itself references this backing even if no draw uses it.
+                item.Owner.LastUsedInBatchSeq = batchSequence;
                 context.EmitBufferBarrier2(
                     graphicsCmd,
                     item.Buffer,
@@ -169,10 +207,28 @@ internal sealed unsafe class VulkanComputeSubmission(VulkanContext context) : ID
         }
     }
 
+    internal static ulong GraphicsConsumerStages(VulkanAsyncComputeSubmissionPlan plan,
+        in VulkanPlannedQueueBatch producer)
+    {
+        ulong stages = 0;
+        var signals = plan.GetBatchSignalSemaphores(producer);
+        foreach (var handoff in plan.SemaphoreHandoffs)
+        {
+            if (handoff.WaitQueueFamily != plan.Topology.GraphicsQueueFamilyIndex ||
+                handoff.SignalPassIndex < producer.FirstPassIndex || handoff.SignalPassIndex > producer.LastPassIndex)
+                continue;
+            if (!signals.Contains(handoff.SemaphoreId))
+                throw new InvalidOperationException("Compute handoff has no matching signal in its batch.");
+            stages |= handoff.WaitDstStageMask;
+        }
+        // The graph can end with a compute result consumed by a later, external pass.
+        return stages == 0 || plan.UsesQueueFamilyOwnershipTransfer ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : stages;
+    }
+
     internal void SubmitComputePlan(
         VulkanAsyncComputeSubmissionPlan plan,
-        Action<nint, VulkanPlannedQueueBatch>? recordBatch = null,
-        Action? flushGraphicsBatch = null)
+        Func<nint, VulkanPlannedQueueBatch, int> recordBatch,
+        Action flushGraphicsBatch)
     {
         ArgumentNullException.ThrowIfNull(plan);
         var batches = plan.QueueBatches;
@@ -180,29 +236,42 @@ internal sealed unsafe class VulkanComputeSubmission(VulkanContext context) : ID
         {
             return;
         }
+        ArgumentNullException.ThrowIfNull(recordBatch);
+        ArgumentNullException.ThrowIfNull(flushGraphicsBatch);
+        for (int i = 0; i < batches.Count; i++)
+        {
+            if (batches[i].PassCount <= 0)
+                throw new ArgumentException("A Vulkan submission batch must contain a pass.", nameof(plan));
+            if (batches[i].IsAsyncComputeQueue && !context.Capabilities.AsyncCompute)
+                throw new NotSupportedException("The planned compute queue is unavailable.");
+            if (batches[i].IsAsyncComputeQueue)
+                _ = GraphicsConsumerStages(plan, batches[i]);
+        }
 
+        // A primary may already be recording in the active slot. Close it before the plan
+        // starts using that pool, even when the first planned batch is graphics.
+        flushGraphicsBatch();
         for (int i = 0; i < batches.Count; i++)
         {
             var batch = batches[i];
-            if (batch.IsAsyncComputeQueue && context.Capabilities.AsyncCompute)
+            if (batch.IsAsyncComputeQueue)
             {
-                Wait();
-                flushGraphicsBatch?.Invoke();
+                if (!TryPollComplete()) Wait();
                 nint cmd = Begin();
-                recordBatch?.Invoke(cmd, batch);
+                if (recordBatch(cmd, batch) <= 0)
+                    throw new InvalidOperationException("The Vulkan batch did not record any commands.");
                 Submit();
-                if (!TryQueueGpuWaitOnGraphics(
-                    batch.WaitDstStageMask != 0u
-                        ? (ulong)batch.WaitDstStageMask
-                        : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT))
+                if (!TryQueueGpuWaitOnGraphics(GraphicsConsumerStages(plan, batch)))
                 {
                     Wait();
                 }
             }
-            else if (recordBatch != null)
+            else
             {
                 nint cmd = context.BeginOneShot();
-                recordBatch(cmd, batch);
+                if (recordBatch(cmd, batch) <= 0)
+                    throw new InvalidOperationException("The Vulkan batch did not record any commands.");
+                // Raw graph commands have no per-resource batch stamps. Retire them before returning ownership.
                 context.EndAndSubmitOneShot();
             }
         }
@@ -211,7 +280,19 @@ internal sealed unsafe class VulkanComputeSubmission(VulkanContext context) : ID
     internal void Wait()
     {
         if (!IsPending) return;
+        ulong signal = PendingTimelineValue;
         _lane!.Wait();
+        CompleteOnHost(signal);
+    }
+
+    private void CompleteOnHost(ulong signal)
+    {
+        // Polling or waiting on the host retires the pool, but does not make the
+        // compute writes visible to a subsequent submission on the graphics queue.
+        if (signal != 0 && !_graphicsWaitQueued)
+            context.QueueGraphicsWaitOnComputeTimeline(signal, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        else if (_graphicsWaitQueued)
+            context.CoverPendingComputeConsumers(signal);
         IsPending = false;
         ReleaseUnsubmittedSets();
     }
@@ -222,6 +303,12 @@ internal sealed unsafe class VulkanComputeSubmission(VulkanContext context) : ID
         foreach (var (pool, set) in AllocatedSets)
             context.FreeDescriptorSet(pool, set);
         AllocatedSets.Clear();
+        if (_uniformCopies is { Count: > 0 } copies)
+        {
+            foreach (var copy in copies)
+                copy.Retirement.RetireBuffer(copy.Buffer, copy.Allocation, copy.GraphicsSequence);
+            copies.Clear();
+        }
     }
 
     internal void ReleaseAfterDeviceIdle()

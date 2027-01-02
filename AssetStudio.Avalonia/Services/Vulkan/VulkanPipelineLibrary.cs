@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -40,8 +39,6 @@ internal sealed unsafe class VulkanPipelineLibrary(
     private readonly Dictionary<ShaderContentDigest, ulong> _sharedGraphicsPipelines = new();
     private readonly Dictionary<ShaderContentDigest, ulong> _sharedComputePipelines = new();
     private readonly Dictionary<ShaderContentDigest, ulong> _sharedPushPipelineLayouts = new();
-    private readonly ConcurrentDictionary<ulong, byte> _pushDescriptorPipelineLayouts = new();
-    private readonly ConcurrentDictionary<ulong, VkPushConstantRange[]> _pipelineLayoutPushRanges = new();
     private readonly Dictionary<ShaderContentDigest, CompileFlight> _inFlightShaderModules = new();
     private readonly Dictionary<ShaderContentDigest, CompileFlight> _inFlightGraphicsPipelines = new();
     private readonly Dictionary<ShaderContentDigest, CompileFlight> _inFlightComputePipelines = new();
@@ -56,27 +53,9 @@ internal sealed unsafe class VulkanPipelineLibrary(
 
     internal VulkanAppendIndirectHelper AppendIndirect => _appendIndirect;
 
-    internal bool UsesPushDescriptorSet0(ulong pipelineLayout) =>
-        pipelineLayout != 0 && !_pushDescriptorPipelineLayouts.IsEmpty && _pushDescriptorPipelineLayouts.ContainsKey(pipelineLayout);
-
-    internal bool HasPushConstantRanges(ulong pipelineLayout) =>
-        pipelineLayout != 0 && !_pipelineLayoutPushRanges.IsEmpty &&
-        _pipelineLayoutPushRanges.TryGetValue(pipelineLayout, out var found) && found.Length > 0;
-
-    internal bool TryGetPushConstantRanges(ulong pipelineLayout, out VkPushConstantRange[] ranges)
-    {
-        if (pipelineLayout != 0 && !_pipelineLayoutPushRanges.IsEmpty &&
-            _pipelineLayoutPushRanges.TryGetValue(pipelineLayout, out var found) && found.Length > 0)
-        {
-            ranges = found;
-            return true;
-        }
-        ranges = [];
-        return false;
-    }
-
+    internal bool UseClassicRenderPasses { get; init; }
     internal bool UsesDynamicRendering =>
-        caps.SupportsDynamicRendering && context.Api.CmdBeginRendering != null && context.Api.CmdEndRendering != null;
+        !UseClassicRenderPasses && caps.SupportsDynamicRendering && context.Api.CmdBeginRendering != null && context.Api.CmdEndRendering != null;
 
     // Bake rasterizer, depth/stencil, topology, blend, write-mask, and alpha-to-coverage state
     // into cached monolithic graphics PSOs. On AMDVLK/LLPC, extended dynamic state 1/2/3 on
@@ -142,8 +121,6 @@ internal sealed unsafe class VulkanPipelineLibrary(
                 }
             }
             _sharedPushPipelineLayouts.Clear();
-            _pushDescriptorPipelineLayouts.Clear();
-            _pipelineLayoutPushRanges.Clear();
             releasedPipelineBytes = _trackedPipelineBytes;
             _trackedPipelineBytes = 0L;
         }
@@ -445,18 +422,14 @@ internal sealed unsafe class VulkanPipelineLibrary(
         {
             ulong pushSet0Layout = layouts.GetOrCreatePushDescriptorSetLayout(set0);
             ulong pushPipelineLayout = GetOrCreatePushPipelineLayout(pushSet0Layout, pushRanges);
-            _pushDescriptorPipelineLayouts.TryAdd(pushPipelineLayout, 0);
             layoutResult = layoutResult with
             {
                 SetLayouts = [pushSet0Layout],
+                UsesPushDescriptorSet0 = true,
                 PipelineLayout = pushPipelineLayout
             };
         }
-        if (pushRanges.Length > 0 && layoutResult.PipelineLayout != 0)
-        {
-            _pipelineLayoutPushRanges.TryAdd(layoutResult.PipelineLayout, pushRanges);
-        }
-        return layoutResult;
+        return layoutResult with { PushConstantRanges = pushRanges };
     }
 
     private VkPushConstantRange[] NormalizePushConstantRanges(VkPushConstantRange[] raw)
@@ -590,7 +563,12 @@ internal sealed unsafe class VulkanPipelineLibrary(
             layoutResult.SetHasRuntimeArray,
             vertexBindings,
             vertexInputs,
-            patchControlPoints);
+            patchControlPoints)
+        {
+            UsesPushDescriptorSet0 = layoutResult.UsesPushDescriptorSet0,
+            PushConstantRanges = layoutResult.PushConstantRanges,
+            PersistentBindlessSets = CreatePersistentBindlessSets(layoutResult.SetLayouts.Length)
+        };
 
         // Eagerly pre-compile primary pipeline variants off-frame so steady-state draws perform zero pipeline compilation.
         long createdBefore = TotalGraphicsPipelinesCreated;
@@ -752,8 +730,16 @@ internal sealed unsafe class VulkanPipelineLibrary(
             layoutResult.RequiredCountsPerSet,
             layoutResult.SetUsesUpdateAfterBind,
             layoutResult.SetHasRuntimeArray,
-            pipeline);
+            pipeline)
+        {
+            UsesPushDescriptorSet0 = layoutResult.UsesPushDescriptorSet0,
+            PushConstantRanges = layoutResult.PushConstantRanges,
+            PersistentBindlessSets = CreatePersistentBindlessSets(layoutResult.SetLayouts.Length)
+        };
     }
+
+    private PersistentBindlessSet?[] CreatePersistentBindlessSets(int setCount) =>
+        new PersistentBindlessSet?[checked(context.CommandSlotCount * setCount)];
 
     private static void Report(DevicePipelineRoute request)
     {

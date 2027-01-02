@@ -16,6 +16,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
     private ulong _unpackedBufferGen = 1;
     private ulong _unpackedTextureGen = 1;
     private ulong _unpackedSamplerGen = 1;
+    private ulong _offsetOnlyStart;
+    private ulong _offsetOnlyEnd;
     private ulong _setsWithBufferBindingsMask = 1UL;
     private bool _highSetsHaveBuffers;
 
@@ -312,6 +314,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     0, 0, null, 1, &preBarrier, 0, null);
+                _directBufferBarriers += 1;
+                _directBarrierGroups++;
             }
             _dev.CmdFillBuffer(cmd, append.CounterBuffer, 0, sizeof(uint), 0u);
             var barrier = new VkBufferMemoryBarrier
@@ -328,6 +332,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
             _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 0, 0, null, 1, &barrier, 0, null);
+            _directBufferBarriers += 1;
+            _directBarrierGroups++;
             append.LastUsedInBatchSeq = _batch.Sequence;
         }
     }
@@ -432,6 +438,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
             }
             _boundConstantBuffers[key] = val;
             MarkBufferSlotSetDirty(slot);
+            // Only set zero is promoted to dynamic UBOs. Keep the regular generation
+            // for static, bindless and unpacked consumers of the same logical slot.
+            if ((uint)slot < 65536u && hadPrev && buffer.IsValid && prev.Handle == buffer &&
+                byteSize > 0 && prev.ByteSize == byteSize &&
+                (((ulong)prev.ByteOffset | (ulong)byteOffset) & (_uboOffsetAlignment - 1)) == 0)
+            {
+                ulong previous = _setGenerations[0] - 1;
+                if (_offsetOnlyEnd != previous)
+                    _offsetOnlyStart = previous;
+                _offsetOnlyEnd = _setGenerations[0];
+            }
         }
     }
 

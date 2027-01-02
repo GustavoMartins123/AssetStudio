@@ -19,50 +19,19 @@ internal sealed unsafe partial class VulkanPreviewDevice
     {
         bool wasOpen = _batch.IsOpen;
         nint cmd = _batch.Begin();
+        if (!wasOpen) _passState.Reset();
         if (!wasOpen && _compute.HasPendingGraphicsAcquires)
         {
             if (_compute.IsPending && !_compute.TryPollComplete())
             {
-                const ulong qfotAcquireStages =
-                    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-                if (!_compute.TryQueueGpuWaitOnGraphics(qfotAcquireStages))
+                if (!_compute.TryQueueGpuWaitOnGraphics(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
                 {
                     WaitForCompute();
                 }
             }
-            _compute.EmitPendingGraphicsAcquires(cmd, _barriers, IsLiveComputeQfotBuffer);
+            _compute.EmitPendingGraphicsAcquires(cmd, _barriers, _batch.Sequence);
         }
         return cmd;
-    }
-
-    private bool IsLiveComputeQfotBuffer(ulong buffer)
-    {
-        foreach (var cb in _resources.ComputeBuffers.Values)
-        {
-            if (cb.Buffer == buffer) return true;
-        }
-        foreach (var ind in _resources.IndirectBuffers.Values)
-        {
-            if (ind.Buffer == buffer) return true;
-        }
-        foreach (var ap in _resources.AppendBuffers.Values)
-        {
-            if (ap.DataBuffer == buffer || ap.CounterBuffer == buffer) return true;
-        }
-        foreach (var buf in _resources.Buffers.Values)
-        {
-            if (buf.Buffer == buffer || buf.RingActiveBuffer == buffer) return true;
-            if (buf.BackingRing != null)
-            {
-                for (int i = 0; i < buf.BackingRing.Count; i++)
-                {
-                    if (buf.BackingRing[i].Buffer == buffer) return true;
-                }
-            }
-        }
-        return false;
     }
 
     private void EndActiveRenderPass()
@@ -71,23 +40,25 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             return;
         }
-        if (_inDynamicRendering)
+        try
         {
-            _dev.CmdEndRendering(_batch.Command);
+            if (_surfaceDrawCount != 0) SubmitSurfaceDraws();
         }
-        else
+        finally
         {
-            _dev.CmdEndRenderPass(_batch.Command);
+            if (_inDynamicRendering) _dev.CmdEndRendering(_batch.Command);
+            else _dev.CmdEndRenderPass(_batch.Command);
+            _inRenderPass = false;
+            _inDynamicRendering = false;
+            _activeRpHandle = 0;
+            _activeFbHandle = 0;
+            _activeDynamicColorCount = 0;
+            _activeDynamicDepthView = 0;
+            _activeDynamicSampleBits = 0;
+            _activeFbWidth = _activeFbHeight = _activeFbLayers = 0;
+            if (RetainInlineGraphicsState) _passState.EndPass();
+            else _passState.Reset();
         }
-        _inRenderPass = false;
-        _inDynamicRendering = false;
-        _activeRpHandle = 0;
-        _activeFbHandle = 0;
-        _activeDynamicColorCount = 0;
-        _activeDynamicDepthView = 0;
-        _activeDynamicSampleBits = 0;
-        _activeFbWidth = _activeFbHeight = _activeFbLayers = 0;
-        _passState.Reset();
     }
 
     internal void FlushPendingCommands() => SubmitPendingCommands(waitForCompletion: true);
@@ -155,6 +126,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         fixed (byte* pData = data)
         {
             _dev.CmdPushConstants(cmd, pipelineLayout, stageFlags, offset, (uint)data.Length, pData);
+            System.Threading.Interlocked.Increment(ref _pushConstantCalls);
         }
         return true;
     }
@@ -173,9 +145,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
             _pendingPushConstants.AsSpan(0, _pendingPushConstantLength));
     }
 
-    private void BindPendingPushConstantsForLayout(nint cmd, ulong pipelineLayout)
+    private void BindPendingPushConstantsForLayout(nint cmd, ulong pipelineLayout, VkPushConstantRange[] ranges)
     {
-        if (_pendingPushConstantLength <= 0 || !_pipelines.TryGetPushConstantRanges(pipelineLayout, out var ranges))
+        if (_pendingPushConstantLength <= 0 || ranges.Length == 0)
         {
             return;
         }
@@ -228,7 +200,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     _ => VK_ACCESS_2_SHADER_READ_BIT
                 };
                 _context.RecordGraphicsQueueAcquireBufferBarrier(cmd, buf.Buffer, 0UL, buf.AllocatedSize, dstStage, dstAccess);
-                buf.PendingTransferQueueAcquire = false;
+                buf.PendingTransferValue = 0;
                 buf.LastUsedInBatchSeq = _batch.Sequence;
             }
             _resources.PendingTransferAcquireBuffers.Clear();
@@ -250,7 +222,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     tex.CurrentLayout,
                     (uint)tex.Desc.MipLevels,
                     tex.ArrayLayers);
-                tex.PendingTransferQueueAcquire = false;
+                tex.PendingTransferValue = 0;
                 tex.LastUsedInBatchSeq = _batch.Sequence;
             }
             _resources.PendingTransferAcquireTextures.Clear();
@@ -634,7 +606,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
         // Advance idle hysteresis on non-active idle slots so one-off scene-load burst chunks on an
         // earlier command slot are reclaimed even when subsequent synchronous frames reuse one slot.
-        for (int otherSlot = 0; otherSlot < VulkanContext.CommandRingSlots; otherSlot++)
+        for (int otherSlot = 0; otherSlot < _context.CommandSlotCount; otherSlot++)
         {
             if (otherSlot == completedSlot || !_uploads.HasChunks(otherSlot) || IsCommandSlotInUse(otherSlot))
             {

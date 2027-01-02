@@ -575,7 +575,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     (uint)mips,
                     tex.ArrayLayers);
                 _pendingPrePassStagingBytes += totalStagingBytes;
-                tex.PendingTransferQueueAcquire = true;
+                tex.PendingTransferValue = _context.RecordingTransferValue;
                 tex.PendingTransferQueueFamily = _context.TransferQueueFamilyIndex;
                 tex.PendingAcquireOldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                 tex.CurrentLayout = finalLayout;
@@ -910,7 +910,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             (uint)mips,
                             tex.ArrayLayers);
                         _pendingPrePassStagingBytes += totalBytes;
-                        tex.PendingTransferQueueAcquire = true;
+                        tex.PendingTransferValue = _context.RecordingTransferValue;
                         tex.PendingTransferQueueFamily = _context.TransferQueueFamilyIndex;
                         tex.PendingAcquireOldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                         tex.CurrentLayout = mipFinalLayout;
@@ -998,7 +998,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     (uint)tex.Desc.MipLevels,
                     tex.ArrayLayers);
                 _pendingPrePassStagingBytes += (ulong)preparedByteCount;
-                tex.PendingTransferQueueAcquire = true;
+                tex.PendingTransferValue = _context.RecordingTransferValue;
                 tex.PendingTransferQueueFamily = _context.TransferQueueFamilyIndex;
                 tex.PendingAcquireOldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                 tex.CurrentLayout = finalLayout;
@@ -1092,6 +1092,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     private void DetachTextureFromActiveState(GpuTextureHandle handle, VkTextureResource resource)
     {
+        _compute.ForgetPendingAcquires(resource);
         if (resource.HasPendingColorClear || resource.HasPendingDepthClear)
         {
             resource.HasPendingColorClear = false;
@@ -1126,12 +1127,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
         if (resource.PendingTransferQueueAcquire)
         {
-            _context.FlushPrePassTransfersBeforeGraphics();
-            if (resource.LastUsedInBatchSeq == 0UL)
-            {
-                _context.WaitForPendingTransferTimeline();
-            }
-            resource.PendingTransferQueueAcquire = false;
+            _context.SubmitTransferForRetirement(resource.PendingTransferValue);
+            if (resource.ExportedImage != null)
+                _context.WaitForRetiredTransfer(resource.PendingTransferValue);
             _resources.PendingTransferAcquireTextures.Remove(resource);
         }
 
@@ -1199,9 +1197,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             WaitForCompute();
         }
-        _resources.Textures.Remove(handle.Id);
-
         DetachTextureFromActiveState(handle, resource);
+        _resources.Textures.Remove(handle.Id);
         ulong externalWait = resource.ExportedImage?.ExternalWaitBatch ?? 0;
         if (queuedFenceLessWait || externalWait == _batch.Sequence)
         {
@@ -1231,9 +1228,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             WaitForCompute();
         }
-        _resources.Textures.Remove(handle.Id);
-
         DetachTextureFromActiveState(handle, resource);
+        _resources.Textures.Remove(handle.Id);
         ulong retireSeq = resource.LastUsedInBatchSeq;
 
         // A standalone semaphore wait has no fence of its own. If no subsequent batch
@@ -1264,6 +1260,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             {
                 Kind = DeferredDestroyKind.Texture,
                 LastUsedBatchSeq = retireSeq,
+                LastTransferValue = resource.PendingTransferValue,
                 Texture = resource
             });
         }

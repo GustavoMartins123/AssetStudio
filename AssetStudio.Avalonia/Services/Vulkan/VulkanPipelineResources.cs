@@ -46,6 +46,8 @@ internal sealed class VkGraphicsPipelineResource(
     int patchControlPoints)
 {
     public PreviewGraphicsPipelineDesc Desc { get; } = desc;
+    internal required bool UsesPushDescriptorSet0 { get; init; }
+    internal required VkPushConstantRange[] PushConstantRanges { get; init; }
     public IReadOnlyList<CompiledSpirVStage> Stages { get; } = stages;
     internal (string Key, ulong Hash) Specialization { get; } = VulkanPipelineLibrary.BuildCanonicalPipelineSpecializationKey(stages);
     public IReadOnlyList<MergedDescriptorSet> DescriptorSets { get; } = descriptorSets;
@@ -56,7 +58,7 @@ internal sealed class VkGraphicsPipelineResource(
     public VulkanDescriptorCounts[] RequiredCountsPerSet { get; } = requiredCountsPerSet;
     public bool[] SetUsesUpdateAfterBind { get; } = setUsesUpdateAfterBind;
     public bool[] SetHasRuntimeArray { get; } = setHasRuntimeArray;
-    public PersistentBindlessSet?[] PersistentBindlessSets { get; } = new PersistentBindlessSet?[VulkanContext.CommandRingSlots * setLayouts.Length];
+    public required PersistentBindlessSet?[] PersistentBindlessSets { get; init; }
     public VkVertexInputBindingDescription[] VertexBindings { get; } = vertexBindings;
     public VkVertexInputAttributeDescription[] VertexAttributes { get; } = vertexAttributes;
     public int PatchControlPoints { get; } = patchControlPoints;
@@ -85,6 +87,8 @@ internal sealed class VkComputePipelineResource(
     ulong pipeline)
 {
     public PreviewComputePipelineDesc Desc { get; } = desc;
+    internal required bool UsesPushDescriptorSet0 { get; init; }
+    internal required VkPushConstantRange[] PushConstantRanges { get; init; }
     public CompiledSpirVStage Stage { get; internal set; } = stage;
     public IReadOnlyList<MergedDescriptorSet> DescriptorSets { get; } = descriptorSets;
     public ulong[] SetLayouts { get; } = setLayouts;
@@ -94,7 +98,7 @@ internal sealed class VkComputePipelineResource(
     public VulkanDescriptorCounts[] RequiredCountsPerSet { get; } = requiredCountsPerSet;
     public bool[] SetUsesUpdateAfterBind { get; } = setUsesUpdateAfterBind;
     public bool[] SetHasRuntimeArray { get; } = setHasRuntimeArray;
-    public PersistentBindlessSet?[] PersistentBindlessSets { get; } = new PersistentBindlessSet?[VulkanContext.CommandRingSlots * setLayouts.Length];
+    public required PersistentBindlessSet?[] PersistentBindlessSets { get; init; }
     public ulong Pipeline { get; internal set; } = pipeline;
     private ulong _computeUseSequence;
 

@@ -193,7 +193,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
         _context.TransitionImageLayout(cmd, tex.Image, VK_IMAGE_ASPECT_COLOR_BIT, tex.CurrentLayout,
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers, synchronizeAccess: _pipelines.UsesDynamicRendering);
         if (_pipelines.UsesDynamicRendering)
         {
             var colorAtt = new VkRenderingAttachmentInfo
@@ -334,7 +334,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
         _context.TransitionImageLayout(cmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
-            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers, synchronizeAccess: _pipelines.UsesDynamicRendering);
         if (_pipelines.UsesDynamicRendering)
         {
             var depthAtt = new VkRenderingAttachmentInfo
@@ -459,7 +459,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
         _context.TransitionImageLayout(cmd, tex.Image, VK_IMAGE_ASPECT_COLOR_BIT, tex.CurrentLayout,
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers, synchronizeAccess: _pipelines.UsesDynamicRendering);
         if (_pipelines.UsesDynamicRendering)
         {
             var colorAtt = new VkRenderingAttachmentInfo

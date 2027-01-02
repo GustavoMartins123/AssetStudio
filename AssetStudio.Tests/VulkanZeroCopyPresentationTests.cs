@@ -1353,6 +1353,15 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                 var largeUboData = new byte[68 * 1024];
                 var largeUbo = vkDevice.CreateBuffer(largeUboData, PreviewBufferKind.Constant, mutable: true);
 
+                void BindTint(GpuBufferHandle handle, bool large)
+                {
+                    // UpdateTintUbo still overwrites all 68 KiB. The shader reads one vec4 at offset zero.
+                    if (large && largeUboData.Length > vkDevice.MaxUniformBufferRange)
+                        vkDevice.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 0, handle, 0, 4 * sizeof(float));
+                    else
+                        vkDevice.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, handle);
+                }
+
                 var dummyStage = new ShaderPreviewStage([], [], []);
                 var pipeline = vkDevice.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                     Vertex: dummyStage,
@@ -1414,7 +1423,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                         vkDevice.ClearColor(texA, new NumericsVector4(0, 0, 0, 1));
                         vkDevice.SetRenderPass(new PreviewRenderPassDesc(texA, default, pipeline, 0, 0, width, height));
                         vkDevice.SetGeometry(vb, ib, 12, PreviewPrimitiveTopology.TriangleList);
-                        vkDevice.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, activeUbo);
+                        BindTint(activeUbo, useLargeUbo);
                         vkDevice.DrawIndexed(6);
                         var packetA = ring.EndFrameAndBuildPacket(slotA);
 
@@ -1424,7 +1433,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                         vkDevice.ClearColor(texB, new NumericsVector4(0, 0, 0, 1));
                         vkDevice.SetRenderPass(new PreviewRenderPassDesc(texB, default, pipeline, 0, 0, width, height));
                         vkDevice.SetGeometry(vb, ib, 12, PreviewPrimitiveTopology.TriangleList);
-                        vkDevice.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, activeUbo);
+                        BindTint(activeUbo, useLargeUbo);
                         vkDevice.DrawIndexed(6);
                         var packetB = ring.EndFrameAndBuildPacket(slotB);
 

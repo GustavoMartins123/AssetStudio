@@ -1,12 +1,61 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using AssetStudio.Avalonia.Services.SpirV;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
+internal readonly struct VulkanIndirectRecordingPlan
+{
+    private readonly int _commandsPerCall;
+    private readonly int _remainder;
+    private readonly int _workers;
+    internal int NativeCalls { get; }
+    internal int MultiDrawCalls => _commandsPerCall > 1 ? NativeCalls : _remainder;
+
+    internal VulkanIndirectRecordingPlan(int commandCount, int workers, uint maxDrawIndirectCount)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(commandCount);
+        if (workers < 1 || workers > commandCount) throw new ArgumentOutOfRangeException(nameof(workers));
+        _workers = workers;
+        // Zero is the device contract for disabled multiDrawIndirect. A single draw remains legal.
+        int limit = (int)Math.Clamp(maxDrawIndirectCount, 1u, (uint)commandCount);
+        NativeCalls = Math.Max(workers, 1 + (commandCount - 1) / limit);
+        _commandsPerCall = commandCount / NativeCalls;
+        _remainder = commandCount % NativeCalls;
+    }
+
+    internal int FirstCall(int worker) => (int)((long)NativeCalls * worker / _workers);
+    internal int FirstCommand(int call) => call * _commandsPerCall + Math.Min(call, _remainder);
+    internal int CommandCount(int call) => _commandsPerCall + (call < _remainder ? 1 : 0);
+
+    internal static bool ReadsDrawIndex(IReadOnlyList<CompiledSpirVStage> stages)
+    {
+        // Explicit parallel draws previously had DrawIndex == 0. Grouping them would
+        // change that shader input. Check interface block members as well as variables.
+        for (int i = 0; i < stages.Count; i++)
+        {
+            var stage = stages[i];
+            if (stage.SelectedInterface is { } selected)
+            {
+                foreach (var input in selected.Inputs)
+                    if (input.BuiltIn == SpirVBuiltIn.DrawIndex) return true;
+            }
+            var inputs = stage.Reflection.StageInputs;
+            for (int j = 0; j < inputs.Count; j++)
+                if (inputs[j].BuiltIn == SpirVBuiltIn.DrawIndex) return true;
+        }
+        return false;
+    }
+}
+
 internal sealed unsafe partial class VulkanPreviewDevice
 {
     private const int IndirectStride = 5 * sizeof(uint);
+    internal long NativeIndexedIndirectCalls { get; private set; }
+    internal long SecondaryCommandBuffersRecorded { get; private set; }
+    internal long IndirectArgumentUploadBytes { get; private set; }
 
     public GpuIndirectBufferHandle CreateIndirectArgumentsBuffer(int drawCount)
     {
@@ -37,6 +86,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
             _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 0, 0, null, 1, &barrier, 0, null);
+            _directBufferBarriers += 1;
+            _directBarrierGroups++;
 
             int id = _resources.NextHandleId++;
             var res = new IndirectBuffer(buffer, alloc, drawCount)
@@ -55,7 +106,6 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     public void UpdateIndirectArgumentsBuffer(GpuIndirectBufferHandle argsBuffer, ReadOnlySpan<uint> data)
     {
-        ActiveProfiler?.RecordUpload(checked(data.Length * sizeof(uint)));
         var args = _resources.IndirectBuffers[argsBuffer.Id];
         if (data.IsEmpty || data.Length % 5 != 0 || data.Length / 5 > args.Capacity)
             throw new ArgumentException("Expected complete VkDrawIndexedIndirectCommand records within buffer capacity.", nameof(data));
@@ -73,7 +123,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (commandOffset < 0 || data.IsEmpty || data.Length % 5 != 0)
             throw new ArgumentException("Expected complete VkDrawIndexedIndirectCommand records.", nameof(data));
         int count = data.Length / 5;
-        if (commandOffset + count > args.Capacity)
+        if (commandOffset > args.Capacity - count)
             throw new ArgumentOutOfRangeException(nameof(commandOffset), "Indirect command range exceeds buffer capacity.");
         if (!_caps.DrawIndirectFirstInstance)
             for (int i = 4; i < data.Length; i += 5)
@@ -110,6 +160,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,
                 0, 0, null, 1, &preBarrier, 0, null);
+            _directBufferBarriers += 1;
+            _directBarrierGroups++;
         }
         var region = new VkBufferCopy { SrcOffset = stage.Offset, DstOffset = dstOffset, Size = (ulong)bytes.Length };
         _dev.CmdCopyBuffer(cmd, stage.Buffer, args.Buffer, 1, &region);
@@ -127,7 +179,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
         _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0, 0, null, 1, &postBarrier, 0, null);
+        _directBufferBarriers += 1;
+        _directBarrierGroups++;
         args.LastUsedInBatchSeq = _batch.Sequence;
+        IndirectArgumentUploadBytes += bytes.Length;
+        ActiveProfiler?.RecordUpload(bytes.Length);
     }
 
     public void MarkIndirectArgumentsWritten(GpuIndirectBufferHandle argsBuffer, int commandCount)
@@ -140,6 +196,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
     {
         if (_disposed || !handle.IsValid || !_resources.IndirectBuffers.TryGetValue(handle.Id, out var args)) return;
         if (args.IsUsedByCompute(_compute.PendingBufferSequence)) WaitForCompute();
+        _compute.ForgetPendingAcquires(args);
         _resources.IndirectBuffers.Remove(handle.Id);
         if (_computeOutputIndirectSlots.Remove(handle, out var outSlots))
         {
@@ -204,12 +261,13 @@ internal sealed unsafe partial class VulkanPreviewDevice
             throw new ArgumentOutOfRangeException(nameof(byteOffset), "Draw range must cover initialized, complete indirect commands.");
         if (_activeGraphicsPipeline is null || _boundVertexStreamCount == 0 || _boundIndexBuffer is null)
             throw new InvalidOperationException("Indexed indirect drawing requires a pipeline, vertex and index buffers.");
-        if (drawCount > 1 || counterResource != null)
-        {
-            _multiDrawIndirectCalls++;
-        }
-        _indirectDrawsSubmitted += drawCount;
         ExecuteGraphicsDraw(_activeGraphicsPipeline, true, drawCount, 0, true, null,
             indirectArgs: args, indirectOffset: (ulong)byteOffset, counterResource: counterResource, counterOffset: counterOffset, workers: workers);
+        if (workers == 0)
+        {
+            NativeIndexedIndirectCalls++;
+            if (drawCount > 1 || counterResource != null) _multiDrawIndirectCalls++;
+        }
+        _indirectDrawsSubmitted += drawCount;
     }
 }
