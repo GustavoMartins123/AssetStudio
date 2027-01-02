@@ -8,7 +8,7 @@ using Xunit.Abstractions;
 
 namespace AssetStudio.Tests;
 
-public sealed class VulkanAsyncReadbackTests(ITestOutputHelper output)
+public sealed partial class VulkanAsyncReadbackTests(ITestOutputHelper output)
 {
     [Fact]
     public void OffscreenSubmissionAllowsAnotherFrameBeforeHostReadback()
@@ -34,6 +34,53 @@ public sealed class VulkanAsyncReadbackTests(ITestOutputHelper output)
         Assert.Equal(0, device.Stats.GpuWaits);
         Assert.Equal(0, device.CaptureMemoryMetrics().StagingBytes);
         AssertColor(device.ReadPixels(texture, 13, 7, PreviewTextureFormat.Rgba8Unorm), 0, 255, 0);
+    }
+
+    [Fact]
+    public void DelayedReadbackAcquiresItsCopyAfterTheCommandSlotWasReused()
+    {
+        using var device = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software)
+        {
+            FrameContexts = 1
+        });
+        using var scope = device.EnterContextScope();
+        var target = device.CreateTexture(new PreviewTextureDesc(13, 7, PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+        device.ClearColor(target, new(1, 0, 0, 1));
+        var start = device.CaptureFrameCounters();
+        Assert.True(device.TryQueueRgba8Readback(target, 13, 7, out var ticket));
+        var copy = device.CaptureFrameCounters(in start);
+        Assert.Equal(1, copy.BufferBarriers);
+        Assert.Equal(0, copy.GpuWaits);
+        device.ClearColor(target, new(0, 1, 0, 1));
+        var pixels = device.ReadPixels(target, 13, 7, PreviewTextureFormat.Rgba8Unorm);
+        AssertColor(pixels, 0, 255, 0);
+        device.DestroyTexture(target);
+        var beforeCollection = device.CaptureFrameCounters();
+        Assert.True(device.TryCompleteRgba8Readback(ticket, pixels));
+        AssertColor(pixels, 255, 0, 0);
+        Assert.Throws<ArgumentException>(() => device.TryCompleteRgba8Readback(ticket, pixels));
+        var collected = device.CaptureFrameCounters(in beforeCollection);
+        Assert.Equal(0, collected.GraphicsSubmissions);
+        Assert.Equal(0, collected.GpuWaits);
+    }
+
+    [Fact]
+    public void RejectedReadbackConversionKeepsTheMsaaSourceAliveUntilResolveCompletes()
+    {
+        using var device = new VulkanPreviewDevice(GraphicsTestProfile.Software);
+        using var scope = device.EnterContextScope();
+        device.RequireMultisampling(PreviewTextureFormat.Rgba8Unorm, 4);
+        var target = device.CreateTexture(new PreviewTextureDesc(16, 16, PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource, SampleCount: 4));
+        device.ClearColor(target, new(1, 0, 0, 1));
+        device.FlushPendingCommands();
+        Assert.Throws<NotSupportedException>(() => device.ReadPixels(target, 16, 16, PreviewTextureFormat.Rgba16Float));
+        int pending = device.CaptureFrameCounters().PendingRetirements;
+        device.DestroyTexture(target);
+        Assert.True(device.CaptureFrameCounters().PendingRetirements > pending);
+        device.FlushPendingCommands();
+        Assert.Equal(0, device.CaptureFrameCounters().PendingRetirements);
     }
 
     [Fact]

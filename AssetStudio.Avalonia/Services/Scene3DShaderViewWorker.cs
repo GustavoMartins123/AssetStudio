@@ -183,6 +183,8 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
 
         _telemetryHub = telemetryHub;
         _vulkanZeroCopyRequested = enableZeroCopyPresent;
+        _vulkanViewportReadback = viewportReadback;
+        if (viewportReadback) _activePresentationPath = Scene3DShaderPresentationPath.VulkanReadback;
         _rendererFactory = () =>
         {
             var vkDevice = new VulkanPreviewDevice(vulkanOptions);
@@ -200,7 +202,6 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
             {
                 if (viewportReadback)
                 {
-                    _activePresentationPath = Scene3DShaderPresentationPath.VulkanReadback;
                     return new ShaderPreviewRenderer.SceneRenderer(vkDevice, enableSharedPresent: false);
                 }
                 ring = new VulkanZeroCopyPresentRing(vkDevice);
@@ -913,7 +914,11 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
             }
 
             superseded = _pendingRender;
-            next = new RenderWorkItem<T>(work, cancellationToken, _workEpoch) { Viewport = viewport };
+            next = new RenderWorkItem<T>(work, cancellationToken, _workEpoch)
+            {
+                Viewport = viewport,
+                ViewportEpoch = RegisterViewport(viewport)
+            };
             _pendingRender = next;
             Monitor.Pulse(_sync);
         }
@@ -1096,7 +1101,7 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
                     {
                         if (_pendingCopies != 0 || retirementPending)
                         {
-                            // GL fences cannot pulse this monitor. Wait for work or the
+                            // GPU fences cannot pulse this monitor. Wait for work or the
                             // smallest monitor timer tick, then poll without a redraw.
                             Monitor.Wait(_sync, 1);
                             break;
@@ -1855,6 +1860,7 @@ internal sealed partial class Scene3DShaderViewWorker : IDisposable
     private abstract class RenderWorkItem(CancellationToken callerToken, long epoch)
     {
         public ViewportTransferId? Viewport { get; init; }
+        public long ViewportEpoch { get; init; }
         public CancellationToken CallerToken { get; } = callerToken;
         public long Epoch { get; } = epoch;
 

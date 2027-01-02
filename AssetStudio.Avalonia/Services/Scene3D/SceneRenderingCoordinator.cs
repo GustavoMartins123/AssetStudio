@@ -2328,7 +2328,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 (renderer, renderToken) => _frames.BuildAndRenderFrame(
                     renderer, request, drawState, activeDisplayMode,
                     enableShadows, enableSkybox, enableFog, allowSharedPresent,
-                    forceRender, time, renderToken, requireVulkanPresent),
+                    forceRender || worker.RequiresViewportRedraw, time, renderToken, requireVulkanPresent),
                 prepToken);
 
         var renderExecutionToken = CaptureExecutionToken();
@@ -2433,6 +2433,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         if (generation != state.Generation) return false;
         if (sequence < state.LastAppliedRenderSequence)
             return Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(failure);
+        // Multiple tickets can expire in one poll, and UI callbacks may arrive
+        // out of order. None of those frames belongs to the recovery they armed.
+        if (state.VulkanReadbackRecovery is { } recovery && recovery.Generation == generation &&
+            sequence <= recovery.CoveredThrough && state.WorkerBackendKind == ShaderPreviewBackendKind.Vulkan &&
+            !state.WorkerUsesVulkanZeroCopy &&
+            failure is VulkanPresentBusyException or Scene3DShaderViewWorker.ViewportTransferException { InnerException: TimeoutException })
+            return false;
         if (failure is Scene3DShaderViewWorker.ViewportTransferException transfer)
         {
             // The render signature was recorded before the deferred copy completed.
@@ -2543,6 +2550,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return;
         }
         _state.LastAppliedRenderSequence = renderSequence;
+        _state.VulkanReadbackRecovery = null;
         _state.ConsecutiveSharedBusyCount = 0;
         _state.ConsecutivePresentBusyCount = 0;
         _state.DeferredPresentRetry = false;
@@ -3070,6 +3078,23 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
     }
 
+    private static bool TryRequestVulkanReadbackRetry(Scene3DShaderViewSessionState state, int generation, Exception failure)
+    {
+        if (generation != state.Generation || state.WorkerBackendKind != ShaderPreviewBackendKind.Vulkan ||
+            state.WorkerUsesVulkanZeroCopy ||
+            failure is not Scene3DShaderViewWorker.ViewportTransferException { InnerException: TimeoutException } transfer)
+            return false;
+        // Only completion of a real readback can rearm recovery during a stall.
+        // Unrelated graphics submissions must not keep a blocked viewport spinning.
+        if (state.VulkanReadbackRecovery is { } recovery && recovery.Generation == generation &&
+            transfer.CompletedVulkanReadbackBatch <= recovery.CompletedBatch)
+            return false;
+        state.VulkanReadbackRecovery = (generation, state.RenderSequence, transfer.CompletedVulkanReadbackBatch);
+        state.NeedsFrameRefresh = true;
+        state.DeferredPresentRetry = true;
+        return true;
+    }
+
     private void HandleRenderTaskFailure(Exception baseEx, int generation, long renderSequence = 0)
     {
         if (baseEx is OperationCanceledException)
@@ -3077,6 +3102,26 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             if (renderSequence > 0)
                 _timeline.MarkOutcome(generation, renderSequence, SceneFrameOutcomeKind.Canceled, "render-canceled", _timestampProvider());
             return;
+        }
+        if (TryRequestVulkanReadbackRetry(_state, generation, baseEx))
+        {
+            if (renderSequence > 0)
+                _timeline.MarkOutcome(generation, renderSequence, SceneFrameOutcomeKind.TimedOut, "vulkan-viewport-timeout", _timestampProvider());
+            LogWarningOnce("vulkan-viewport-timeout", baseEx.Message, baseEx.Message);
+            _host.ScheduleDeferredPresentRetry(generation);
+            return;
+        }
+        if (_state.VulkanReadbackRecovery is { } recovery && recovery.Generation == generation &&
+            _state.WorkerBackendKind == ShaderPreviewBackendKind.Vulkan && !_state.WorkerUsesVulkanZeroCopy &&
+            baseEx is VulkanPresentBusyException or Scene3DShaderViewWorker.ViewportTransferException { InnerException: TimeoutException })
+        {
+            _state.DeferredPresentRetry = false;
+            _host.CancelDeferredPresentRetry();
+            // A stalled queue can keep all canceled slots busy. Never turn this
+            // recovery attempt into an unbounded loop of presentation retries.
+            if (baseEx is VulkanPresentBusyException)
+                baseEx = new Scene3DShaderViewWorker.ViewportTransferException(Volatile.Read(ref _state.LastRenderedSignature),
+                    new TimeoutException("Vulkan viewport readback remained busy after a timeout.", baseEx));
         }
 
         if (baseEx is OpenGlPreviewDevice.OpenGlPresentBusyException or VulkanPresentBusyException or D3D11SharedPresentBusyException)

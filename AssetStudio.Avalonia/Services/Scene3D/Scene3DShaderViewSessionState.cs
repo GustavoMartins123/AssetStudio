@@ -109,6 +109,7 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     public long LatestD3D11PresentSeq;
     public long LatestVulkanPresentSeq;
     public bool DeferredPresentRetry { get; set; }
+    internal (int Generation, long CoveredThrough, ulong CompletedBatch)? VulkanReadbackRecovery { get; set; }
 
     private readonly object _prepCtsLock = new();
     public CancellationTokenSource? PrepCts;
@@ -690,6 +691,7 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
         PendingOccluderDirtyFromWave = false;
         RenderSequence = 0;
         LastAppliedRenderSequence = 0;
+        VulkanReadbackRecovery = null;
         LastCapturedDirtyVersion = -1;
         LastCapturedOverrideVersion = 0;
         LastCapturedView = default;

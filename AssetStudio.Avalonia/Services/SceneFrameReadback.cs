@@ -1,10 +1,12 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services.OpenGl;
+using AssetStudio.Avalonia.Services.Vulkan;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -128,6 +130,10 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
     }
 
     private ViewportTransferId? _request;
+    // These requests survive a resize of the managed pixel ring. The worker
+    // still owns the old frames and will either collect or discard each ticket.
+    private Queue<(ViewportTransferId Id, VulkanReadbackTicket Ticket)>? _vulkanCopies;
+    private bool _checkVulkanReadbackCapacity;
     private byte[]? _queuedPixels;
     private GpuTextureHandle _bridgeSource;
     private (BitsetReadOnlySet? Set, D3D12PreviewDevice.CompositionPacket? Owner)[]? _bridgeIndices;
@@ -160,16 +166,27 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
     }
 
     internal OpenGlPreviewDevice? OpenGl => _device as OpenGlPreviewDevice;
+    internal VulkanPreviewDevice? Vulkan => _device as VulkanPreviewDevice;
     internal Guid? CompositionGeneration => _device is D3D12PreviewDevice { UsesCompositionBridge: true } dx
         ? dx.Generation : null;
 
-    internal int TransferCapacity => _device is D3D12PreviewDevice dx ? dx.TransferCapacity : OpenGlReadback.PackRingSlotCount;
+    internal int TransferCapacity => _device switch
+    {
+        D3D12PreviewDevice dx => dx.TransferCapacity,
+        VulkanPreviewDevice vk => vk.AsyncReadbackCapacity,
+        _ => OpenGlReadback.PackRingSlotCount
+    };
 
     internal IDisposable EnterTransferScope() => _device.EnterContextScope();
 
     internal void CancelViewport()
     {
         if (_device is D3D12PreviewDevice dx) dx.CancelViewport();
+        else if (_device is VulkanPreviewDevice vk)
+        {
+            if (_vulkanCopies != null)
+                while (_vulkanCopies.TryDequeue(out var copy)) DiscardVulkanCopy(vk, copy.Ticket);
+        }
         else if (OpenGl != null) OpenGl.CancelPendingPresentationReadback();
         else throw new NotSupportedException(_device.BackendName);
     }
@@ -177,14 +194,45 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
     internal bool CollectViewport(ViewportTransferId id, Span<byte> pixels, bool discard) => _device switch
     {
         D3D12PreviewDevice dx => dx.CollectViewport(id, pixels, discard),
+        VulkanPreviewDevice vk => CollectVulkanViewport(vk, id, pixels, discard),
         OpenGlPreviewDevice gl => gl.TryCollectPresentation(new(id.Generation, id.Sequence, id.Width, id.Height), pixels, discard, 0),
         _ => throw new NotSupportedException(_device.BackendName)
     };
 
+    private void DiscardVulkanCopy(VulkanPreviewDevice vk, VulkanReadbackTicket ticket)
+    {
+        vk.DiscardRgba8Readback(ticket);
+        _checkVulkanReadbackCapacity = true;
+    }
+
+    private bool CollectVulkanViewport(VulkanPreviewDevice vk, ViewportTransferId id, Span<byte> pixels, bool discard)
+    {
+        if (_vulkanCopies == null || !_vulkanCopies.TryPeek(out var copy) || copy.Id != id)
+            throw new InvalidOperationException("The Vulkan viewport transfer does not match the queued frame.");
+        if (discard)
+            DiscardVulkanCopy(vk, copy.Ticket);
+        else
+        {
+            if (pixels.Length != copy.Ticket.ByteCount)
+                throw new ArgumentException("Incorrect Vulkan viewport storage size.", nameof(pixels));
+            if (!vk.TryCompleteRgba8Readback(copy.Ticket, pixels)) return false;
+        }
+        _vulkanCopies.Dequeue();
+        return true;
+    }
+
     internal void BeginViewportTransfer(ViewportTransferId id)
     {
-        if (_request.HasValue || _device is not (D3D12PreviewDevice or OpenGlPreviewDevice))
+        if (_request.HasValue || _device is not (D3D12PreviewDevice or OpenGlPreviewDevice or VulkanPreviewDevice))
             throw new InvalidOperationException("Invalid viewport readback scope.");
+        if (_checkVulkanReadbackCapacity && _capture == null && _device is VulkanPreviewDevice vk)
+        {
+            // An abandoned transfer can still own both staging and a command slot.
+            // Reject a busy retry before the renderer can block recycling that slot.
+            using var scope = EnterTransferScope();
+            if (!vk.CanBeginViewportAfterDiscard(out bool pendingDiscard)) throw new VulkanPresentBusyException();
+            _checkVulkanReadbackCapacity = pendingDiscard;
+        }
         _request = id;
         LastComposeStartTimestamp = 0;
         LastComposeEndTimestamp = 0;
@@ -245,6 +293,13 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
             var destination = _drawing?.Pixels ?? AcquireReadbackBuffer(width, height);
             if (_device is D3D12PreviewDevice dx)
                 dx.QueueViewport(target, requestId);
+            else if (_device is VulkanPreviewDevice vk)
+            {
+                _vulkanCopies ??= new(vk.AsyncReadbackCapacity);
+                if (!vk.TryQueueRgba8Readback(target, width, height, out var ticket))
+                    throw new VulkanPresentBusyException();
+                _vulkanCopies.Enqueue((requestId, ticket));
+            }
             else if (!OpenGl!.TryQueuePresentationReadback(target, new(requestId.Generation, requestId.Sequence, width, height)))
                 throw new OpenGlPreviewDevice.OpenGlPresentBusyException();
             long end = Stopwatch.GetTimestamp();

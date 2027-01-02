@@ -1975,7 +1975,7 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
         return (vb, ib);
     }
 
-    private sealed class ConfigurableSceneRenderingHost : ISceneRenderingHost
+    internal sealed class ConfigurableSceneRenderingHost : ISceneRenderingHost
     {
         public bool IsClosingOrClosed { get; set; }
         public bool IsWindowMinimized { get; set; }
@@ -2025,7 +2025,10 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
         public void SuspendForHiddenTab() { }
         public void ResumeAfterHiddenTab() { }
         public void SetSceneShaderOccluders(Scene3DPreviewSnapshot snapshot, (int MeshIndex, Scene3DOccluderMesh Occluder)[] occluders) { }
-        public void SetShaderViewStatusText(string text) { }
+        internal string? LastStatusText { get; private set; }
+        internal int DeferredRetryRequests { get; private set; }
+        public void SetShaderViewStatusText(string text) => LastStatusText = text;
+        public void ScheduleDeferredPresentRetry(int generation, int delayMs) => DeferredRetryRequests++;
         public bool CanPreInitializeGpuSurface(ShaderPreviewBackendKind backend) => false;
         public bool IsGpuSurfaceReadyForBackend(ShaderPreviewBackendKind backend) => false;
         public long? GetGpuSurfaceAdapterLuid(ShaderPreviewBackendKind backend) => null;

@@ -916,10 +916,10 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
             Assert.Equal(1, ring.PendingFrameCount);
             Assert.False(ring.DiscardFrame(f2));
 
-            // Simulate continuous live window-drag resize (10 rapid size steps, always keeping 1 frame in flight)
+            // Keep one frame in flight while the window changes size.
             // with ZERO VulkanPresentBusyException and ZERO synchronous GPU waits inside EnsureSize!
             var previousPacket = f3;
-            for (int step = 0; step < 10; step++)
+            for (int step = 0; step < 50; step++)
             {
                 int nextW = 200 + step * 17;
                 int nextH = 120 + step * 11;
