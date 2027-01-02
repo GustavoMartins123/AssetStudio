@@ -652,7 +652,7 @@ public static partial class VisualPerformanceBenchmark
         var declaredLightmapsFrozen = declaredLightmaps.ToFrozenDictionary();
         var pipelineOptions = SceneMaterialVariants.ResolveEffectivePipelineOptions(snapshot, activeCamera);
 
-        var uploadedMeshKeys = new Dictionary<int, int>();
+        var uploadedMeshKeys = new Dictionary<int, BenchmarkMeshUpload>();
         var preparedRealMaterials = new Dictionary<int, (bool Ready, PreviewShaderIrFormat? PrimaryIr)>();
         var preparedFallbackMaterials = new HashSet<int>();
         var uploadedTextures = new HashSet<(int TextureIndex, bool Srgb)>();
@@ -724,12 +724,19 @@ public static partial class VisualPerformanceBenchmark
                     }
 
                     recording?.Eligible(item);
-                    if (!TryUploadBenchmarkMesh(renderer, session, snapshot, item.MeshIndex, uploadedMeshKeys, cancellationToken, out int meshKey))
+                    var upload = UploadBenchmarkMesh(renderer, session, snapshot, item.MeshIndex, uploadedMeshKeys, cancellationToken);
+                    if (upload.Empty)
                     {
-                        recording?.Issue("Mesh", item.Index, "Mesh was not uploaded.");
+                        recording?.EmptySubMesh(item, snapshot.UniqueMeshes[item.MeshIndex]);
+                        continue;
+                    }
+                    if (upload.Error != null)
+                    {
+                        recording?.Issue("Mesh", item.Index, upload.Error);
                         skippedDraws++;
                         continue;
                     }
+                    int meshKey = upload.Key;
 
                     bool usedRealShader = false;
                     int materialKey = 0;
@@ -1023,12 +1030,14 @@ public static partial class VisualPerformanceBenchmark
         }
         else
         {
+            // Exercise the same readback storage as the samples, keeping the initial image independent.
+            var warmOptions = firstFrameOpts with { ReuseReadbackBuffer = true };
             for (int i = 0; i < recording.Request.Warmup; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 long start = recording.StartFrame(device);
                 var warm = renderer.Render(draws, viewUnity, projUnity, eyeUnity, width, height,
-                    animationTime, cancellationToken, firstFrameOpts, sceneLighting: lighting,
+                    animationTime, cancellationToken, warmOptions, sceneLighting: lighting,
                     cameraNear: cameraNear, cameraFar: cameraFar, drawListRevision: 1);
                 recording.Frame(device, renderer, warm, "warmup", i, animationTime, start);
             }
@@ -1908,24 +1917,32 @@ public static partial class VisualPerformanceBenchmark
         return map;
     }
 
-    private static bool TryUploadBenchmarkMesh(
+    private readonly record struct BenchmarkMeshUpload(int Key, bool Empty, string? Error);
+
+    internal static bool IsEmptyTriangleSlice(SubMesh[]? parts, int first, int count)
+    {
+        // Processing can also clear the index count of lines and points.
+        // Only an explicit, entirely empty triangle range proves a no-op.
+        if (parts == null || first < 0 || count <= 0 || count > parts.Length - first)
+            return false;
+        for (int i = first; i < first + count; i++)
+            if (parts[i] is not { topology: GfxPrimitiveType.Triangles, indexCount: 0, vertexCount: 0 })
+                return false;
+        return true;
+    }
+
+    private static BenchmarkMeshUpload UploadBenchmarkMesh(
         ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderAssetSession session,
         Scene3DPreviewSnapshot snapshot,
         int meshIndex,
-        Dictionary<int, int> uploadedMeshKeys,
-        CancellationToken cancellationToken,
-        out int meshKey)
+        Dictionary<int, BenchmarkMeshUpload> uploadedMeshKeys,
+        CancellationToken cancellationToken)
     {
         if (meshIndex < 0 || meshIndex >= snapshot.UniqueMeshes.Count)
-        {
-            meshKey = 0;
-            return false;
-        }
-        if (uploadedMeshKeys.TryGetValue(meshIndex, out meshKey))
-        {
-            return meshKey != 0;
-        }
+            return new(0, false, $"Mesh index {meshIndex} outside the scene snapshot.");
+        if (uploadedMeshKeys.TryGetValue(meshIndex, out var cached))
+            return cached;
 
         int key = Scene3DShaderKeyCodec.SessionShaderMeshKey(meshIndex);
         try
@@ -1935,9 +1952,7 @@ public static partial class VisualPerformanceBenchmark
             if (prepared != null && (prepared.PrepackedSplit != null || (prepared.Vertices.Length > 0 && prepared.Indices.Length >= 3)))
             {
                 SceneMeshPacking.UploadPreparedMesh(renderer, key, prepared);
-                uploadedMeshKeys[meshIndex] = key;
-                meshKey = key;
-                return true;
+                return uploadedMeshKeys[meshIndex] = new(key, false, null);
             }
 
             var payload = Scene3DMeshGeometryBuilder.BuildFromUniqueMesh(unique);
@@ -1945,19 +1960,21 @@ public static partial class VisualPerformanceBenchmark
             {
                 var converted = Scene3DShaderAssetSession.ConvertPayloadToVertices(payload);
                 renderer.AddMesh(key, converted.Vertices, converted.Indices);
-                uploadedMeshKeys[meshIndex] = key;
-                meshKey = key;
-                return true;
+                return uploadedMeshKeys[meshIndex] = new(key, false, null);
             }
+            if (unique.SourceMesh is { } source && source.m_PathID == unique.MeshPathId &&
+                source.assetsFile?.fileName == unique.MeshSourceFileName &&
+                unique.TerrainPatch == null && unique.ColliderGeometry == null &&
+                IsEmptyTriangleSlice(source.m_SubMeshes, unique.FirstSubMesh, unique.SubMeshCount))
+                return uploadedMeshKeys[meshIndex] = new(0, true, null);
+            return uploadedMeshKeys[meshIndex] = new(0, false,
+                $"Mesh {meshIndex}, first submesh {unique.FirstSubMesh}, count {unique.SubMeshCount} yielded no drawable geometry.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException and not GpuMemoryAllocationException)
         {
             Logger.Warning($"Benchmark mesh index {meshIndex} skipped: {ex.Message}");
+            return uploadedMeshKeys[meshIndex] = new(0, false, $"Mesh {meshIndex}: {ex.GetType().Name}: {ex.Message}");
         }
-
-        uploadedMeshKeys[meshIndex] = 0;
-        meshKey = 0;
-        return false;
     }
 
     private static void TryUploadBenchmarkFallbackTextures(

@@ -13,6 +13,29 @@ namespace AssetStudio.Tests.VisualComparison;
 public sealed class OffscreenParityTests(ITestOutputHelper output)
 {
     [Fact]
+    public void OnlyDeclaredEmptyTriangleSlicesCanAccountForMissingGeometry()
+    {
+        SubMesh[] parts =
+        [
+            new() { indexCount = 798, vertexCount = 555 },
+            new() { topology = GfxPrimitiveType.Triangles },
+            new() { indexCount = 387, vertexCount = 172 }
+        ];
+        Assert.True(VisualPerformanceBenchmark.IsEmptyTriangleSlice(parts, 1, 1));
+        Assert.False(VisualPerformanceBenchmark.IsEmptyTriangleSlice(parts, 0, 2));
+        Assert.False(VisualPerformanceBenchmark.IsEmptyTriangleSlice(parts, 1, 2));
+        Assert.False(VisualPerformanceBenchmark.IsEmptyTriangleSlice(parts, 1, int.MaxValue));
+        Assert.False(VisualPerformanceBenchmark.IsEmptyTriangleSlice(parts, 1, 0));
+        Assert.False(VisualPerformanceBenchmark.IsEmptyTriangleSlice(parts, -1, 1));
+        Assert.False(VisualPerformanceBenchmark.IsEmptyTriangleSlice(null, 1, 1));
+        parts[1].vertexCount = 1;
+        Assert.False(VisualPerformanceBenchmark.IsEmptyTriangleSlice(parts, 1, 1));
+        parts[1].vertexCount = 0;
+        parts[1].topology = GfxPrimitiveType.Lines;
+        Assert.False(VisualPerformanceBenchmark.IsEmptyTriangleSlice(parts, 1, 1));
+    }
+
+    [Fact]
     [Trait("Category", "VisualRegression")]
     public void RunScenario()
     {
@@ -45,9 +68,16 @@ public sealed class OffscreenParityTests(ITestOutputHelper output)
             Assert.Equal(request.Capture, File.Exists(Path.Combine(request.OutputDirectory, "initial.png")));
             Assert.Equal(request.Capture, File.Exists(Path.Combine(request.OutputDirectory, "final.png")));
             Assert.True(result.GetProperty("preparedColorItems").GetInt32() > 0);
+            int eligible = result.GetProperty("eligibleItems").GetInt32();
+            int prepared = result.GetProperty("preparedItems").GetInt32();
+            Assert.True(prepared >= result.GetProperty("preparedColorItems").GetInt32());
+            Assert.Equal(eligible, prepared + result.GetProperty("emptySubMeshItems").GetInt32() +
+                result.GetProperty("failedMeshItems").GetInt32());
             Assert.Equal(0, result.GetProperty("incompleteFrames").GetInt32());
             Assert.Equal(0, result.GetProperty("issues").GetInt32());
-            Assert.Equal("content-accounted", result.GetProperty("status").GetString());
+            bool coverage = request.InstrumentationMode != OffscreenInstrumentationMode.Minimal;
+            Assert.Equal(coverage, result.GetProperty("coverageSampled").GetBoolean());
+            Assert.Equal(coverage ? "content-accounted" : "timing-completed", result.GetProperty("status").GetString());
         }
         finally
         {

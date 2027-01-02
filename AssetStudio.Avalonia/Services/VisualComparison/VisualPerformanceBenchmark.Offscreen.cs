@@ -59,6 +59,13 @@ internal sealed record OffscreenScenario(
     bool DynamicUpdates = false,
     bool PerFrameClockCalibration = false)
 {
+    public int? VulkanFrameContexts { get; init; }
+    public bool VulkanAsyncCulling { get; init; }
+    public int VulkanSurfaceWorkers { get; init; }
+    public bool VulkanRetainInlineState { get; init; }
+    public bool VulkanClassicRenderPasses { get; init; }
+    public bool VulkanSingleVertexBinding { get; init; }
+    public bool RebuildVulkanMdiMaterialsOnTransform { get; init; }
     internal bool EffectiveCapture => Capture || WorkloadPreset == OffscreenWorkloadPreset.SyncBound;
 
     internal static OffscreenScenario Read(string path)
@@ -99,6 +106,16 @@ internal sealed record OffscreenScenario(
         if (!Enum.IsDefined(InstrumentationMode) || !Enum.IsDefined(CameraPattern) ||
             (WorkloadPreset.HasValue && !Enum.IsDefined(WorkloadPreset.Value)))
             throw new InvalidDataException("Invalid instrumentation mode, camera pattern or workload preset.");
+        if (VulkanFrameContexts is int slots && (slots <= 0 || Backend != ShaderPreviewBackendKind.Vulkan))
+            throw new InvalidDataException("A positive Vulkan frame context count requires the Vulkan backend.");
+        if ((VulkanRetainInlineState || VulkanSingleVertexBinding || VulkanClassicRenderPasses) && Backend != ShaderPreviewBackendKind.Vulkan)
+            throw new InvalidDataException("Vulkan graphics recording options require the Vulkan backend.");
+        if (VulkanSurfaceWorkers != 0 && (VulkanSurfaceWorkers < 2 || Backend != ShaderPreviewBackendKind.Vulkan))
+            throw new InvalidDataException("Parallel surface recording requires Vulkan and at least two workers.");
+        if (VulkanAsyncCulling && (Backend != ShaderPreviewBackendKind.Vulkan || ForceSoftware))
+            throw new InvalidDataException("Asynchronous Vulkan culling requires the hardware Vulkan backend.");
+        if (RebuildVulkanMdiMaterialsOnTransform && Backend != ShaderPreviewBackendKind.Vulkan)
+            throw new InvalidDataException("Rebuilding Vulkan MDI materials requires the Vulkan backend.");
         if (Direct3D12FrameContexts is int count && (count <= 0 || Backend != ShaderPreviewBackendKind.Direct3D12))
             throw new InvalidDataException("A positive D3D12 frame context count requires the Direct3D 12 backend.");
         if (AdapterLuid == 0 || !Enum.IsDefined(Policy))
@@ -235,6 +252,9 @@ public static partial class VisualPerformanceBenchmark
             public float SimulatedSeconds;
             public double WallMs;
             public double RendererCpuMs;
+            public ShaderPreviewRenderer.SceneRenderer.PreparationStages? Preparation;
+            public ulong? RecordingThreadCycles;
+            public int FirstHostWait, HostWaitCount;
             public double PrepMs;
             public double MaterialPrepMs;
             public double SortBatchMs;
@@ -269,6 +289,12 @@ public static partial class VisualPerformanceBenchmark
             public int InstancedDrawCalls;
             public int InstancedInstances;
             public int CbRingMaps;
+            public int SurfaceMaps;
+            public int PackedSurfaces;
+            public int ReusedMdiMaterials;
+            public long ReusedMdiTextureIndices;
+            public double CullAndPackMs;
+            public double BufferUploadMs;
             public int MdiDraws;
             public int CompiledPipelines;
             public bool UrpDepthPrepassRan;
@@ -299,7 +325,12 @@ public static partial class VisualPerformanceBenchmark
             int Id, string Phase, int Index, int[] Reported, int[] Missing, int[] Unexpected);
 
         private readonly long _started = Stopwatch.GetTimestamp();
-        private readonly Process _process;
+        private VulkanFrameCounters _vulkanStart;
+        private readonly VulkanFrameCounters[]? _vulkanSamples;
+        private VulkanSubmissionJournal? _submissionJournal;
+        private int _submissionStart, _hostWaitStart;
+        private (int First, int Count)[]? _submissionRanges;
+        private long _memoryTicks, _budgetTicks, _serializationTicks, _writeTicks;
         private readonly StreamWriter _csv;
         private readonly StreamWriter _frames;
         private readonly StreamWriter _contents;
@@ -313,6 +344,7 @@ public static partial class VisualPerformanceBenchmark
         private readonly Dictionary<string, object> _snapshots = [];
         private readonly Guid _session = Guid.NewGuid();
         private int _changes, _issues, _fallbacks, _incompleteFrames, _loadedFiles, _sceneItems;
+        private int _eligibleItems, _preparedItems, _emptySubMeshItems, _failedMeshItems;
         private int _gpuDuplicateFrameIds;
         private int _gc0Start, _gc1Start, _gc2Start;
         private long _d3d12PsoStart, _d3d12HeapSwitchStart, _d3d12DynUploadStart;
@@ -342,8 +374,9 @@ public static partial class VisualPerformanceBenchmark
             Directory.CreateDirectory(folder);
             if (Directory.EnumerateFileSystemEntries(folder).Any())
                 throw new IOException("The offscreen report directory must be empty to preserve previous measurements.");
-            _process = Process.GetCurrentProcess();
             _bufferedSamples = new List<BufferedFrameSample>(checked(request.Frames + request.Warmup + 1));
+            if (request.Backend == ShaderPreviewBackendKind.Vulkan && Mode != OffscreenInstrumentationMode.Minimal)
+                _vulkanSamples = new VulkanFrameCounters[_bufferedSamples.Capacity];
             try
             {
                 _csv = Open("frames.csv");
@@ -356,7 +389,6 @@ public static partial class VisualPerformanceBenchmark
                 _contents?.Dispose();
                 _frames?.Dispose();
                 _csv?.Dispose();
-                _process.Dispose();
                 throw;
             }
 
@@ -413,7 +445,16 @@ public static partial class VisualPerformanceBenchmark
                 ? new D3D12PreviewDevice(Request.AdapterLuid, Request.ForceSoftware, count)
                 : new D3D12PreviewDevice(Request.AdapterLuid, Request.ForceSoftware),
             ShaderPreviewBackendKind.Vulkan => new VulkanPreviewDevice(new VulkanContextOptions(
-                ForceSoftware: Request.ForceSoftware, PreferredAdapterLuid: Request.AdapterLuid)),
+                ForceSoftware: Request.ForceSoftware, PreferredAdapterLuid: Request.AdapterLuid)
+                {
+                    FrameContexts = Request.VulkanFrameContexts,
+                    AsyncCulling = Request.VulkanAsyncCulling,
+                    UseClassicRenderPasses = Request.VulkanClassicRenderPasses
+                })
+                {
+                    RetainInlineGraphicsState = Request.VulkanRetainInlineState,
+                    SpecializeSingleVertexBinding = Request.VulkanSingleVertexBinding
+                },
             _ => Scene3DVisualCaptureService.CreateHeadlessDevice(Request.Backend, Request.ForceSoftware)
         };
 
@@ -437,27 +478,51 @@ public static partial class VisualPerformanceBenchmark
                 direct3D12 = (device as D3D12PreviewDevice)?.Hardware,
                 direct3D12OptimizationPolicy = (device as D3D12PreviewDevice)?.OptimizationPolicy,
                 openGl = (device as OpenGlPreviewDevice)?.ContextCapabilities.Profile,
+                vulkanFrameContexts = (device as VulkanPreviewDevice)?.ProfilingContext.CommandSlotCount,
+                vulkanAsyncCulling = (device as VulkanPreviewDevice)?.AsyncCullingEnabled,
                 vulkan = (device as VulkanPreviewDevice)?.ContextCapabilities
             };
             Request.VerifyDevice(device.BackendKind, luid, device.Capabilities.IsSoftwareRenderer);
-            if (device is VulkanPreviewDevice vulkan) vulkan.ConfigureMemoryHistory(Request.HistoryCapacity);
+            if (device is VulkanPreviewDevice vulkan)
+            {
+                vulkan.ConfigureMemoryHistory(Request.HistoryCapacity);
+                vulkan.MeasureDrawStages = Mode == OffscreenInstrumentationMode.Full;
+                if (vulkan.MeasureDrawStages)
+                {
+                    _submissionRanges = new (int, int)[_bufferedSamples.Capacity];
+                    _submissionJournal = new VulkanSubmissionJournal(_bufferedSamples.Capacity);
+                    vulkan.ProfilingContext.SubmissionJournal = _submissionJournal;
+                }
+            }
             Snapshot(device, "empty");
         }
 
         private void Content<T>(T value) => _contents.WriteLine(JsonSerializer.Serialize(value, _compact));
 
-        internal void Eligible(Scene3DRenderItem item) =>
+        internal void Eligible(Scene3DRenderItem item)
+        {
+            _eligibleItems++;
             Content(new { kind = "eligible", item.Index, item.SourceFileName, item.GameObjectPathId,
                 item.MeshPathId, item.MeshIndex, item.MaterialPathId, item.MaterialSourceFileName, item.IsShadowsOnly });
+        }
+
+        internal void EmptySubMesh(Scene3DRenderItem item, Scene3DUniqueMesh mesh)
+        {
+            _emptySubMeshItems++;
+            Content(new { kind = "emptySubMesh", item.Index, item.MeshIndex, mesh.MeshSourceFileName, mesh.MeshPathId,
+                mesh.FirstSubMesh, mesh.SubMeshCount, topology = "triangles", indexCount = 0, vertexCount = 0 });
+        }
 
         internal void Prepared(int index, PreviewShaderIrFormat? source, bool approximate)
         {
+            _preparedItems++;
             if (approximate) _fallbacks++;
             Content(new { kind = "prepared", index, source, approximate });
         }
 
         internal void Issue(string operation, int? index, string reason)
         {
+            if (operation == "Mesh") _failedMeshItems++;
             _issues++;
             Content(new { kind = "issue", operation, index, reason });
         }
@@ -465,6 +530,13 @@ public static partial class VisualPerformanceBenchmark
         internal void Uploaded(IReadOnlyList<Scene3DShaderDraw> draws, double prepMs, Scene3DShaderRenderOptions options)
         {
             _preparationMs = prepMs;
+            if (Request.SourcePath == null)
+            {
+                // Generated draws include auxiliary geometry as well as the
+                // requested instances. Unity items are counted during loading.
+                _eligibleItems = draws.Count;
+                _preparedItems = draws.Count;
+            }
             _quality = new { options.EnableShadows, options.EnableSkybox, options.EnableFog, options.EnableGpuOcclusionCulling };
             foreach (var draw in draws)
                 if (!draw.ShadowPassOnly && !draw.PlanarPassOnly)
@@ -475,6 +547,9 @@ public static partial class VisualPerformanceBenchmark
 
         internal void ConfigureRenderer(ShaderPreviewRenderer.SceneRenderer renderer)
         {
+            renderer.MeasurePreparationStages = Mode == OffscreenInstrumentationMode.Full;
+            renderer.SurfaceRecordingWorkers = Request.VulkanSurfaceWorkers;
+            renderer.RebuildVulkanMdiMaterialsOnTransform = Request.RebuildVulkanMdiMaterialsOnTransform;
             if (GpuTimingEnabled)
             {
                 renderer.SetRetainCompletedGpuSamples(true);
@@ -551,6 +626,21 @@ public static partial class VisualPerformanceBenchmark
             }
         }
 
+        private ulong? _recordingThreadStart;
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling = true)]
+        private static extern nint GetCurrentThread();
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern int QueryThreadCycleTime(nint thread, out ulong cycles);
+
+        private static ulong ReadRecordingThreadCycles()
+        {
+            if (QueryThreadCycleTime(GetCurrentThread(), out ulong cycles) == 0)
+                throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastPInvokeError());
+            return cycles;
+        }
+
         internal long StartFrame(IShaderPreviewDevice device)
         {
             if (Mode != OffscreenInstrumentationMode.Minimal)
@@ -560,6 +650,12 @@ public static partial class VisualPerformanceBenchmark
                 _gc0Start = GC.CollectionCount(0);
                 _gc1Start = GC.CollectionCount(1);
                 _gc2Start = GC.CollectionCount(2);
+                if (device is VulkanPreviewDevice vk)
+                {
+                    _submissionStart = _submissionJournal?.Count ?? 0;
+                    _hostWaitStart = _submissionJournal?.HostWaitCount ?? 0;
+                    _vulkanStart = vk.CaptureFrameCounters();
+                }
                 if (device is D3D12PreviewDevice dx)
                 {
                     _d3d12PsoStart = dx.PipelineCreations;
@@ -576,6 +672,8 @@ public static partial class VisualPerformanceBenchmark
                     _d3d12ParallelJoinMsStart = dx.ParallelJoinMilliseconds;
                 }
             }
+            if (Mode == OffscreenInstrumentationMode.Full && OperatingSystem.IsWindows())
+                _recordingThreadStart = ReadRecordingThreadCycles();
             return Stopwatch.GetTimestamp();
         }
 
@@ -612,6 +710,12 @@ public static partial class VisualPerformanceBenchmark
             sample.SimulatedSeconds = time;
             sample.WallMs = wall;
             sample.RendererCpuMs = renderer.LastFrameCpuMilliseconds;
+            if (isFull)
+            {
+                sample.Preparation = renderer.LastPreparationStages;
+                if (_recordingThreadStart is ulong initialCycles)
+                    sample.RecordingThreadCycles = ReadRecordingThreadCycles() - initialCycles;
+            }
 
             if (!isMinimal)
             {
@@ -666,6 +770,12 @@ public static partial class VisualPerformanceBenchmark
                 sample.InstancedDrawCalls = renderer.LastFrameInstancedDrawCallCount;
                 sample.InstancedInstances = renderer.LastFrameInstancedInstanceCount;
                 sample.CbRingMaps = renderer.LastFrameCbRingMapCount;
+                sample.SurfaceMaps = renderer.LastFrameSurfaceMaps;
+                sample.PackedSurfaces = renderer.LastFramePackedSurfaces;
+                sample.ReusedMdiMaterials = renderer.LastFrameReusedMdiMaterials;
+                sample.ReusedMdiTextureIndices = renderer.LastFrameReusedMdiTextureIndices;
+                sample.CullAndPackMs = renderer.LastFrameCullAndPackMilliseconds;
+                sample.BufferUploadMs = renderer.LastFrameBufferUploadMilliseconds;
                 sample.MdiDraws = renderer.LastFrameMdiDrawCount;
                 sample.CompiledPipelines = renderer.CompiledPipelineCount;
                 sample.UrpDepthPrepassRan = renderer.LastUrpDepthPrepassRan;
@@ -674,6 +784,36 @@ public static partial class VisualPerformanceBenchmark
                 sample.VolumetricFogActive = renderer.LastFrameVolumetricFogActive;
                 sample.AdvancedPostFxPasses = renderer.LastFrameAdvancedPostFxPassCount;
                 sample.ReadbackBytes = frame.RgbaPixels.LongLength;
+                if (device is VulkanPreviewDevice vulkan)
+                {
+                    var delta = vulkan.CaptureFrameCounters(in _vulkanStart);
+                    if (_submissionJournal != null)
+                    {
+                        _submissionRanges![_bufferedSamples.Count] = (_submissionStart, _submissionJournal.Count - _submissionStart);
+                        sample.FirstHostWait = _hostWaitStart;
+                        sample.HostWaitCount = _submissionJournal.HostWaitCount - _hostWaitStart;
+                    }
+                    _vulkanSamples![_bufferedSamples.Count] = delta with
+                    {
+                        MdiGroups = renderer.LastFrameMdiCallCount,
+                        MdiCommands = renderer.LastFrameMdiCommandCount,
+                        IndirectCountActive = renderer.LastFrameMdiCountActive,
+                        BindlessActive = renderer.LastFrameBindlessActive,
+                        PersistentSceneHit = renderer.LastFramePersistentSceneHit,
+                        IncrementalUpdate = renderer.LastFramePersistentSceneIncrementalUpdate,
+                        PersistentSceneFullBytes = renderer.LastFramePersistentSceneFullBytes,
+                        PersistentSceneUploadBytes = renderer.LastFramePersistentSceneUploadBytes,
+                        DirtyDraws = renderer.LastFramePersistentSceneDirtyDraws,
+                        DirtyRanges = renderer.LastFramePersistentSceneDirtyRanges,
+                        CompactionDispatches = renderer.LastFrameGpuCompactionDispatches,
+                        OcclusionBypassed = renderer.LastFrameGpuOcclusionAdaptiveBypassed,
+                        HiZRecordMs = renderer.LastFrameHiZBuildMilliseconds,
+                        CullRecordMs = renderer.LastFrameGpuCullMilliseconds,
+                        CompactionRecordMs = renderer.LastFrameGpuCompactionMilliseconds
+                    };
+                    sample.PsoCreated = delta.GraphicsPipelinesCreated != 0 || delta.ComputePipelinesCreated != 0;
+                    sample.DynamicUploadCreated = delta.BackingCreates != 0 || delta.UploadRingChunks > _vulkanStart.UploadRingChunks;
+                }
 
                 if (device is D3D12PreviewDevice dx)
                 {
@@ -724,10 +864,13 @@ public static partial class VisualPerformanceBenchmark
 
                 if (isFull)
                 {
-                    _process.Refresh();
-                    long ram = _process.WorkingSet64;
+                    long memoryStart = Stopwatch.GetTimestamp();
+                    long ram = Environment.WorkingSet;
                     long tracked = device.QueryAllocatedDeviceBytes();
+                    long budgetStart = Stopwatch.GetTimestamp();
+                    _memoryTicks += budgetStart - memoryStart;
                     var budget = device.QueryMemoryBudget();
+                    _budgetTicks += Stopwatch.GetTimestamp() - budgetStart;
                     long? driver = budget.BudgetQuerySupported ? budget.LocalUsageBytes : null;
                     _peakRam = Math.Max(_peakRam, ram);
                     _peakTracked = Math.Max(_peakTracked, tracked);
@@ -754,7 +897,9 @@ public static partial class VisualPerformanceBenchmark
                     }
                     if (device is VulkanPreviewDevice vk)
                     {
+                        budgetStart = Stopwatch.GetTimestamp();
                         sample.Heaps = vk.QueryPerHeapBudgets();
+                        _budgetTicks += Stopwatch.GetTimestamp() - budgetStart;
                     }
                 }
             }
@@ -786,8 +931,7 @@ public static partial class VisualPerformanceBenchmark
             var vk = device as VulkanPreviewDevice;
             var budget = device.QueryMemoryBudget();
             long tracked = device.QueryAllocatedDeviceBytes();
-            _process.Refresh();
-            long ram = _process.WorkingSet64;
+            long ram = Environment.WorkingSet;
             _peakRam = Math.Max(_peakRam, ram);
             _peakTracked = Math.Max(_peakTracked, tracked);
             if (budget.BudgetQuerySupported) _peakDriver = Math.Max(_peakDriver ?? 0, budget.LocalUsageBytes);
@@ -814,11 +958,13 @@ public static partial class VisualPerformanceBenchmark
             {
                 var s = _bufferedSamples[i];
                 GpuFrameMetrics? gpu = s.HasGpuSample ? s.GpuSample : null;
+                var range = _submissionRanges?[i] ?? default;
                 var row = new
                 {
                     session = _session, phase = s.Phase, index = s.Index, frameId = s.FrameId,
                     simulatedSeconds = s.SimulatedSeconds, wallMs = s.WallMs, rendererCpuMs = s.RendererCpuMs,
                     LastFramePreparationMilliseconds = s.PrepMs,
+                    preparationStages = s.Preparation, recordingThreadCycles = s.RecordingThreadCycles,
                     LastFrameMaterialPrepMilliseconds = s.MaterialPrepMs,
                     LastFrameSortAndBatchMilliseconds = s.SortBatchMs,
                     LastFrameCullingMilliseconds = s.CullingMs,
@@ -835,10 +981,16 @@ public static partial class VisualPerformanceBenchmark
                     allocatedThreadBytes = s.AllocatedThreadBytes, workingSet = s.WorkingSet,
                     allocatedProcessBytes = s.AllocatedProcessBytes, gc0 = s.Gc0, gc1 = s.Gc1, gc2 = s.Gc2,
                     direct3D12 = s.D3D12,
+                    vulkan = _vulkanSamples?[i],
+                    vulkanSubmissions = _submissionJournal?.Slice(range.First, range.Count),
+                    vulkanHostWaits = _submissionJournal?.HostWaits(s.FirstHostWait, s.HostWaitCount),
                     deviceBytes = s.DeviceBytes, driverLocalBytes = s.DriverLocalBytes,
                     eligible = _expected.Count, reported = s.Reported, missing = s.Missing, coverageId = s.CoverageId,
                     LastFrameDrawCallCount = s.DrawCalls, LastFrameInstancedDrawCallCount = s.InstancedDrawCalls,
                     LastFrameInstancedInstanceCount = s.InstancedInstances, LastFrameCbRingMapCount = s.CbRingMaps,
+                    LastFrameSurfaceMaps = s.SurfaceMaps, LastFramePackedSurfaces = s.PackedSurfaces,
+                    LastFrameReusedMdiMaterials = s.ReusedMdiMaterials, LastFrameReusedMdiTextureIndices = s.ReusedMdiTextureIndices,
+                    LastFrameCullAndPackMilliseconds = s.CullAndPackMs, LastFrameBufferUploadMilliseconds = s.BufferUploadMs,
                     LastFrameMdiDrawCount = s.MdiDraws, CompiledPipelineCount = s.CompiledPipelines,
                     LastUrpDepthPrepassRan = s.UrpDepthPrepassRan, LastFrameSkippedHdrpDepthPrepass = s.SkippedHdrpDepthPrepass,
                     LastFrameSsrActive = s.SsrActive, LastFrameVolumetricFogActive = s.VolumetricFogActive,
@@ -846,7 +998,11 @@ public static partial class VisualPerformanceBenchmark
                     readbackBytes = s.ReadbackBytes, openGlResources = s.OpenGlResources, openGlTransfers = s.OpenGlTransfers,
                     heaps = s.Heaps
                 };
-                _frames.WriteLine(JsonSerializer.Serialize(row, _compact));
+                long serializationStart = Stopwatch.GetTimestamp();
+                string json = JsonSerializer.Serialize(row, _compact);
+                long writeStart = Stopwatch.GetTimestamp();
+                _serializationTicks += writeStart - serializationStart;
+                _frames.WriteLine(json);
                 _csv.WriteLine(FormattableString.Invariant(
                     $"{s.Phase},{s.Index},{s.SimulatedSeconds:R},{s.WallMs:R},{s.RendererCpuMs:R},{s.GpuSampleMs:R},{s.AllocatedThreadBytes},{s.WorkingSet},{s.DeviceBytes},{s.DriverLocalBytes},{_expected.Count},{s.Reported},{s.Missing},{s.CoverageId},{s.DrawCalls},{s.CompiledPipelines},{s.ReadbackBytes},{s.GlPrograms},{s.GlFbos},{s.GlVaos},{s.GlBufferReadBytes},{s.GlNativeDispatches},{s.GlCpuDispatches},{s.GlQueued},{s.GlCompleted},{s.GlSynchronousReads},{s.FrameId},{s.MaterialPrepMs:R},{s.SortBatchMs:R},{s.CullingMs:R},{s.InstancingMs:R},{s.RecordMs:R},{s.SubmitMs:R},{s.WaitMs:R},{s.PresentMs:R},{gpu?.SourceFrameId},{gpu?.SourceSubmission}"));
             }
@@ -941,10 +1097,12 @@ public static partial class VisualPerformanceBenchmark
         {
             if (_finished) return;
             _finished = true;
+            long outputStart = Stopwatch.GetTimestamp();
             FlushBufferedOutputs();
             _csv.Flush();
             _frames.Flush();
             _contents.Flush();
+            _writeTicks = Stopwatch.GetTimestamp() - outputStart - _serializationTicks;
 
             List<double> wall = [], cpu = [], gpu = [];
             List<double> prep = [], matPrep = [], sortBatch = [], culling = [], instancing = [];
@@ -1010,6 +1168,7 @@ public static partial class VisualPerformanceBenchmark
             bool capture = EffectiveCapture;
             var routes = GraphicsRouting.Current.Executions.Snapshot();
             bool complete = error == null && wall.Count == Request.Frames && _issues == 0 &&
+                _eligibleItems == _preparedItems + _emptySubMeshItems + _failedMeshItems &&
                 (!coverageSampled || _incompleteFrames == 0) &&
                 _fallbacks == 0 && !routes.Any(static r => r.Rejected);
             var report = new
@@ -1018,12 +1177,21 @@ public static partial class VisualPerformanceBenchmark
                 request = Request, device = _device, operatingSystem = Environment.OSVersion.VersionString,
                 transport = capture ? "offscreen-readback" : "offscreen-submit",
                 instrumentationMode = Mode,
+                instrumentationCosts = new
+                {
+                    processAndMemoryMs = _memoryTicks * (1000.0 / Stopwatch.Frequency),
+                    budgetsMs = _budgetTicks * (1000.0 / Stopwatch.Frequency),
+                    frameJsonSerializationMs = _serializationTicks * (1000.0 / Stopwatch.Frequency),
+                    csvCoverageAndOutputMs = _writeTicks * (1000.0 / Stopwatch.Frequency)
+                },
                 coverageSampled,
                 presentationVerified = false, imageParityVerified = false,
                 gpuTimingRequested = GpuTimingEnabled,
                 status = error != null ? "failed" : complete ? (coverageSampled ? "content-accounted" : "timing-completed") : "incomplete",
                 reference = Metadata?.ReferenceId, camera = _camera, quality = _quality,
                 loadedFiles = _loadedFiles, sceneItems = _sceneItems, preparedColorItems = _expected.Count,
+                eligibleItems = _eligibleItems, preparedItems = _preparedItems,
+                emptySubMeshItems = _emptySubMeshItems, failedMeshItems = _failedMeshItems,
                 approximateItems = _fallbacks, issues = _issues, incompleteFrames = _incompleteFrames,
                 changes = _changes, routes, submittedSourceFormats = measurement?.ShaderRoutes == null ? null : new
                 {
@@ -1108,7 +1276,6 @@ public static partial class VisualPerformanceBenchmark
             _contents.Dispose();
             _frames.Dispose();
             _csv.Dispose();
-            _process.Dispose();
         }
     }
 }
