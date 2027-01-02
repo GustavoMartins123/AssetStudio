@@ -25,6 +25,7 @@ using NumMat4 = System.Numerics.Matrix4x4;
 using NumQuat = System.Numerics.Quaternion;
 using NumVec3 = System.Numerics.Vector3;
 
+[Collection("ResourceReaderXorHeuristic")]
 public sealed class MajorExpansionsTests
 {
     private const string Fixture60003Entry = "CAB-5976fa93cd5840156543c9067460ab4e";

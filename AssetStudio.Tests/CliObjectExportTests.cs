@@ -11,6 +11,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
+[Collection("ResourceReaderXorHeuristic")]
 public sealed class CliObjectExportTests : IDisposable
 {
     private const string Cab = "CAB-5976fa93cd5840156543c9067460ab4e";

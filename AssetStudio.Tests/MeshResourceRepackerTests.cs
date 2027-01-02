@@ -10,6 +10,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
+[Collection("ResourceReaderXorHeuristic")]
 public sealed partial class MeshResourceRepackerTests
 {
     private const string Cab = "CAB-0f99854a950d1b101c1d0e1168faa2ba";

@@ -15,6 +15,7 @@ using Xunit.Abstractions;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ResourceReaderXorHeuristic")]
     public sealed class CacheObservabilityAndRecoveryTests
     {
         private readonly ITestOutputHelper _output;

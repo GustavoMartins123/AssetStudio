@@ -14,6 +14,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ResourceReaderXorHeuristic")]
     public sealed partial class FormatsAndCliTests
     {
         private delegate int CliRunDelegate(string[] args, TextWriter stdout, TextWriter stderr);

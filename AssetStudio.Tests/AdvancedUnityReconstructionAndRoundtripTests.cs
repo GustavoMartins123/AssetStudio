@@ -19,6 +19,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
+[Collection("ResourceReaderXorHeuristic")]
 public sealed class AdvancedUnityReconstructionAndRoundtripTests : IDisposable
 {
     private readonly string _tempRoot;

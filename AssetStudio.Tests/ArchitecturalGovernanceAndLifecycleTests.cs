@@ -86,7 +86,6 @@ public sealed class ArchitecturalGovernanceAndLifecycleTests
         "AssetStudio",
         "AssetStudio.Adapters",
         "AssetStudio.Containers",
-        "AssetStudio.Profiles",
         "AssetStudio.Security"
     };
 

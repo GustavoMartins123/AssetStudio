@@ -15,6 +15,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
+[Collection("ResourceReaderXorHeuristic")]
 public sealed class CliConsolidationAndAutomationTests : IDisposable
 {
     private const string FixtureCab = "CAB-5976fa93cd5840156543c9067460ab4e";

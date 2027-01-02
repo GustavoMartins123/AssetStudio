@@ -20,6 +20,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
+[Collection("ResourceReaderXorHeuristic")]
 public sealed class LegacySemanticDiffAndCapabilityTests
 {
     private const string Fixture56Lz4 = "5.6/fixture/StandaloneWindows64/lz4/fixture";

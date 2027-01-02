@@ -22,6 +22,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ResourceReaderXorHeuristic")]
     public sealed class AdvancedBatchExportAndInteroperabilityTests
     {
         private sealed class SyntheticImported : IImported

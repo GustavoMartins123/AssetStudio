@@ -8,6 +8,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ResourceReaderXorHeuristic")]
     public class BundleFileTests
     {
         private readonly record struct SyntheticBundleNode(string Path, byte[] Payload, uint Flags = 4);

@@ -16,6 +16,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ResourceReaderXorHeuristic")]
     public sealed class MultiGenerationUnityCorpusTests
     {
         private const int CustomZstdCompressionId = 5;

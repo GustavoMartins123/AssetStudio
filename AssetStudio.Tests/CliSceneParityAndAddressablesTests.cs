@@ -14,6 +14,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
+[Collection("ResourceReaderXorHeuristic")]
 public sealed class CliSceneParityAndAddressablesTests : IDisposable
 {
     private readonly string _tempRoot = Directory.CreateTempSubdirectory("as-cli-scene-addr-").FullName;

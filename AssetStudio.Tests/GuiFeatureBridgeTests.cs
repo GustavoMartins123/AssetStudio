@@ -12,6 +12,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ResourceReaderXorHeuristic")]
     public class GuiFeatureBridgeTests
     {
         [Fact]

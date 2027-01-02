@@ -13,6 +13,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ResourceReaderXorHeuristic")]
     public sealed class MalformedAndTruncatedCorpusTests
     {
         // =========================================================================

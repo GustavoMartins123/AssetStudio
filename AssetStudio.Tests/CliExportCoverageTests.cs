@@ -8,6 +8,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ResourceReaderXorHeuristic")]
     public class CliExportCoverageTests
     {
         [Fact]

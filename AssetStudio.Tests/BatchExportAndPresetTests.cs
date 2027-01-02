@@ -12,6 +12,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ResourceReaderXorHeuristic")]
     public sealed class BatchExportAndPresetTests
     {
         private static string CreateTempDir(string prefix)

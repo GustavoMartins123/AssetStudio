@@ -16,6 +16,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
+[Collection("ResourceReaderXorHeuristic")]
 public sealed class UnityProjectSrpAndHumanoidExportTests
 {
     private const string BlenderExeEnvVar = "ASSETSTUDIO_BLENDER_EXE";

@@ -11,6 +11,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ResourceReaderXorHeuristic")]
     public class UnityFixtureCorpusTests
     {
         [Fact]

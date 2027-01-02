@@ -18,6 +18,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
+[Collection("ResourceReaderXorHeuristic")]
 public sealed class UnityNativeTerrainPrefabAndComponentsTests : IDisposable
 {
     private readonly string _tempRoot = Directory.CreateTempSubdirectory("assetstudio-native-reconstruct-").FullName;

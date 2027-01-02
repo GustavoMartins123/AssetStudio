@@ -14,6 +14,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
+[Collection("ResourceReaderXorHeuristic")]
 public sealed class Unity60007FixtureAndAdvancedReconstructionTests : IDisposable
 {
     private const string FixtureRelativePath = "6000.7/fixture/StandaloneWindows64/lz4/fixture";

@@ -13,6 +13,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
+[Collection("ResourceReaderXorHeuristic")]
 public sealed class AnimatedMeshInteropTests
 {
     private const string Cab = "CAB-94f47fd851c19a990bcf3081af025112";

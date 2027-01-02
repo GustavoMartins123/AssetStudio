@@ -11,6 +11,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
+[Collection("ResourceReaderXorHeuristic")]
 public sealed class UnityFsV9EditRoundTripTests : IDisposable
 {
     private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("as-unityfs9-");

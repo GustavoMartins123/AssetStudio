@@ -9,6 +9,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ResourceReaderXorHeuristic")]
     public sealed class GameVariantAdapterTests
     {
         private static readonly byte[] EnvelopeMagic = "VPKG\0\x01\0\0"u8.ToArray();

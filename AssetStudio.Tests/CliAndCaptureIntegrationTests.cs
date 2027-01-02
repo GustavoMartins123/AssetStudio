@@ -12,6 +12,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.CLI;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
 using Xunit;
 
 namespace AssetStudio.Tests
@@ -97,6 +99,148 @@ namespace AssetStudio.Tests
             finally
             {
                 DecryptionHelper.RemoveProfile(profile.Id);
+                RuntimeGameCaptureTests.TryDeleteDirectory(root);
+            }
+        }
+
+        [Fact]
+        public void EnsureLocalProfilesAndPluginsLoaded_SwitchingUserDataDir_EvictsOldUserProfilesAndPreservesProgrammaticProfiles()
+        {
+            string root = RuntimeGameCaptureTests.CreateTempDirectory();
+            string? previous = Environment.GetEnvironmentVariable(DecryptionHelper.UserDataDirectoryVariable);
+            DecryptionHelper.Clear();
+            try
+            {
+                string dirA = Path.Combine(root, "userdata_a");
+                string dirAProfiles = Path.Combine(dirA, "DecryptionProfiles");
+                string dirAVariants = Path.Combine(dirA, "VariantProfiles");
+                string dirAPlugins = Path.Combine(dirA, "Plugins", "Decryption");
+                string dirB = Path.Combine(root, "userdata_b_empty");
+                string dirC = Path.Combine(root, "userdata_c");
+                string dirCProfiles = Path.Combine(dirC, "DecryptionProfiles");
+                Directory.CreateDirectory(dirAProfiles);
+                Directory.CreateDirectory(dirAVariants);
+                Directory.CreateDirectory(dirAPlugins);
+                Directory.CreateDirectory(dirB);
+                Directory.CreateDirectory(dirCProfiles);
+
+                string pluginAssemblyName = "UserDirSwitchPlugin_" + Guid.NewGuid().ToString("N")[..8];
+                string pluginPathA = Path.Combine(dirAPlugins, pluginAssemblyName + ".dll");
+                EmitSyntheticDecryptionPluginDll(pluginPathA, pluginAssemblyName);
+                var programmaticProvider = new NoOpStreamTransformProvider("programmatic-provider-preserved");
+
+                var userProfileA = new DecryptionProfile
+                {
+                    Id = "user-dir-a-stream",
+                    Algorithm = "xor",
+                    KeyHex = "AA",
+                    FileNamePattern = "*.enc",
+                    ValidateUnityHeader = true,
+                };
+                var overriddenProfileFromA = new DecryptionProfile
+                {
+                    Id = "user-dir-a-override",
+                    Description = "from-dir-a",
+                    Algorithm = "xor",
+                    KeyHex = "BB",
+                    FileNamePattern = "*.enc",
+                    ValidateUnityHeader = true,
+                };
+                var programmaticProfile = new DecryptionProfile
+                {
+                    Id = "programmatic-profile-preserved",
+                    Description = "programmatic",
+                    Algorithm = "xor",
+                    KeyHex = "CC",
+                    FileNamePattern = "*.enc",
+                    ValidateUnityHeader = true,
+                };
+                var userProfileC = new DecryptionProfile
+                {
+                    Id = "user-dir-c-stream",
+                    Algorithm = "xor",
+                    KeyHex = "DD",
+                    FileNamePattern = "*.enc",
+                    ValidateUnityHeader = true,
+                };
+
+                string fileA = Path.Combine(dirAProfiles, userProfileA.Id + ".json");
+                string fileAOverride = Path.Combine(dirAProfiles, overriddenProfileFromA.Id + ".json");
+                string variantFileA = Path.Combine(dirAVariants, "variant-a.json");
+                string fileC = Path.Combine(dirCProfiles, userProfileC.Id + ".json");
+
+                File.WriteAllText(fileA, JsonSerializer.Serialize(userProfileA));
+                File.WriteAllText(fileAOverride, JsonSerializer.Serialize(overriddenProfileFromA));
+                File.WriteAllText(variantFileA, JsonSerializer.Serialize(new
+                {
+                    chunkedCatalogVfs = new[]
+                    {
+                        new
+                        {
+                            profileId = "user-dir-a-vfs",
+                            cipherKind = "ChaCha20",
+                            keyHex = "00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF",
+                            initialCounter = 1u,
+                            catalogNonceLength = 12,
+                            entryNoncePrefix = 3,
+                            verifyTrailingCrc32 = true
+                        }
+                    }
+                }));
+                File.WriteAllText(fileC, JsonSerializer.Serialize(userProfileC));
+
+                DecryptionHelper.RegisterProfile(programmaticProfile);
+                DecryptionHelper.RegisterProvider(programmaticProvider);
+
+                Environment.SetEnvironmentVariable(DecryptionHelper.UserDataDirectoryVariable, dirA);
+                DecryptionHelper.EnsureLocalProfilesAndPluginsLoaded();
+
+                Assert.Contains(DecryptionHelper.GetRegisteredProfiles(), p => p.Id == userProfileA.Id);
+                Assert.Contains(DecryptionHelper.GetRegisteredProfiles(), p => p.Id == overriddenProfileFromA.Id && p.Description == "from-dir-a");
+                Assert.Contains(DecryptionHelper.GetRegisteredProfiles(), p => p.Id == programmaticProfile.Id);
+                Assert.Contains(AssetStudio.Containers.ChunkedCatalogVfsRegistry.GetRegisteredProfiles(), p => p.ProfileId == "user-dir-a-vfs");
+                Assert.Contains(DecryptionHelper.GetLoadedProfileFilePaths(), p => string.Equals(p, Path.GetFullPath(fileA), StringComparison.OrdinalIgnoreCase));
+                Assert.Contains(DecryptionHelper.GetLoadedProfileFilePaths(), p => string.Equals(p, Path.GetFullPath(variantFileA), StringComparison.OrdinalIgnoreCase));
+                Assert.Contains(DecryptionHelper.GetCustomProviders(), p => p.Id == pluginAssemblyName);
+                Assert.Contains(DecryptionHelper.GetCustomProviders(), p => p.Id == programmaticProvider.Id);
+
+                DecryptionHelper.RegisterProfile(new DecryptionProfile
+                {
+                    Id = overriddenProfileFromA.Id,
+                    Description = "programmatic-override",
+                    Algorithm = "xor",
+                    KeyHex = "EE",
+                    FileNamePattern = "*.enc",
+                    ValidateUnityHeader = true,
+                });
+
+                Environment.SetEnvironmentVariable(DecryptionHelper.UserDataDirectoryVariable, dirB);
+                DecryptionHelper.EnsureLocalProfilesAndPluginsLoaded();
+
+                Assert.DoesNotContain(DecryptionHelper.GetRegisteredProfiles(), p => p.Id == userProfileA.Id);
+                Assert.DoesNotContain(AssetStudio.Containers.ChunkedCatalogVfsRegistry.GetRegisteredProfiles(), p => p.ProfileId == "user-dir-a-vfs");
+                Assert.DoesNotContain(DecryptionHelper.GetLoadedProfileFilePaths(), p => string.Equals(p, Path.GetFullPath(fileA), StringComparison.OrdinalIgnoreCase));
+                Assert.DoesNotContain(DecryptionHelper.GetLoadedProfileFilePaths(), p => string.Equals(p, Path.GetFullPath(variantFileA), StringComparison.OrdinalIgnoreCase));
+                Assert.DoesNotContain(DecryptionHelper.GetCustomProviders(), p => p.Id == pluginAssemblyName);
+                Assert.Contains(DecryptionHelper.GetCustomProviders(), p => p.Id == programmaticProvider.Id);
+                Assert.Contains(DecryptionHelper.GetRegisteredProfiles(), p => p.Id == programmaticProfile.Id && p.Description == "programmatic");
+                Assert.Contains(DecryptionHelper.GetRegisteredProfiles(), p => p.Id == overriddenProfileFromA.Id && p.Description == "programmatic-override");
+
+                Environment.SetEnvironmentVariable(DecryptionHelper.UserDataDirectoryVariable, dirC);
+                DecryptionHelper.EnsureLocalProfilesAndPluginsLoaded();
+
+                Assert.Contains(DecryptionHelper.GetRegisteredProfiles(), p => p.Id == userProfileC.Id);
+                Assert.DoesNotContain(DecryptionHelper.GetRegisteredProfiles(), p => p.Id == userProfileA.Id);
+                Assert.DoesNotContain(DecryptionHelper.GetCustomProviders(), p => p.Id == pluginAssemblyName);
+                Assert.Contains(DecryptionHelper.GetCustomProviders(), p => p.Id == programmaticProvider.Id);
+                Assert.Contains(DecryptionHelper.GetLoadedProfileFilePaths(), p => string.Equals(p, Path.GetFullPath(fileC), StringComparison.OrdinalIgnoreCase));
+                Assert.Contains(DecryptionHelper.GetRegisteredProfiles(), p => p.Id == programmaticProfile.Id);
+                Assert.Contains(DecryptionHelper.GetRegisteredProfiles(), p => p.Id == overriddenProfileFromA.Id && p.Description == "programmatic-override");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(DecryptionHelper.UserDataDirectoryVariable, previous);
+                DecryptionHelper.Clear();
                 RuntimeGameCaptureTests.TryDeleteDirectory(root);
             }
         }
@@ -1143,5 +1287,93 @@ namespace AssetStudio.Tests
         [SupportedOSPlatform("linux")]
         private static void MakeExecutable(string path)
             => File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        private sealed class NoOpStreamTransformProvider : IStreamTransformProvider
+        {
+            public NoOpStreamTransformProvider(string id) => Id = id;
+            public string Id { get; }
+            public int Priority => 500;
+            public Stream? TryTransform(Stream stream, string filePath, ReadOnlySpan<byte> initialHeader) => null;
+        }
+
+        private static void EmitSyntheticDecryptionPluginDll(string dllPath, string assemblyName)
+        {
+            string coreLocation = typeof(IStreamTransformProvider).Assembly.Location;
+            using var coreAsm = AssemblyDefinition.ReadAssembly(coreLocation);
+            TypeDefinition ifaceDef = coreAsm.MainModule.GetType("AssetStudio.IStreamTransformProvider")
+                ?? throw new InvalidOperationException("Unable to locate IStreamTransformProvider metadata.");
+
+            using var pluginAsm = AssemblyDefinition.CreateAssembly(
+                new AssemblyNameDefinition(assemblyName, new Version(1, 0, 0, 0)),
+                assemblyName + ".dll",
+                ModuleKind.Dll);
+            ModuleDefinition module = pluginAsm.MainModule;
+
+            TypeReference objectRef = module.TypeSystem.Object;
+            TypeReference voidRef = module.TypeSystem.Void;
+            TypeReference stringRef = module.TypeSystem.String;
+            TypeReference int32Ref = module.TypeSystem.Int32;
+            TypeReference ifaceRef = module.ImportReference(ifaceDef);
+            var objectCtor = new MethodReference(".ctor", voidRef, objectRef) { HasThis = true };
+
+            var pluginType = new TypeDefinition(
+                "SyntheticUserDirPlugin",
+                "SyntheticTransformProvider",
+                TypeAttributes.Public | TypeAttributes.Class | TypeAttributes.Sealed,
+                objectRef);
+            pluginType.Interfaces.Add(new InterfaceImplementation(ifaceRef));
+            module.Types.Add(pluginType);
+
+            var ctor = new MethodDefinition(
+                ".ctor",
+                MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+                voidRef);
+            ILProcessor ctorIl = ctor.Body.GetILProcessor();
+            ctorIl.Append(ctorIl.Create(OpCodes.Ldarg_0));
+            ctorIl.Append(ctorIl.Create(OpCodes.Call, objectCtor));
+            ctorIl.Append(ctorIl.Create(OpCodes.Ret));
+            pluginType.Methods.Add(ctor);
+
+            const MethodAttributes ifaceMethodAttrs =
+                MethodAttributes.Public
+                | MethodAttributes.Virtual
+                | MethodAttributes.Final
+                | MethodAttributes.HideBySig
+                | MethodAttributes.NewSlot;
+
+            var getId = new MethodDefinition("get_Id", ifaceMethodAttrs | MethodAttributes.SpecialName, stringRef);
+            ILProcessor idIl = getId.Body.GetILProcessor();
+            idIl.Append(idIl.Create(OpCodes.Ldstr, assemblyName));
+            idIl.Append(idIl.Create(OpCodes.Ret));
+            pluginType.Methods.Add(getId);
+            pluginType.Properties.Add(new PropertyDefinition("Id", PropertyAttributes.None, stringRef) { GetMethod = getId });
+
+            var getPriority = new MethodDefinition("get_Priority", ifaceMethodAttrs | MethodAttributes.SpecialName, int32Ref);
+            ILProcessor prioIl = getPriority.Body.GetILProcessor();
+            prioIl.Append(prioIl.Create(OpCodes.Ldc_I4_0));
+            prioIl.Append(prioIl.Create(OpCodes.Ret));
+            pluginType.Methods.Add(getPriority);
+            pluginType.Properties.Add(new PropertyDefinition("Priority", PropertyAttributes.None, int32Ref) { GetMethod = getPriority });
+
+            MethodDefinition tryTransformDef = ifaceDef.Methods.Single(static m => m.Name == "TryTransform");
+            var tryTransform = new MethodDefinition(
+                "TryTransform",
+                ifaceMethodAttrs,
+                module.ImportReference(tryTransformDef.ReturnType));
+            foreach (ParameterDefinition param in tryTransformDef.Parameters)
+            {
+                tryTransform.Parameters.Add(new ParameterDefinition(
+                    param.Name,
+                    param.Attributes,
+                    module.ImportReference(param.ParameterType)));
+            }
+
+            ILProcessor txIl = tryTransform.Body.GetILProcessor();
+            txIl.Append(txIl.Create(OpCodes.Ldnull));
+            txIl.Append(txIl.Create(OpCodes.Ret));
+            pluginType.Methods.Add(tryTransform);
+
+            pluginAsm.Write(dllPath);
+        }
     }
 }

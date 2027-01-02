@@ -16,6 +16,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ResourceReaderXorHeuristic")]
     public sealed class CliMiddlewareAndCpkUsmTests
     {
         // Minimal valid RFC 6716 Opus payload bytes (440 Hz mono/stereo synthetic fixture encoded at 48 kHz, preSkip=312).

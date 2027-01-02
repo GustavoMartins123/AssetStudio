@@ -68,6 +68,12 @@ namespace AssetStudio
         private static readonly List<IStreamTransformProvider> customProviders = new List<IStreamTransformProvider>();
         private static readonly object localLoadLock = new object();
         private static bool baseLocalProfilesLoaded;
+        private static string? loadedUserDataDirectory;
+        private static readonly HashSet<string> userDirStreamProfileIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> userDirChunkedVfsProfileIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> userDirObfuscatedBundleProfileIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> userDirLoadedProfileFilePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> userDirLoadedPluginPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly HashSet<string> loadedLocalRoots = new HashSet<string>(
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         private static readonly Lazy<GameVariantAdapterRegistry> variantAdapterRegistryLazy =
@@ -83,10 +89,19 @@ namespace AssetStudio
         public static ReadOnlySpan<byte> EncryptionMagicBytes => "Encryption"u8;
 
         public static string GetUserDecryptionProfilesDirectory()
-            => Path.Combine(GetUserDataDirectory(), "DecryptionProfiles");
+            => GetUserDecryptionProfilesDirectory(GetUserDataDirectory());
 
         public static string GetUserDecryptionPluginsDirectory()
-            => Path.Combine(GetUserDataDirectory(), "Plugins", "Decryption");
+            => GetUserDecryptionPluginsDirectory(GetUserDataDirectory());
+
+        private static string GetUserDecryptionProfilesDirectory(string userDataDirectory)
+            => Path.Combine(userDataDirectory, "DecryptionProfiles");
+
+        private static string GetUserVariantProfilesDirectory(string userDataDirectory)
+            => Path.Combine(userDataDirectory, "VariantProfiles");
+
+        private static string GetUserDecryptionPluginsDirectory(string userDataDirectory)
+            => Path.Combine(userDataDirectory, "Plugins", "Decryption");
 
         public static string GetUserDataDirectory()
         {
@@ -264,6 +279,9 @@ namespace AssetStudio
         }
 
         public static void RegisterProfile(DecryptionProfile profile)
+            => RegisterProfileInternal(profile, trackAsUserDirectory: false);
+
+        private static void RegisterProfileInternal(DecryptionProfile profile, bool trackAsUserDirectory)
         {
             ArgumentNullException.ThrowIfNull(profile);
             var copy = profile.Clone();
@@ -276,6 +294,14 @@ namespace AssetStudio
             {
                 registeredProfiles.RemoveAll(p => string.Equals(p.Id, copy.Id, StringComparison.OrdinalIgnoreCase));
                 registeredProfiles.Add(copy);
+                if (trackAsUserDirectory)
+                {
+                    userDirStreamProfileIds.Add(copy.Id);
+                }
+                else
+                {
+                    userDirStreamProfileIds.Remove(copy.Id);
+                }
                 Volatile.Write(ref activeProfilesSnapshot, registeredProfiles.ToArray());
             }
         }
@@ -291,6 +317,7 @@ namespace AssetStudio
             lock (providerLock)
             {
                 removed = registeredProfiles.RemoveAll(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase)) > 0;
+                userDirStreamProfileIds.Remove(id);
                 if (removed)
                 {
                     Volatile.Write(ref activeProfilesSnapshot, registeredProfiles.Count == 0
@@ -396,6 +423,9 @@ namespace AssetStudio
         }
 
         public static int LoadProfilesFromFile(string jsonFilePath)
+            => LoadProfilesFromFileInternal(jsonFilePath, trackAsUserDirectory: false);
+
+        private static int LoadProfilesFromFileInternal(string jsonFilePath, bool trackAsUserDirectory)
         {
             if (string.IsNullOrWhiteSpace(jsonFilePath) || !File.Exists(jsonFilePath))
             {
@@ -407,7 +437,7 @@ namespace AssetStudio
 
             for (int i = 0; i < parsed.StreamProfiles.Count; i++)
             {
-                RegisterProfile(parsed.StreamProfiles[i]);
+                RegisterProfileInternal(parsed.StreamProfiles[i], trackAsUserDirectory);
                 count++;
             }
 
@@ -429,6 +459,14 @@ namespace AssetStudio
                 lock (providerLock)
                 {
                     registeredChunkedVfsProfileIds.Add(vfs.ProfileId);
+                    if (trackAsUserDirectory)
+                    {
+                        userDirChunkedVfsProfileIds.Add(vfs.ProfileId);
+                    }
+                    else
+                    {
+                        userDirChunkedVfsProfileIds.Remove(vfs.ProfileId);
+                    }
                 }
                 count++;
             }
@@ -451,6 +489,14 @@ namespace AssetStudio
                 lock (providerLock)
                 {
                     registeredObfuscatedBundleProfileIds.Add(bundle.Id);
+                    if (trackAsUserDirectory)
+                    {
+                        userDirObfuscatedBundleProfileIds.Add(bundle.Id);
+                    }
+                    else
+                    {
+                        userDirObfuscatedBundleProfileIds.Remove(bundle.Id);
+                    }
                 }
                 count++;
             }
@@ -465,6 +511,15 @@ namespace AssetStudio
                         if (loadedProfileFilePathSet.Add(fullPath))
                         {
                             loadedProfileFilePaths.Add(fullPath);
+                        }
+
+                        if (trackAsUserDirectory)
+                        {
+                            userDirLoadedProfileFilePaths.Add(fullPath);
+                        }
+                        else
+                        {
+                            userDirLoadedProfileFilePaths.Remove(fullPath);
                         }
                     }
                 }
@@ -720,6 +775,9 @@ namespace AssetStudio
         }
 
         public static int LoadProfilesFromDirectory(string directoryPath)
+            => LoadProfilesFromDirectoryInternal(directoryPath, trackAsUserDirectory: false);
+
+        private static int LoadProfilesFromDirectoryInternal(string directoryPath, bool trackAsUserDirectory)
         {
             if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
             {
@@ -730,13 +788,16 @@ namespace AssetStudio
             foreach (var jsonFile in Directory.EnumerateFiles(directoryPath, "*.json", SearchOption.TopDirectoryOnly)
                 .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase))
             {
-                loaded += LoadProfilesFromFile(jsonFile);
+                loaded += LoadProfilesFromFileInternal(jsonFile, trackAsUserDirectory);
             }
 
             return loaded;
         }
 
         public static int LoadPluginsFromDirectory(string directoryPath)
+            => LoadPluginsFromDirectoryInternal(directoryPath, trackAsUserDirectory: false);
+
+        private static int LoadPluginsFromDirectoryInternal(string directoryPath, bool trackAsUserDirectory)
         {
             if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
             {
@@ -747,13 +808,16 @@ namespace AssetStudio
             foreach (var dllPath in Directory.EnumerateFiles(directoryPath, "*.dll", SearchOption.TopDirectoryOnly)
                 .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase))
             {
-                loadedProviders += LoadDecryptionPlugin(dllPath);
+                loadedProviders += LoadDecryptionPluginInternal(dllPath, trackAsUserDirectory);
             }
 
             return loadedProviders;
         }
 
         public static int LoadDecryptionPlugin(string dllPath)
+            => LoadDecryptionPluginInternal(dllPath, trackAsUserDirectory: false);
+
+        private static int LoadDecryptionPluginInternal(string dllPath, bool trackAsUserDirectory)
         {
             if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
             {
@@ -771,11 +835,11 @@ namespace AssetStudio
             }
 
             UnloadDecryptionPlugin(fullPath);
-            return LoadSingleDecryptionPlugin(fullPath);
+            return LoadSingleDecryptionPlugin(fullPath, trackAsUserDirectory);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static int LoadSingleDecryptionPlugin(string fullPath)
+        private static int LoadSingleDecryptionPlugin(string fullPath, bool trackAsUserDirectory)
         {
             long startGeneration;
             lock (providerLock)
@@ -887,6 +951,14 @@ namespace AssetStudio
 
                         loadedPluginRecords[fullPath] = record;
                         loadedPluginAssemblies.Add(fullPath);
+                        if (trackAsUserDirectory)
+                        {
+                            userDirLoadedPluginPaths.Add(fullPath);
+                        }
+                        else
+                        {
+                            userDirLoadedPluginPaths.Remove(fullPath);
+                        }
                     }
                 }
 
@@ -961,6 +1033,7 @@ namespace AssetStudio
 
                 RemoveRecordRegistrationsLocked(record);
                 loadedPluginAssemblies.Remove(fullPath);
+                userDirLoadedPluginPaths.Remove(fullPath);
                 Volatile.Write(ref activePipeline, BuildDefaultPipeline());
             }
 
@@ -974,6 +1047,7 @@ namespace AssetStudio
             lock (providerLock)
             {
                 pluginGeneration++;
+                userDirLoadedPluginPaths.Clear();
                 if (loadedPluginRecords.Count == 0)
                 {
                     return;
@@ -1070,22 +1144,125 @@ namespace AssetStudio
             }
         }
 
+        private static void EvictUserDirectoryProfilesAndPluginsLocked()
+        {
+            string[]? vfsIdsToRemove = null;
+            string[]? bundleIdsToRemove = null;
+            List<LoadedDecryptionPluginRecord>? recordsToUnload = null;
+
+            lock (providerLock)
+            {
+                if (userDirStreamProfileIds.Count > 0)
+                {
+                    int removed = registeredProfiles.RemoveAll(p => userDirStreamProfileIds.Contains(p.Id));
+                    userDirStreamProfileIds.Clear();
+                    if (removed > 0)
+                    {
+                        Volatile.Write(ref activeProfilesSnapshot, registeredProfiles.Count == 0
+                            ? Array.Empty<DecryptionProfile>()
+                            : registeredProfiles.ToArray());
+                    }
+                }
+
+                if (userDirChunkedVfsProfileIds.Count > 0)
+                {
+                    vfsIdsToRemove = userDirChunkedVfsProfileIds.ToArray();
+                    for (int i = 0; i < vfsIdsToRemove.Length; i++)
+                    {
+                        registeredChunkedVfsProfileIds.Remove(vfsIdsToRemove[i]);
+                    }
+                    userDirChunkedVfsProfileIds.Clear();
+                }
+
+                if (userDirObfuscatedBundleProfileIds.Count > 0)
+                {
+                    bundleIdsToRemove = userDirObfuscatedBundleProfileIds.ToArray();
+                    for (int i = 0; i < bundleIdsToRemove.Length; i++)
+                    {
+                        registeredObfuscatedBundleProfileIds.Remove(bundleIdsToRemove[i]);
+                    }
+                    userDirObfuscatedBundleProfileIds.Clear();
+                }
+
+                if (userDirLoadedProfileFilePaths.Count > 0)
+                {
+                    foreach (string filePath in userDirLoadedProfileFilePaths)
+                    {
+                        loadedProfileFilePathSet.Remove(filePath);
+                    }
+                    loadedProfileFilePaths.RemoveAll(p => userDirLoadedProfileFilePaths.Contains(p));
+                    userDirLoadedProfileFilePaths.Clear();
+                }
+
+                if (userDirLoadedPluginPaths.Count > 0)
+                {
+                    foreach (string pluginPath in userDirLoadedPluginPaths)
+                    {
+                        if (loadedPluginRecords.Remove(pluginPath, out LoadedDecryptionPluginRecord? record))
+                        {
+                            RemoveRecordRegistrationsLocked(record);
+                            loadedPluginAssemblies.Remove(pluginPath);
+                            recordsToUnload ??= new List<LoadedDecryptionPluginRecord>();
+                            recordsToUnload.Add(record);
+                        }
+                    }
+                    userDirLoadedPluginPaths.Clear();
+
+                    if (recordsToUnload is { Count: > 0 })
+                    {
+                        Volatile.Write(ref activePipeline, BuildDefaultPipeline());
+                    }
+                }
+            }
+
+            if (recordsToUnload != null)
+            {
+                for (int i = 0; i < recordsToUnload.Count; i++)
+                {
+                    UnloadPluginRecord(recordsToUnload[i]);
+                }
+            }
+
+            if (vfsIdsToRemove != null || bundleIdsToRemove != null)
+            {
+                UnregisterLoadedContainerProfiles(
+                    vfsIdsToRemove ?? Array.Empty<string>(),
+                    bundleIdsToRemove ?? Array.Empty<string>());
+            }
+        }
+
         public static void EnsureLocalProfilesAndPluginsLoaded(string? projectRoot = null)
         {
             string rootKey = NormalizeProjectRootKey(projectRoot);
+            StringComparison pathComparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
             lock (localLoadLock)
             {
+                string userDataDir = GetUserDataDirectory();
+                string userDataKey = NormalizeProjectRootKey(userDataDir);
+
                 if (!baseLocalProfilesLoaded)
                 {
                     string appBase = AppContext.BaseDirectory;
                     LoadProfilesFromFile(Path.Combine(appBase, "decryption_profiles.json"));
                     LoadProfilesFromDirectory(Path.Combine(appBase, "DecryptionProfiles"));
-                    LoadProfilesFromDirectory(GetUserDecryptionProfilesDirectory());
-                    LoadProfilesFromDirectory(Profiles.ExternalVariantProfileRegistry.GetDefaultProfilesDirectory());
                     LoadPluginsFromDirectory(GetAppDecryptionPluginsDirectory());
-                    LoadPluginsFromDirectory(GetUserDecryptionPluginsDirectory());
                     baseLocalProfilesLoaded = true;
                     loadedLocalRoots.Add(string.Empty);
+                }
+
+                if (!string.Equals(loadedUserDataDirectory, userDataKey, pathComparison))
+                {
+                    if (loadedUserDataDirectory != null)
+                    {
+                        EvictUserDirectoryProfilesAndPluginsLocked();
+                    }
+
+                    LoadProfilesFromDirectoryInternal(GetUserDecryptionProfilesDirectory(userDataDir), trackAsUserDirectory: true);
+                    LoadProfilesFromDirectoryInternal(GetUserVariantProfilesDirectory(userDataDir), trackAsUserDirectory: true);
+                    LoadPluginsFromDirectoryInternal(GetUserDecryptionPluginsDirectory(userDataDir), trackAsUserDirectory: true);
+                    loadedUserDataDirectory = userDataKey;
                 }
 
                 if (rootKey.Length > 0 && !loadedLocalRoots.Contains(rootKey) && Directory.Exists(rootKey))
@@ -1099,16 +1276,27 @@ namespace AssetStudio
         public static (int ProfilesLoaded, int PluginsLoaded) LoadLocalProfilesAndPlugins(string? projectRoot = null)
         {
             string rootKey = NormalizeProjectRootKey(projectRoot);
+            StringComparison pathComparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
             lock (localLoadLock)
             {
                 int profiles = 0;
                 int plugins = 0;
 
                 string appBase = AppContext.BaseDirectory;
+                string userDataDir = GetUserDataDirectory();
+                string userDataKey = NormalizeProjectRootKey(userDataDir);
+
+                if (loadedUserDataDirectory != null && !string.Equals(loadedUserDataDirectory, userDataKey, pathComparison))
+                {
+                    EvictUserDirectoryProfilesAndPluginsLocked();
+                }
+
                 profiles += LoadProfilesFromFile(Path.Combine(appBase, "decryption_profiles.json"));
                 profiles += LoadProfilesFromDirectory(Path.Combine(appBase, "DecryptionProfiles"));
-                profiles += LoadProfilesFromDirectory(GetUserDecryptionProfilesDirectory());
-                profiles += LoadProfilesFromDirectory(Profiles.ExternalVariantProfileRegistry.GetDefaultProfilesDirectory());
+                profiles += LoadProfilesFromDirectoryInternal(GetUserDecryptionProfilesDirectory(userDataDir), trackAsUserDirectory: true);
+                profiles += LoadProfilesFromDirectoryInternal(GetUserVariantProfilesDirectory(userDataDir), trackAsUserDirectory: true);
 
                 if (!string.IsNullOrWhiteSpace(projectRoot) && Directory.Exists(projectRoot))
                 {
@@ -1116,9 +1304,10 @@ namespace AssetStudio
                 }
 
                 plugins += LoadPluginsFromDirectory(GetAppDecryptionPluginsDirectory());
-                plugins += LoadPluginsFromDirectory(GetUserDecryptionPluginsDirectory());
+                plugins += LoadPluginsFromDirectoryInternal(GetUserDecryptionPluginsDirectory(userDataDir), trackAsUserDirectory: true);
 
                 baseLocalProfilesLoaded = true;
+                loadedUserDataDirectory = userDataKey;
                 loadedLocalRoots.Add(string.Empty);
                 if (rootKey.Length > 0)
                 {
@@ -1134,6 +1323,7 @@ namespace AssetStudio
             lock (localLoadLock)
             {
                 baseLocalProfilesLoaded = false;
+                loadedUserDataDirectory = null;
                 loadedLocalRoots.Clear();
 
                 string[] vfsIdsToRemove;
@@ -1143,15 +1333,20 @@ namespace AssetStudio
                 {
                     pluginGeneration++;
                     registeredProfiles.Clear();
+                    userDirStreamProfileIds.Clear();
                     Volatile.Write(ref activeProfilesSnapshot, Array.Empty<DecryptionProfile>());
                     vfsIdsToRemove = registeredChunkedVfsProfileIds.ToArray();
                     registeredChunkedVfsProfileIds.Clear();
+                    userDirChunkedVfsProfileIds.Clear();
                     bundleIdsToRemove = registeredObfuscatedBundleProfileIds.ToArray();
                     registeredObfuscatedBundleProfileIds.Clear();
+                    userDirObfuscatedBundleProfileIds.Clear();
                     loadedProfileFilePaths.Clear();
                     loadedProfileFilePathSet.Clear();
+                    userDirLoadedProfileFilePaths.Clear();
                     recordsToUnload = loadedPluginRecords.Values.ToArray();
                     loadedPluginRecords.Clear();
+                    userDirLoadedPluginPaths.Clear();
                     customProviders.Clear();
                     if (variantAdapterRegistryLazy.IsValueCreated)
                     {
@@ -1280,21 +1475,27 @@ namespace AssetStudio
             lock (localLoadLock)
             {
                 baseLocalProfilesLoaded = false;
+                loadedUserDataDirectory = null;
                 loadedLocalRoots.Clear();
 
                 lock (providerLock)
                 {
                     pluginGeneration++;
                     registeredProfiles.Clear();
+                    userDirStreamProfileIds.Clear();
                     Volatile.Write(ref activeProfilesSnapshot, Array.Empty<DecryptionProfile>());
                     vfsIdsToRemove = registeredChunkedVfsProfileIds.ToArray();
                     registeredChunkedVfsProfileIds.Clear();
+                    userDirChunkedVfsProfileIds.Clear();
                     bundleIdsToRemove = registeredObfuscatedBundleProfileIds.ToArray();
                     registeredObfuscatedBundleProfileIds.Clear();
+                    userDirObfuscatedBundleProfileIds.Clear();
                     loadedProfileFilePaths.Clear();
                     loadedProfileFilePathSet.Clear();
+                    userDirLoadedProfileFilePaths.Clear();
                     recordsToUnload = loadedPluginRecords.Values.ToArray();
                     loadedPluginRecords.Clear();
+                    userDirLoadedPluginPaths.Clear();
                     customProviders.Clear();
                     if (variantAdapterRegistryLazy.IsValueCreated)
                     {
