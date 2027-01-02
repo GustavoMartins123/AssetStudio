@@ -270,14 +270,14 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
             ulong waitGraphicsVal = waitGraphicsTimelineOverride != 0
                 ? waitGraphicsTimelineOverride
                 : _context.CurrentGraphicsTimelineSubmitted;
-            ulong signalComputeVal = _context.AllocateComputeTimelineSignalValue();
+            ulong signalComputeVal = _context.NextComputeTimelineSignalValue;
 
             var waitInfo = new VkSemaphoreSubmitInfo
             {
                 SType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                 Semaphore = _context.GraphicsTimelineSemaphore,
                 Value = waitGraphicsVal,
-                StageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                StageMask = IsDedicatedComputeFamily ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
             };
             var cmdInfo = new VkCommandBufferSubmitInfo
             {
@@ -289,7 +289,7 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
                 SType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                 Semaphore = _context.ComputeTimelineSemaphore,
                 Value = signalComputeVal,
-                StageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                StageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
             };
             var submit2 = new VkSubmitInfo2
             {
@@ -302,7 +302,10 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
                 PSignalSemaphoreInfos = &signalInfo
             };
 
+            _context.SubmissionJournal?.Reserve();
+            long computeStart = System.Diagnostics.Stopwatch.GetTimestamp();
             _context.CheckSubmissionResult(_api.QueueSubmit2(_computeQueue, 1, &submit2, 0UL), "vkQueueSubmit2(async-compute)");
+            _context.RecordComputeSubmit(computeStart, waitGraphicsVal > 0 ? 1 : 0, signalComputeVal, waitGraphicsVal);
             _pendingTimelineValue = signalComputeVal;
             _pending = true;
             return;
@@ -319,15 +322,20 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
                 CommandBufferCount = 1,
                 PCommandBuffers = &command
             };
+            _context.SubmissionJournal?.Reserve();
+            long singleStart = System.Diagnostics.Stopwatch.GetTimestamp();
             _context.CheckSubmissionResult(_api.QueueSubmit(_context.Queue, 1, &direct, fence), "vkQueueSubmit(compute-single-queue)");
+            _context.RecordGraphicsSubmit(singleStart, 1, 0, "compute-on-graphics");
             _pendingTimelineValue = 0;
             _pending = true;
             return;
         }
 
         ulong ready = _ready, done = _done;
-        uint computeWaitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        uint graphicsWaitStage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        uint computeWaitStage = IsDedicatedComputeFamily ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        uint graphicsWaitStage = IsDedicatedComputeFamily ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT :
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
         var release = new VkSubmitInfo { SType = VK_STRUCTURE_TYPE_SUBMIT_INFO, SignalSemaphoreCount = 1, PSignalSemaphores = &ready };
         var dispatch = new VkSubmitInfo
         {
@@ -347,11 +355,20 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
             PWaitSemaphores = &done,
             PWaitDstStageMask = &graphicsWaitStage
         };
+        _context.SubmissionJournal?.Reserve();
+        long releaseStart = System.Diagnostics.Stopwatch.GetTimestamp();
         _context.CheckSubmissionResult(_api.QueueSubmit(_context.Queue, 1, &release, 0), "vkQueueSubmit(release)");
+        _context.RecordGraphicsSubmit(releaseStart, 0, 0, "compute-release");
         try
         {
+            _context.SubmissionJournal?.Reserve();
+            long dispatchStart = System.Diagnostics.Stopwatch.GetTimestamp();
             _context.CheckSubmissionResult(_api.QueueSubmit(_computeQueue, 1, &dispatch, 0), "vkQueueSubmit(compute)");
+            _context.RecordComputeSubmit(dispatchStart, 1);
+            _context.SubmissionJournal?.Reserve();
+            long acquireStart = System.Diagnostics.Stopwatch.GetTimestamp();
             _context.CheckSubmissionResult(_api.QueueSubmit(_context.Queue, 1, &acquire, fence), "vkQueueSubmit(acquire)");
+            _context.RecordGraphicsSubmit(acquireStart, 0, 1, "compute-acquire");
             _pendingTimelineValue = 0;
             _pending = true;
         }
@@ -398,7 +415,10 @@ internal sealed unsafe class VulkanCommandLane : IDisposable
             return;
         }
         ulong fence = _fence;
+        _context.SubmissionJournal?.ReserveHostWait();
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
         _context.CheckSubmissionResult(_api.WaitForFences(_device, 1, &fence, VK_TRUE, ulong.MaxValue), "vkWaitForFences(compute)");
+        _context.RecordCompletedWait(start, "compute", "fence");
         _pending = false;
     }
 

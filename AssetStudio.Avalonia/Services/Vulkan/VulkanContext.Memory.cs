@@ -795,9 +795,9 @@ internal sealed unsafe partial class VulkanContext
         }
 
         uint effectiveUsage = deviceAddress ? usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : usage;
-        uint* distinctFamilies = stackalloc uint[8];
+        uint* distinctFamilies = stackalloc uint[concurrentFamilies.Length];
         int distinctCount = 0;
-        for (int i = 0; i < concurrentFamilies.Length && distinctCount < 8; i++)
+        for (int i = 0; i < concurrentFamilies.Length; i++)
         {
             uint family = concurrentFamilies[i];
             bool exists = false;

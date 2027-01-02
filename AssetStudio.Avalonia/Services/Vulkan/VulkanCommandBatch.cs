@@ -70,7 +70,7 @@ internal sealed unsafe class VulkanCommandBatch(VulkanContext context)
         }
     }
 
-    internal int SubmitReadback()
+    internal (int Slot, ulong Signal) SubmitReadback()
     {
         try
         {
@@ -88,7 +88,8 @@ internal sealed unsafe class VulkanCommandBatch(VulkanContext context)
     {
         context.AbandonPrePassTransferCommandBuffer();
         if (!IsOpen) return;
-        _ = context.Api.EndCommandBuffer(Command);
+        // Disposal releases the pool after the device is idle. An abandoned
+        // recording can still be inside a render pass and must not be ended.
         Close();
     }
 

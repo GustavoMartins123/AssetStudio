@@ -13,7 +13,8 @@ internal enum DeferredDestroyKind : byte
     Sampler,
     GraphicsPipeline,
     ComputePipeline,
-    Framebuffer
+    Framebuffer,
+    DescriptorSet
 }
 
 internal readonly struct DeferredDestroyEntry
@@ -21,7 +22,9 @@ internal readonly struct DeferredDestroyEntry
     internal long QueuedAt { get; init; }
     public DeferredDestroyKind Kind { get; init; }
     public ulong LastUsedBatchSeq { get; init; }
+    public ulong LastTransferValue { get; init; }
     public ulong Handle { get; init; }
+    public ulong DescriptorPool { get; init; }
     public VulkanMemoryAllocation Allocation { get; init; }
     public VkTextureResource? Texture { get; init; }
     public VkGraphicsPipelineResource? GraphicsPipeline { get; init; }
@@ -34,7 +37,7 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
     internal int Pending => _deferredDestroys.Count;
     internal long PendingBytes => (long)Math.Min(_pendingBytes, (ulong)long.MaxValue);
     private readonly List<DeferredDestroyEntry> _deferredDestroys = new();
-    private readonly List<ulong> _waitSequenceScratch = new(VulkanContext.CommandRingSlots);
+    private readonly List<ulong> _waitSequenceScratch = new(context.CommandSlotCount);
     private ulong _pendingBytes;
     internal long PeakBytes { get; private set; }
     internal int PeakCount { get; private set; }
@@ -53,8 +56,10 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
             return;
         }
         _waitSequenceScratch.Clear();
+        ulong lastTransfer = 0;
         for (int i = 0; i < _deferredDestroys.Count; i++)
         {
+            lastTransfer = Math.Max(lastTransfer, _deferredDestroys[i].LastTransferValue);
             ulong seq = _deferredDestroys[i].LastUsedBatchSeq;
             if (seq == 0 || (batch.IsOpen && seq == batch.Sequence) || _waitSequenceScratch.Contains(seq))
             {
@@ -69,14 +74,16 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
         {
             context.WaitForBatchSequence(_waitSequenceScratch[i]);
         }
+        context.WaitForRetiredTransfer(lastTransfer);
         _waitSequenceScratch.Clear();
     }
 
-    internal void RetireBuffer(ulong buffer, VulkanMemoryAllocation allocation, ulong lastUse) =>
+    internal void RetireBuffer(ulong buffer, VulkanMemoryAllocation allocation, ulong lastUse, ulong transfer = 0) =>
         Enqueue(new DeferredDestroyEntry
         {
             Kind = DeferredDestroyKind.Buffer,
             LastUsedBatchSeq = lastUse,
+            LastTransferValue = transfer,
             Handle = buffer,
             Allocation = allocation
         });
@@ -84,8 +91,10 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
     internal void Enqueue(DeferredDestroyEntry entry)
     {
         Enqueued++;
-        bool inUse = (batch.IsOpen && entry.LastUsedBatchSeq == batch.Sequence)
-            || context.IsTimelineSequenceInFlight(entry.LastUsedBatchSeq);
+        bool inUse = entry.LastTransferValue != 0 || (batch.IsOpen && entry.LastUsedBatchSeq == batch.Sequence)
+            || (entry.Kind == DeferredDestroyKind.DescriptorSet
+                ? context.IsBatchSeqInFlight(entry.LastUsedBatchSeq)
+                : context.IsTimelineSequenceInFlight(entry.LastUsedBatchSeq));
         if (!inUse)
         {
             ExecuteDeferredDestroy(in entry);
@@ -105,11 +114,13 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
             return;
         }
         ulong completedSeq = forceAll ? ulong.MaxValue : context.CompletedGraphicsSequence;
+        ulong? completedTransfer = null;
         int write = 0;
         for (int i = 0; i < _deferredDestroys.Count; i++)
         {
             var entry = _deferredDestroys[i];
             bool inUse = !forceAll && (
+                (entry.LastTransferValue != 0 && entry.LastTransferValue > (completedTransfer ??= context.CompletedTransferValue)) ||
                 (batch.IsOpen && entry.LastUsedBatchSeq == batch.Sequence) ||
                 (entry.LastUsedBatchSeq > completedSeq && context.IsBatchSeqInFlight(entry.LastUsedBatchSeq)));
             if (inUse)
@@ -161,6 +172,9 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
                 break;
             case DeferredDestroyKind.Framebuffer:
                 if (entry.Handle != 0) context.Api.DestroyFramebuffer(context.Device, entry.Handle, null);
+                break;
+            case DeferredDestroyKind.DescriptorSet:
+                context.FreeDescriptorSet(entry.DescriptorPool, entry.Handle);
                 break;
         }
     }

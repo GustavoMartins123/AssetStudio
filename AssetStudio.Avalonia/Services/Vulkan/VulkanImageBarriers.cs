@@ -6,6 +6,7 @@ namespace AssetStudio.Avalonia.Services.Vulkan;
 internal sealed unsafe class VulkanImageBarriers(DeviceDispatch dev)
 {
     internal long Calls { get; private set; }
+    internal long Images { get; private set; }
     private VkImageMemoryBarrier[] _scratchImageBarriers = new VkImageMemoryBarrier[32];
     private VkImageMemoryBarrier2[] _scratchImageBarriers2 = new VkImageMemoryBarrier2[32];
 
@@ -15,9 +16,10 @@ internal sealed unsafe class VulkanImageBarriers(DeviceDispatch dev)
         uint newLayout,
         ref int barrierCount,
         ref uint unionSrcStage,
-        ref uint unionDstStage)
+        ref uint unionDstStage,
+        bool synchronizeAccess = false)
     {
-        if (tex.CurrentLayout == newLayout)
+        if (!synchronizeAccess && tex.CurrentLayout == newLayout)
         {
             return;
         }
@@ -59,6 +61,7 @@ internal sealed unsafe class VulkanImageBarriers(DeviceDispatch dev)
             dev.CmdPipelineBarrier(cmd, unionSrcStage, unionDstStage, 0, 0, null, 0, null, (uint)barrierCount, pBarriers);
         }
         Calls++;
+        Images += barrierCount;
     }
 
     internal void Append2(
@@ -67,9 +70,10 @@ internal sealed unsafe class VulkanImageBarriers(DeviceDispatch dev)
         uint newLayout,
         ref int barrierCount,
         ulong? dstStageOverride = null,
-        ulong? dstAccessOverride = null)
+        ulong? dstAccessOverride = null,
+        bool synchronizeAccess = false)
     {
-        if (tex.CurrentLayout == newLayout)
+        if (!synchronizeAccess && tex.CurrentLayout == newLayout)
         {
             return;
         }
@@ -159,5 +163,6 @@ internal sealed unsafe class VulkanImageBarriers(DeviceDispatch dev)
             dev.CmdPipelineBarrier2(cmd, &depInfo);
         }
         Calls++;
+        Images += barrierCount;
     }
 }

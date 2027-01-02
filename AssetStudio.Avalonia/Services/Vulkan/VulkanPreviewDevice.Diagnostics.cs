@@ -183,10 +183,6 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             staging += slot.Staging.Capacity;
             readbackSlack += Math.Max(0L, slot.Staging.BackingCapacity - slot.Staging.Capacity);
-            if (slot.TemporaryTextures != null)
-            {
-                foreach (var texture in slot.TemporaryTextures) AccumulateTexture(texture);
-            }
         }
 
         long pipelineCacheBytes = _context.QueryPipelineCacheSizeBytes();

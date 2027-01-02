@@ -294,29 +294,17 @@ internal sealed unsafe class VulkanRenderTargetCache(VulkanContext context, Vulk
         {
             srcStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
             dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-            if (!key.ClearColorOnLoad)
-            {
-                srcAccess |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-                dstAccess |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-            }
-            else
-            {
-                dstAccess |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-            }
+            // LOAD and CLEAR variants share framebuffers and pipelines. Keep their
+            // subpass dependencies identical and order all attachment writes.
+            srcAccess |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            dstAccess |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         }
         if (hasDepth)
         {
             srcStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
             dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-            if (!key.ClearDepthOnLoad || (key.DepthFormat is VK_FORMAT_D24_UNORM_S8_UINT or VK_FORMAT_D32_SFLOAT_S8_UINT && !key.ClearStencilOnLoad))
-            {
-                srcAccess |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-                dstAccess |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            }
-            else
-            {
-                dstAccess |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            }
+            srcAccess |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            dstAccess |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         }
 
         bool emitDependency = srcAccess != 0u;

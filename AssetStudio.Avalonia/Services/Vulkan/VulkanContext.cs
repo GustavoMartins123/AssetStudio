@@ -16,6 +16,7 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     internal const string ForceSoftwareEnvVar = "ASSETSTUDIO_VULKAN_SOFTWARE";
 
     internal const int CommandRingSlots = 3;
+    internal int CommandSlotCount => _commandBuffers.Length;
 
     private readonly object _sync = new();
     private readonly VulkanDescriptorPools _pools;
@@ -36,8 +37,8 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     private readonly nint[] _transferCommandBuffers;
     private readonly ulong _asyncComputeCommandPool;
     private readonly ulong[] _submitFences;
-    private readonly bool[] _slotInFlight = new bool[CommandRingSlots];
-    private readonly ulong[] _slotBatchSeq = new ulong[CommandRingSlots];
+    private readonly bool[] _slotInFlight;
+    private readonly ulong[] _slotBatchSeq;
     private int _activeCommandSlot;
     private bool _submissionFailed;
     private bool _idleForDisposal;
@@ -129,7 +130,7 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     internal bool SupportsMemoryBudget => Capabilities.SupportsMemoryBudget;
     internal int DescriptorPoolCount => _pools.PoolCount;
     internal int TrimIdleDescriptorPools() => _pools.TrimIdlePools(slot => _slotInFlight[slot]);
-    internal bool IsSlotInFlight(int slot) => (uint)slot < CommandRingSlots && _slotInFlight[slot];
+    internal bool IsSlotInFlight(int slot) => (uint)slot < (uint)CommandSlotCount && _slotInFlight[slot];
     internal int ActiveCommandSlot => _activeCommandSlot;
     internal VulkanMemoryAllocator MemoryAllocator => _memoryAllocator;
     internal InstanceDispatch InstanceApi => _inst;
@@ -138,7 +139,16 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     internal VulkanZeroCopyCapabilities ZeroCopyCapabilities { get; }
     internal long SubmissionCount => _submissionCount;
     internal long GpuWaitCount => _gpuWaitCount;
-    internal void ResetCounters() { _submissionCount = 0; _gpuWaitCount = 0; }
+    internal void ResetCounters()
+    {
+        _submissionCount = 0;
+        _gpuWaitCount = 0;
+        WaitTicks = 0;
+        ImmediateSubmitCompletions = 0;
+        SubmitProbes = 0;
+        SubmitProbeTicks = 0;
+        SubmitSpinCompletions = 0;
+    }
 
     internal VulkanContext(
         nint instance,
@@ -187,11 +197,22 @@ internal sealed unsafe partial class VulkanContext : IDisposable
         _transferQueue = transferQueue;
         _transferQueueFamilyIndex = transferQueue != 0 ? transferQueueFamilyIndex : queueFamilyIndex;
         _commandPool = commandPool;
+        if (commandBuffers.Length == 0 || submitFences.Length != commandBuffers.Length ||
+            slotCommandPools != null && slotCommandPools.Length != commandBuffers.Length ||
+            slotCommandBuffers != null && slotCommandBuffers.Length != commandBuffers.Length ||
+            transferCommandPools != null && transferCommandPools.Length != commandBuffers.Length ||
+            transferCommandBuffers != null && transferCommandBuffers.Length != commandBuffers.Length)
+            throw new ArgumentException("Command and synchronization slot counts must agree.", nameof(commandBuffers));
         _commandBuffers = commandBuffers;
-        _slotCommandPools = slotCommandPools ?? new ulong[CommandRingSlots];
-        _slotCommandBuffers = slotCommandBuffers ?? new nint[CommandRingSlots];
-        _transferCommandPools = transferCommandPools ?? new ulong[CommandRingSlots];
-        _transferCommandBuffers = transferCommandBuffers ?? new nint[CommandRingSlots];
+        _slotInFlight = new bool[CommandSlotCount];
+        _slotBatchSeq = new ulong[CommandSlotCount];
+        _slotTimelineValue = new ulong[CommandSlotCount];
+        _slotCoveredWaitSeq = new ulong[CommandSlotCount];
+        _transferSlotTimelineValue = new ulong[CommandSlotCount];
+        _slotCommandPools = slotCommandPools ?? new ulong[CommandSlotCount];
+        _slotCommandBuffers = slotCommandBuffers ?? new nint[CommandSlotCount];
+        _transferCommandPools = transferCommandPools ?? new ulong[CommandSlotCount];
+        _transferCommandBuffers = transferCommandBuffers ?? new nint[CommandSlotCount];
         _asyncComputeCommandPool = asyncComputeCommandPool;
         _submitFences = submitFences;
         _pipelineCache = pipelineCache;
@@ -216,7 +237,7 @@ internal sealed unsafe partial class VulkanContext : IDisposable
             heapBudgetProvider: GetHeapBudget,
             supportsMemoryPriority: capabilities.SupportsMemoryPriority,
             supportsBufferDeviceAddress: capabilities.SupportsBufferDeviceAddress);
-        _pools = new VulkanDescriptorPools(device, dev);
+        _pools = new VulkanDescriptorPools(device, dev, CommandSlotCount);
         EnableTimelineSync();
     }
 

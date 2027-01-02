@@ -513,6 +513,8 @@ internal sealed unsafe partial class VulkanMemoryAllocator : IDisposable
     private readonly Dictionary<ulong, (ulong Size, uint MemoryTypeIndex)> _externalAllocations = new();
     private readonly long[] _allocatedBytesByHeap = new long[16];
     private long _totalAllocatedBytes;
+    private long _nativeMemoryAllocations;
+    internal long NativeMemoryAllocations => Interlocked.Read(ref _nativeMemoryAllocations);
     private long _liveVkAllocationCount;
     private int _activeNativeOperations;
     private bool _inRecovery;
@@ -1590,6 +1592,7 @@ internal sealed unsafe partial class VulkanMemoryAllocator : IDisposable
 
     private void AddTrackedBytes(ulong delta, uint memoryTypeIndex)
     {
+        Interlocked.Increment(ref _nativeMemoryAllocations);
         long signedDelta = (long)Math.Min(delta, (ulong)long.MaxValue);
         Interlocked.Add(ref _totalAllocatedBytes, signedDelta);
         if (TryGetHeapIndex(memoryTypeIndex, out uint heapIndex))

@@ -501,7 +501,8 @@ public sealed class VulkanAllocatorAdmissionTests
                 heapBudgetProvider: index => new(index, _properties.MemoryHeaps[0].Size, 0, Budget, true, true, true));
 
         internal VulkanContext NewContext() =>
-            new(0, null!, 0, GCHandle.ToIntPtr(_owner), _api, 0, 0, 0, [], [], 0, 0, 0, 0, [], _properties,
+            new(0, null!, 0, GCHandle.ToIntPtr(_owner), _api, 0, 0, 0,
+                new nint[VulkanContext.CommandRingSlots], new ulong[VulkanContext.CommandRingSlots], 0, 0, 0, 0, [], _properties,
                 default, VulkanZeroCopyCapabilities.Unsupported("No presentation in the allocator test"));
 
         private static MemoryDriver Owner(nint device) => (MemoryDriver)GCHandle.FromIntPtr(device).Target!;

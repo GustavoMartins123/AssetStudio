@@ -19,13 +19,20 @@ internal readonly record struct VulkanContextOptions(
     bool DisableZeroCopyPresentation = false,
     long? PreferredAdapterLuid = null,
     string? PipelineCacheDirectory = null,
-    IShaderArtifactShareHub? ArtifactShareHub = null);
+    IShaderArtifactShareHub? ArtifactShareHub = null)
+{
+    internal int? FrameContexts { get; init; }
+    internal bool AsyncCulling { get; init; }
+    internal bool UseClassicRenderPasses { get; init; }
+}
 
 /// <summary>Selects the adapter, negotiates Vulkan 1.4 down to 1.1, enables verified features/queues, and transfers handles to the context.</summary>
 internal static unsafe class VulkanDeviceFactory
 {
     internal static VulkanContext Create(VulkanContextOptions options)
     {
+        int slotCount = options.FrameContexts ?? VulkanContext.CommandRingSlots;
+        if (slotCount <= 0) throw new ArgumentOutOfRangeException(nameof(options.FrameContexts));
         bool preferSoftware = options.ForceSoftware ?? IsEnvEnabled(VulkanContext.ForceSoftwareEnvVar);
 
         if (!TryLoadLoader(out var getInstanceProcAddr, out string? loadError))
@@ -105,12 +112,12 @@ internal static unsafe class VulkanDeviceFactory
         nint device = 0;
         DeviceDispatch? dev = null;
         ulong commandPool = 0;
-        var slotCommandPools = new ulong[VulkanContext.CommandRingSlots];
-        var slotCommandBuffers = new nint[VulkanContext.CommandRingSlots];
-        var transferCommandPools = new ulong[VulkanContext.CommandRingSlots];
-        var transferCommandBuffers = new nint[VulkanContext.CommandRingSlots];
+        var slotCommandPools = new ulong[slotCount];
+        var slotCommandBuffers = new nint[slotCount];
+        var transferCommandPools = new ulong[slotCount];
+        var transferCommandBuffers = new nint[slotCount];
         ulong asyncComputeCommandPool = 0;
-        var submitFences = new ulong[VulkanContext.CommandRingSlots];
+        var submitFences = new ulong[slotCount];
         ulong pipelineCache = 0;
         PersistentShaderDiskCache? pipelineDiskCache = null;
         IShaderArtifactShareHub? pipelineDiskHub = null;
@@ -1032,15 +1039,15 @@ internal static unsafe class VulkanDeviceFactory
                 SType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
                 CommandPool = commandPool,
                 Level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                CommandBufferCount = VulkanContext.CommandRingSlots
+                CommandBufferCount = (uint)slotCount
             };
-            var commandBuffers = new nint[VulkanContext.CommandRingSlots];
+            var commandBuffers = new nint[slotCount];
             fixed (nint* pCmds = commandBuffers)
             {
                 CheckResult(dev.AllocateCommandBuffers(device, &cmdAllocInfo, pCmds), "vkAllocateCommandBuffers");
             }
 
-            for (int i = 0; i < VulkanContext.CommandRingSlots; i++)
+            for (int i = 0; i < slotCount; i++)
             {
                 var slotPoolInfo = new VkCommandPoolCreateInfo
                 {
@@ -1100,7 +1107,7 @@ internal static unsafe class VulkanDeviceFactory
             {
                 SType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
             };
-            for (int i = 0; i < VulkanContext.CommandRingSlots; i++)
+            for (int i = 0; i < slotCount; i++)
             {
                 ulong f = 0;
                 CheckResult(dev.CreateFence(device, &fenceInfo, null, &f), "vkCreateFence");

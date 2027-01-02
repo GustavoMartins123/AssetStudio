@@ -22,7 +22,7 @@ internal sealed unsafe class VulkanAppendIndirectHelper
         public ulong BatchSequence;
     }
 
-    private readonly SlotIndirectPool[] _slots = new SlotIndirectPool[VulkanContext.CommandRingSlots];
+    private SlotIndirectPool[] _slots = Array.Empty<SlotIndirectPool>();
     private delegate* unmanaged<nint, ulong, ulong, uint, uint, void> _cmdDrawIndirect;
     private ulong _shaderModule;
     private ulong _setLayout;
@@ -237,6 +237,7 @@ internal sealed unsafe class VulkanAppendIndirectHelper
             return;
         }
         nint proc = GetDeviceProc(context.InstanceApi.GetDeviceProcAddr, context.Device, "vkCmdDrawIndirect");
+        if (proc != 0) _slots = new SlotIndirectPool[context.CommandSlotCount];
         _cmdDrawIndirect = (delegate* unmanaged<nint, ulong, ulong, uint, uint, void>)proc;
     }
 

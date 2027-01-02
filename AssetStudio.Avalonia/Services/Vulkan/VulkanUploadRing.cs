@@ -40,9 +40,9 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
 
     private const ulong DefaultUploadRingChunkBytes = 4UL * 1024UL * 1024UL;
     private const int IdleRewindsBeforeReclaim = 3;
-    private readonly SlotUploadRing[] _uploadRingsBySlot = CreateSlots();
-    private readonly int[] _consecutiveUndersizedHostRewinds = new int[VulkanContext.CommandRingSlots];
-    private readonly int[] _consecutiveUndersizedBarRewinds = new int[VulkanContext.CommandRingSlots];
+    private readonly SlotUploadRing[] _uploadRingsBySlot = CreateSlots(context.CommandSlotCount);
+    private readonly int[] _consecutiveUndersizedHostRewinds = new int[context.CommandSlotCount];
+    private readonly int[] _consecutiveUndersizedBarRewinds = new int[context.CommandSlotCount];
     private readonly HashSet<ulong> _chunkBuffers = new();
     private Action<ulong>? _onChunkBufferDestroyed;
     private Action<ulong>? _onChunkRewound;
@@ -51,6 +51,8 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
 
     internal long TotalAllocatedBytes => (long)Math.Min(_totalAllocatedBytes, (ulong)long.MaxValue);
     internal int ChunkCount => _chunkCount;
+    internal long AllocationCount { get; private set; }
+    internal long RequestedBytes { get; private set; }
 
     internal ulong GetSlotUsedBytes(int slot)
     {
@@ -89,9 +91,9 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
     internal void SetChunkRewoundCallback(Action<ulong>? callback) => _onChunkRewound = callback;
     internal bool IsUploadRingBuffer(ulong buffer) => buffer != 0UL && _chunkBuffers.Contains(buffer);
 
-    private static SlotUploadRing[] CreateSlots()
+    private static SlotUploadRing[] CreateSlots(int commandSlotCount)
     {
-        var slots = new SlotUploadRing[VulkanContext.CommandRingSlots];
+        var slots = new SlotUploadRing[commandSlotCount];
         for (int i = 0; i < slots.Length; i++) slots[i] = new SlotUploadRing();
         return slots;
     }
@@ -375,6 +377,14 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
 
     internal UploadRingSlice Allocate(ulong byteCount, ulong alignment, bool preferBarDynamic)
     {
+        var slice = AllocateCore(byteCount, alignment, preferBarDynamic);
+        AllocationCount++;
+        RequestedBytes += (long)byteCount;
+        return slice;
+    }
+
+    private UploadRingSlice AllocateCore(ulong byteCount, ulong alignment, bool preferBarDynamic)
+    {
         int slot = context.PrepareCommandSlot();
         var ring = _uploadRingsBySlot[slot];
         ulong reqSize = Math.Max(4UL, byteCount);
@@ -430,6 +440,7 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
 
         const uint ringUsage =
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
             VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
             VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
@@ -451,7 +462,9 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
                     domain,
                     out buf,
                     out alloc,
-                    priority: useBar ? 0.9f : 0.4f, speculative: attemptBytes > alignedReq);
+                    priority: useBar ? 0.9f : 0.4f,
+                    concurrentFamilies: [context.QueueFamilyIndex, context.AsyncComputeQueueFamilyIndex, context.TransferQueueFamilyIndex],
+                    speculative: attemptBytes > alignedReq);
                 chunkBytes = attemptBytes;
                 break;
             }

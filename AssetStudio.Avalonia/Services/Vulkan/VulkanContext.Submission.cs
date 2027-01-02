@@ -18,7 +18,7 @@ internal sealed unsafe partial class VulkanContext
             throw new InvalidOperationException("Vulkan submission failed. Recreate the device before recording more commands.");
     }
 
-    private void MarkSubmissionFailed(Exception error, string operation)
+    internal void MarkSubmissionFailed(Exception error, string operation)
     {
         if (!error.Data.Contains("Vulkan.Submission")) error.Data["Vulkan.Submission"] = operation;
         Interlocked.CompareExchange(ref _submissionFailure, error, null);
@@ -26,9 +26,9 @@ internal sealed unsafe partial class VulkanContext
     }
 
     private readonly List<ulong> _pendingBinaryWaits = new(8);
-    private readonly ulong[] _slotTimelineValue = new ulong[CommandRingSlots];
-    private readonly ulong[] _slotCoveredWaitSeq = new ulong[CommandRingSlots];
-    private readonly ulong[] _transferSlotTimelineValue = new ulong[CommandRingSlots];
+    private readonly ulong[] _slotTimelineValue;
+    private readonly ulong[] _slotCoveredWaitSeq;
+    private readonly ulong[] _transferSlotTimelineValue;
     private ulong _graphicsTimelineSemaphore;
     private ulong _transferTimelineSemaphore;
     private ulong _computeTimelineSemaphore;
@@ -40,6 +40,7 @@ internal sealed unsafe partial class VulkanContext
     private ulong _pendingComputeTimelineWaitValue;
     private ulong _pendingComputeWaitStageMask;
     private ulong _completedGraphicsBatchSeq;
+    private bool _notifyingSlotCompletion;
     private long _transferSubmissionCount;
     private bool _timelineSyncEnabled;
     private bool _prePassTransferOpen;
@@ -53,11 +54,96 @@ internal sealed unsafe partial class VulkanContext
     internal ulong ComputeTimelineSemaphore => _computeTimelineSemaphore;
     internal ulong CurrentGraphicsTimelineSubmitted => _graphicsTimelineSubmitted;
     internal long TransferSubmissionCount => _transferSubmissionCount;
+    internal long WaitTicks { get; private set; }
+    internal long ImmediateSubmitCompletions { get; private set; }
+    internal long SubmitProbeTicks { get; private set; }
+    internal long SubmitProbes { get; private set; }
+    internal long SubmitSpinCompletions { get; private set; }
+    internal long GraphicsQueueSubmitTicks { get; private set; }
+    internal long ComputeQueueSubmitTicks { get; private set; }
+    internal long TransferQueueSubmitTicks { get; private set; }
+    internal long GraphicsQueueSubmissions { get; private set; }
+    internal long ComputeQueueSubmissions { get; private set; }
+    internal long TransferQueueSubmissions { get; private set; }
+    internal long ComputeSemaphoreWaits { get; private set; }
+    internal long SynchronizationOnlySubmissions { get; private set; }
+
+    internal VulkanSubmissionJournal? SubmissionJournal { get; set; }
+
+    internal void RecordGraphicsSubmit(long start, uint commands, int waits, string reason,
+        ulong batch = 0, ulong signal = 0, ulong transfer = 0, ulong compute = 0)
+    {
+        long elapsed = Stopwatch.GetTimestamp() - start;
+        GraphicsQueueSubmitTicks += elapsed;
+        SubmissionJournal?.Complete("graphics", GraphicsQueueSubmissions + 1, reason, commands, waits,
+            elapsed, batch, signal, transfer: transfer, compute: compute);
+        GraphicsQueueSubmissions++;
+        GraphicsSemaphoreWaits += waits;
+        PrimaryCommandBuffers += commands;
+        if (commands == 0) SynchronizationOnlySubmissions++;
+    }
+
+    internal void RecordComputeSubmit(long start, int waits, ulong signal = 0, ulong graphics = 0)
+    {
+        if (signal != 0) _computeTimelineSubmitted = signal;
+        long elapsed = Stopwatch.GetTimestamp() - start;
+        ComputeQueueSubmitTicks += elapsed;
+        SubmissionJournal?.Complete("compute", ComputeQueueSubmissions + 1, "compute", 1, waits, elapsed,
+            signal: signal, graphics: graphics);
+        ComputeQueueSubmissions++;
+        ComputeSemaphoreWaits += waits;
+    }
+
+    internal long GraphicsSemaphoreWaits { get; private set; }
+    internal long PrimaryCommandBuffers { get; private set; }
+
+    internal void RecordCompletedWait(long start, string reason, string primitive,
+        ulong target = 0, string completion = "wait")
+    {
+        long elapsed = Stopwatch.GetTimestamp() - start;
+        SubmissionJournal?.RecordHostWait(reason, primitive, target, completion, elapsed);
+        WaitTicks += elapsed;
+        _gpuWaitCount++;
+        if (ActiveProfiler is { } profiler)
+            profiler.WaitMilliseconds += elapsed * (1000.0 / Stopwatch.Frequency);
+    }
     internal bool HasPendingPrePassTransfers => _prePassTransferOpen || _pendingInlinePrePassCmd != 0;
+
+    internal ulong RecordingTransferValue =>
+        _prePassTransferOpen && HasDedicatedTransferQueue && UsesTimelineSync && _transferTimelineSemaphore != 0
+            ? checked(_transferTimelineSubmitted + 1)
+            : throw new InvalidOperationException("No dedicated timeline transfer is recording.");
+
+    internal void SubmitTransferForRetirement(ulong value)
+    {
+        if (value > _transferTimelineSubmitted)
+            FlushPrePassTransfersBeforeGraphics();
+        if (value > _transferTimelineSubmitted)
+            throw new InvalidOperationException("The transfer was not submitted.");
+    }
+
+    internal ulong CompletedTransferValue
+    {
+        get
+        {
+            ulong completed = 0;
+            CheckSubmissionResult(_dev.GetSemaphoreCounterValue(_device, _transferTimelineSemaphore, &completed),
+                "vkGetSemaphoreCounterValue(transfer-retirement)");
+            return completed;
+        }
+    }
+
+    internal void WaitForRetiredTransfer(ulong value)
+    {
+        if (value == 0) return;
+        if (value > _transferTimelineSubmitted || _transferTimelineSemaphore == 0)
+            throw new InvalidOperationException("Cannot wait for an unsubmitted transfer.");
+        WaitForTimelineSemaphoreValue(_transferTimelineSemaphore, value, "vkWaitSemaphores(transfer-retirement)", "transfer-retirement");
+    }
 
     internal bool IsTransferSlotInUse(int slot)
     {
-        if ((uint)slot >= CommandRingSlots)
+        if ((uint)slot >= (uint)CommandSlotCount)
         {
             return false;
         }
@@ -83,10 +169,6 @@ internal sealed unsafe partial class VulkanContext
         if (current >= transferVal)
         {
             _transferSlotTimelineValue[slot] = 0UL;
-            if (_pendingTransferTimelineWaitValue <= current)
-            {
-                _pendingTransferTimelineWaitValue = 0UL;
-            }
             return false;
         }
         return true;
@@ -229,7 +311,15 @@ internal sealed unsafe partial class VulkanContext
         }
     }
 
-    internal ulong AllocateComputeTimelineSignalValue() => ++_computeTimelineSubmitted;
+    internal ulong NextComputeTimelineSignalValue => checked(_computeTimelineSubmitted + 1);
+
+    internal void CoverPendingComputeConsumers(ulong signal)
+    {
+        // After host retirement no per-resource consumer can widen this wait.
+        // A submitted wait has already been removed from the pending batch.
+        if (signal != 0 && _pendingComputeTimelineWaitValue == signal)
+            _pendingComputeWaitStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    }
 
     internal void QueueGraphicsWaitOnComputeTimeline(ulong computeTimelineValue, ulong waitStageMask)
     {
@@ -255,16 +345,8 @@ internal sealed unsafe partial class VulkanContext
         ulong current = 0;
         int res = _dev.GetSemaphoreCounterValue(_device, _computeTimelineSemaphore, &current);
         CheckSubmissionResult(res, "vkGetSemaphoreCounterValue(compute)");
-        if (current >= targetValue)
-        {
-            if (_pendingComputeTimelineWaitValue <= current)
-            {
-                _pendingComputeTimelineWaitValue = 0;
-                _pendingComputeWaitStageMask = 0;
-            }
-            return true;
-        }
-        return false;
+        // A host observation cannot replace a semaphore memory dependency between queues.
+        return current >= targetValue;
     }
 
     internal void WaitForComputeTimelineValue(ulong targetValue)
@@ -286,20 +368,11 @@ internal sealed unsafe partial class VulkanContext
             PSemaphores = &sem,
             PValues = &val
         };
-        var profiler = ActiveProfiler;
-        long start = profiler != null ? Stopwatch.GetTimestamp() : 0;
+        SubmissionJournal?.ReserveHostWait();
+        long start = Stopwatch.GetTimestamp();
         int res = _dev.WaitSemaphores(_device, &waitInfo, ulong.MaxValue);
-        if (profiler != null)
-        {
-            profiler.WaitMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-        }
         CheckSubmissionResult(res, "vkWaitSemaphores(compute)");
-        _gpuWaitCount++;
-        if (_pendingComputeTimelineWaitValue <= targetValue)
-        {
-            _pendingComputeTimelineWaitValue = 0;
-            _pendingComputeWaitStageMask = 0;
-        }
+        RecordCompletedWait(start, "compute", "timeline", targetValue);
     }
 
     internal nint BeginPrePassTransferCommandBuffer()
@@ -316,7 +389,7 @@ internal sealed unsafe partial class VulkanContext
             ulong prevTransferVal = _transferSlotTimelineValue[slot];
             if (prevTransferVal != 0)
             {
-                WaitForTimelineSemaphoreValue(_transferTimelineSemaphore, prevTransferVal, "vkWaitSemaphores(transfer)");
+                WaitForTimelineSemaphoreValue(_transferTimelineSemaphore, prevTransferVal, "vkWaitSemaphores(transfer)", "transfer-slot");
                 _transferSlotTimelineValue[slot] = 0;
             }
         }
@@ -356,7 +429,7 @@ internal sealed unsafe partial class VulkanContext
 
         if (HasDedicatedTransferQueue && UsesTimelineSync && _transferTimelineSemaphore != 0)
         {
-            ulong signalVal = ++_transferTimelineSubmitted;
+            ulong signalVal = checked(_transferTimelineSubmitted + 1);
             var cmdInfo = new VkCommandBufferSubmitInfo
             {
                 SType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
@@ -367,7 +440,8 @@ internal sealed unsafe partial class VulkanContext
                 SType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                 Semaphore = _transferTimelineSemaphore,
                 Value = signalVal,
-                StageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+                // The release of queue-family ownership must finish before the signal.
+                StageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
             };
             var submit2 = new VkSubmitInfo2
             {
@@ -381,7 +455,14 @@ internal sealed unsafe partial class VulkanContext
             {
                 _idleForDisposal = false;
             }
+            SubmissionJournal?.Reserve();
+            long submitStart = Stopwatch.GetTimestamp();
             CheckSubmissionResult(_dev.QueueSubmit2(_transferQueue, 1, &submit2, 0UL), "vkQueueSubmit2(transfer)");
+            _transferTimelineSubmitted = signalVal;
+            long elapsed = Stopwatch.GetTimestamp() - submitStart;
+            TransferQueueSubmitTicks += elapsed;
+            SubmissionJournal?.Complete("transfer", TransferQueueSubmissions + 1, "upload", 1, 0, elapsed, signal: signalVal);
+            TransferQueueSubmissions++;
             _transferSubmissionCount++;
             _transferSlotTimelineValue[slot] = signalVal;
             _pendingTransferTimelineWaitValue = signalVal;
@@ -417,44 +498,31 @@ internal sealed unsafe partial class VulkanContext
         {
             nint inlineCmd = _pendingInlinePrePassCmd;
             _pendingInlinePrePassCmd = 0;
-            SubmitAndWaitStandaloneCommandBuffer(inlineCmd, "transfer-destroy");
+            SubmitAndWaitStandaloneCommandBuffer(inlineCmd);
         }
 
-        ulong pendingVal = _pendingTransferTimelineWaitValue;
-        if (pendingVal != 0 && _transferTimelineSemaphore != 0 && UsesTimelineSync)
-        {
-            WaitForTimelineSemaphoreValue(_transferTimelineSemaphore, pendingVal, "vkWaitSemaphores(transfer-destroy)");
-            if (_pendingTransferTimelineWaitValue <= pendingVal)
-            {
-                _pendingTransferTimelineWaitValue = 0;
-            }
-            for (int i = 0; i < _transferSlotTimelineValue.Length; i++)
-            {
-                if (_transferSlotTimelineValue[i] <= pendingVal)
-                {
-                    _transferSlotTimelineValue[i] = 0;
-                }
-            }
-            return;
-        }
-
-        if (HasDedicatedTransferQueue && _transferQueue != 0 && _dev.QueueWaitIdle != null)
-        {
-            CheckSubmissionResult(_dev.QueueWaitIdle(_transferQueue), "vkQueueWaitIdle(transfer-destroy)");
-            _pendingTransferTimelineWaitValue = 0;
-            Array.Clear(_transferSlotTimelineValue);
-        }
+        // Retiring staging on the host cannot consume the GPU memory dependency.
+        // Every dedicated transfer is registered in its slot after a successful submit.
+        ulong lastOutstanding = 0;
+        foreach (ulong value in _transferSlotTimelineValue)
+            lastOutstanding = Math.Max(lastOutstanding, value);
+        if (lastOutstanding == 0) return;
+        if (!UsesTimelineSync || _transferTimelineSemaphore == 0)
+            throw new InvalidOperationException("An outstanding transfer has no timeline semaphore.");
+        WaitForTimelineSemaphoreValue(_transferTimelineSemaphore, lastOutstanding, "vkWaitSemaphores(transfer-destroy)", "transfer-destroy");
+        Array.Clear(_transferSlotTimelineValue);
     }
 
-    private void SubmitAndWaitStandaloneCommandBuffer(nint cmd, string label)
+    private void SubmitAndWaitStandaloneCommandBuffer(nint cmd)
     {
+        const string label = "transfer-destroy";
         lock (_sync)
         {
             _idleForDisposal = false;
         }
         if (UsesTimelineSync)
         {
-            ulong signalVal = ++_graphicsTimelineSubmitted;
+            ulong signalVal = checked(_graphicsTimelineSubmitted + 1);
             var cmdInfo = new VkCommandBufferSubmitInfo
             {
                 SType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
@@ -475,9 +543,13 @@ internal sealed unsafe partial class VulkanContext
                 SignalSemaphoreInfoCount = 1,
                 PSignalSemaphoreInfos = &signalInfo
             };
-            CheckSubmissionResult(_dev.QueueSubmit2(_queue, 1, &submit2, 0UL), $"vkQueueSubmit2({label})");
+            SubmissionJournal?.Reserve();
+            long submitStart = Stopwatch.GetTimestamp();
+            CheckSubmissionResult(_dev.QueueSubmit2(_queue, 1, &submit2, 0UL), "vkQueueSubmit2(transfer-destroy)");
+            _graphicsTimelineSubmitted = signalVal;
+            RecordGraphicsSubmit(submitStart, 1, 0, label, signal: signalVal);
             _transferSubmissionCount++;
-            WaitForTimelineSemaphoreValue(_graphicsTimelineSemaphore, signalVal, $"vkWaitSemaphores({label})");
+            WaitForTimelineSemaphoreValue(_graphicsTimelineSemaphore, signalVal, "vkWaitSemaphores(transfer-destroy)", label);
             return;
         }
 
@@ -486,7 +558,7 @@ internal sealed unsafe partial class VulkanContext
             SType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
         };
         ulong tempFence = 0;
-        CheckResult(_dev.CreateFence(_device, &fenceInfo, null, &tempFence), $"vkCreateFence({label})");
+        CheckResult(_dev.CreateFence(_device, &fenceInfo, null, &tempFence), "vkCreateFence(transfer-destroy)");
         try
         {
             nint localCmd = cmd;
@@ -496,18 +568,17 @@ internal sealed unsafe partial class VulkanContext
                 CommandBufferCount = 1,
                 PCommandBuffers = &localCmd
             };
-            CheckSubmissionResult(_dev.QueueSubmit(_queue, 1, &submit, tempFence), $"vkQueueSubmit({label})");
+            SubmissionJournal?.Reserve();
+            long submitStart = Stopwatch.GetTimestamp();
+            CheckSubmissionResult(_dev.QueueSubmit(_queue, 1, &submit, tempFence), "vkQueueSubmit(transfer-destroy)");
+            RecordGraphicsSubmit(submitStart, 1, 0, label);
             _transferSubmissionCount++;
 
-            var profiler = ActiveProfiler;
-            long start = profiler != null ? Stopwatch.GetTimestamp() : 0;
+            SubmissionJournal?.ReserveHostWait();
+            long start = Stopwatch.GetTimestamp();
             int waitRes = _dev.WaitForFences(_device, 1, &tempFence, VK_TRUE, ulong.MaxValue);
-            if (profiler != null)
-            {
-                profiler.WaitMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-            }
-            CheckSubmissionResult(waitRes, $"vkWaitForFences({label})");
-            _gpuWaitCount++;
+            CheckSubmissionResult(waitRes, "vkWaitForFences(transfer-destroy)");
+            RecordCompletedWait(start, label, "fence");
         }
         finally
         {
@@ -549,7 +620,7 @@ internal sealed unsafe partial class VulkanContext
         {
             return false;
         }
-        for (int i = 0; i < CommandRingSlots; i++)
+        for (int i = 0; i < CommandSlotCount; i++)
         {
             if (_slotInFlight[i] && _slotBatchSeq[i] == batchSeq)
             {
@@ -575,11 +646,11 @@ internal sealed unsafe partial class VulkanContext
                 return;
             }
         }
-        for (int i = 0; i < CommandRingSlots; i++)
+        for (int i = 0; i < CommandSlotCount; i++)
         {
             if (_slotInFlight[i] && _slotBatchSeq[i] == sequence)
             {
-                WaitSlotFenceIfInFlight(i);
+                WaitSlotFenceIfInFlight(i, "resource-reuse");
                 return;
             }
         }
@@ -613,7 +684,7 @@ internal sealed unsafe partial class VulkanContext
 
         int bestSlot = -1;
         ulong bestSeq = ulong.MaxValue;
-        for (int i = 0; i < CommandRingSlots; i++)
+        for (int i = 0; i < CommandSlotCount; i++)
         {
             if (!_slotInFlight[i])
             {
@@ -622,7 +693,7 @@ internal sealed unsafe partial class VulkanContext
             ulong slotSeq = _slotBatchSeq[i];
             if (slotSeq == sequence)
             {
-                WaitSlotFenceIfInFlight(i);
+                WaitSlotFenceIfInFlight(i, "covering-batch");
                 return;
             }
             if (slotSeq > sequence && slotSeq < bestSeq)
@@ -634,7 +705,7 @@ internal sealed unsafe partial class VulkanContext
 
         if (bestSlot >= 0)
         {
-            WaitSlotFenceIfInFlight(bestSlot);
+            WaitSlotFenceIfInFlight(bestSlot, "covering-batch");
             return;
         }
 
@@ -663,17 +734,17 @@ internal sealed unsafe partial class VulkanContext
 
         if (UsesTimelineSync && _graphicsTimelineSubmitted > _graphicsTimelineCompleted)
         {
-            WaitForTimelineSemaphoreValue(_graphicsTimelineSemaphore, _graphicsTimelineSubmitted, "vkWaitSemaphores(all)");
+            WaitForTimelineSemaphoreValue(_graphicsTimelineSemaphore, _graphicsTimelineSubmitted, "vkWaitSemaphores(all)", "drain-graphics");
             PollTimelineCompletions();
         }
-        for (int i = 0; i < CommandRingSlots; i++)
+        for (int i = 0; i < CommandSlotCount; i++)
         {
-            WaitSlotFenceIfInFlight(i);
+            WaitSlotFenceIfInFlight(i, "drain-graphics");
         }
 
         if (_transferTimelineSemaphore != 0 && _transferTimelineSubmitted > 0)
         {
-            WaitForTimelineSemaphoreValue(_transferTimelineSemaphore, _transferTimelineSubmitted, "vkWaitSemaphores(transfer-all)");
+            WaitForTimelineSemaphoreValue(_transferTimelineSemaphore, _transferTimelineSubmitted, "vkWaitSemaphores(transfer-all)", "drain-transfer");
             Array.Clear(_transferSlotTimelineValue);
         }
 
@@ -692,7 +763,10 @@ internal sealed unsafe partial class VulkanContext
     {
         if (_queue != 0 && _dev.QueueWaitIdle != null)
         {
+            SubmissionJournal?.ReserveHostWait();
+            long start = Stopwatch.GetTimestamp();
             CheckSubmissionResult(_dev.QueueWaitIdle(_queue), "vkQueueWaitIdle");
+            RecordCompletedWait(start, "unfenced-wait", "queue-idle");
             lock (_sync)
             {
                 _hasPendingUnfencedWait = false;
@@ -701,41 +775,60 @@ internal sealed unsafe partial class VulkanContext
         }
     }
 
-    private void WaitForTimelineSemaphoreValue(ulong semaphore, ulong targetValue, string operation)
+    private void WaitForTimelineSemaphoreValue(ulong semaphore, ulong targetValue, string operation,
+        string reason, bool synchronousSubmit = false)
     {
         if (targetValue == 0 || semaphore == 0)
         {
             return;
         }
+        var waitInfo = new VkSemaphoreWaitInfo
+        {
+            SType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            SemaphoreCount = 1,
+            PSemaphores = &semaphore,
+            PValues = &targetValue
+        };
         ulong current = 0;
-        int queryRes = _dev.GetSemaphoreCounterValue(_device, semaphore, &current);
-        CheckSubmissionResult(queryRes, "vkGetSemaphoreCounterValue");
+        SubmissionJournal?.ReserveHostWait();
+        long probeStart = synchronousSubmit ? Stopwatch.GetTimestamp() : 0;
+        CheckSubmissionResult(_dev.GetSemaphoreCounterValue(_device, semaphore, &current), "vkGetSemaphoreCounterValue");
+        if (synchronousSubmit)
+        {
+            if (current >= targetValue)
+            {
+                // The counter tells us that the wait can complete immediately. Still perform
+                // the host wait for the submitted work before exposing the readback memory.
+                CheckSubmissionResult(_dev.WaitSemaphores(_device, &waitInfo, ulong.MaxValue), operation);
+                _gpuWaitCount++;
+                ImmediateSubmitCompletions++;
+                SubmissionJournal?.RecordHostWait(reason, "timeline", targetValue, "immediate", Stopwatch.GetTimestamp() - probeStart);
+            }
+            SubmitProbeTicks += Stopwatch.GetTimestamp() - probeStart;
+            SubmitProbes++;
+        }
         if (semaphore == _graphicsTimelineSemaphore && current > _graphicsTimelineCompleted)
-        {
             _graphicsTimelineCompleted = current;
-        }
         if (current >= targetValue)
-        {
             return;
-        }
 
-        var profiler = ActiveProfiler;
-        long start = profiler != null ? Stopwatch.GetTimestamp() : 0;
+        long start = Stopwatch.GetTimestamp();
 
         // Brief user-mode adaptive pause poll on the mapped timeline counter before entering a kernel wait.
         var spin = new SpinWait();
         while (!spin.NextSpinWillYield)
         {
             spin.SpinOnce();
-            queryRes = _dev.GetSemaphoreCounterValue(_device, semaphore, &current);
-            CheckSubmissionResult(queryRes, "vkGetSemaphoreCounterValue");
+            CheckSubmissionResult(_dev.GetSemaphoreCounterValue(_device, semaphore, &current), "vkGetSemaphoreCounterValue");
             if (current >= targetValue)
             {
-                if (profiler != null)
+                if (synchronousSubmit)
                 {
-                    profiler.WaitMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                    // Complete the host wait even if the timeline advanced during polling.
+                    CheckSubmissionResult(_dev.WaitSemaphores(_device, &waitInfo, ulong.MaxValue), operation);
+                    SubmitSpinCompletions++;
                 }
-                _gpuWaitCount++;
+                RecordCompletedWait(start, reason, "timeline", targetValue, "spin");
                 if (semaphore == _graphicsTimelineSemaphore && current > _graphicsTimelineCompleted)
                 {
                     _graphicsTimelineCompleted = current;
@@ -744,33 +837,22 @@ internal sealed unsafe partial class VulkanContext
             }
         }
 
-        var waitInfo = new VkSemaphoreWaitInfo
-        {
-            SType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            SemaphoreCount = 1,
-            PSemaphores = &semaphore,
-            PValues = &targetValue
-        };
         int res = _dev.WaitSemaphores(_device, &waitInfo, ulong.MaxValue);
-        if (profiler != null)
-        {
-            profiler.WaitMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-        }
         CheckSubmissionResult(res, operation);
-        _gpuWaitCount++;
+        RecordCompletedWait(start, reason, "timeline", targetValue);
         if (semaphore == _graphicsTimelineSemaphore && targetValue > _graphicsTimelineCompleted)
         {
             _graphicsTimelineCompleted = targetValue;
         }
     }
 
-    private void WaitSlotFenceIfInFlight(int slot)
+    private void WaitSlotFenceIfInFlight(int slot, string reason)
     {
         if (!_slotInFlight[slot])
         {
             return;
         }
-        WaitForSubmitFence(slot);
+        WaitForSubmitFence(slot, reason);
     }
 
     private void CompleteSlot(int slot)
@@ -797,7 +879,17 @@ internal sealed unsafe partial class VulkanContext
             }
         }
         _pools.ResetTransientDescriptorPoolsForSlot(slot);
-        OnSlotCompleted?.Invoke(slot, completedSeq);
+        // The retirement callback queries CompletedGraphicsSequence. Recursing into another
+        // slot's callback would mutate the same upload and descriptor retirement lists.
+        _notifyingSlotCompletion = true;
+        try
+        {
+            OnSlotCompleted?.Invoke(slot, completedSeq);
+        }
+        finally
+        {
+            _notifyingSlotCompletion = false;
+        }
     }
 
     private void PollTimelineCompletions()
@@ -808,7 +900,7 @@ internal sealed unsafe partial class VulkanContext
         }
         bool anyTimelineInFlight = false;
         bool anyLegacyInFlight = false;
-        for (int i = 0; i < CommandRingSlots; i++)
+        for (int i = 0; i < CommandSlotCount; i++)
         {
             if (!_slotInFlight[i])
             {
@@ -839,7 +931,12 @@ internal sealed unsafe partial class VulkanContext
             }
         }
 
-        for (int i = 0; i < CommandRingSlots; i++)
+        RetireObservedSlots();
+    }
+
+    private void RetireObservedSlots()
+    {
+        for (int i = 0; i < CommandSlotCount; i++)
         {
             if (!_slotInFlight[i])
             {
@@ -869,26 +966,22 @@ internal sealed unsafe partial class VulkanContext
         }
     }
 
-    private void WaitForSubmitFence(int slot)
+    private void WaitForSubmitFence(int slot, string reason)
     {
         ulong targetVal = _slotTimelineValue[slot];
         if (UsesTimelineSync && targetVal != 0)
         {
-            WaitForTimelineSemaphoreValue(_graphicsTimelineSemaphore, targetVal, "vkWaitSemaphores(graphics)");
+            WaitForTimelineSemaphoreValue(_graphicsTimelineSemaphore, targetVal, "vkWaitSemaphores(graphics)", reason);
             CompleteSlot(slot);
             return;
         }
 
         ulong fence = _submitFences[slot];
-        var profiler = ActiveProfiler;
-        long start = profiler != null ? Stopwatch.GetTimestamp() : 0;
+        SubmissionJournal?.ReserveHostWait();
+        long start = Stopwatch.GetTimestamp();
         int result = _dev.WaitForFences(_device, 1, &fence, VK_TRUE, ulong.MaxValue);
-        if (profiler != null)
-        {
-            profiler.WaitMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-        }
         CheckSubmissionResult(result, "vkWaitForFences");
-        _gpuWaitCount++;
+        RecordCompletedWait(start, reason, "fence", _slotBatchSeq[slot]);
         CompleteSlot(slot);
     }
 
@@ -896,7 +989,7 @@ internal sealed unsafe partial class VulkanContext
     {
         // A draw can allocate descriptors before it begins the primary command buffer.
         // Retire the previous submission before touching any resource in this slot.
-        if (!CanBeginOneShot()) WaitForSubmitFence(_activeCommandSlot);
+        if (!CanBeginOneShot()) WaitForSubmitFence(_activeCommandSlot, "command-slot");
         return _activeCommandSlot;
     }
 
@@ -929,11 +1022,37 @@ internal sealed unsafe partial class VulkanContext
     internal void EndAndSubmitOneShot(ulong batchSeq = 0) =>
         EndAndSubmitOneShotWithSync(waitSemaphore: 0UL, waitStageMask: 0u, signalSemaphore: 0UL, waitForFence: true, batchSeq: batchSeq);
 
-    internal int EndAndSubmitOneShotAsync(ulong batchSeq)
+    internal (int Slot, ulong Signal) EndAndSubmitOneShotAsync(ulong batchSeq)
     {
         int slot = _activeCommandSlot;
         EndAndSubmitOneShotWithSync(waitSemaphore: 0UL, waitStageMask: 0u, signalSemaphore: 0UL, waitForFence: false, batchSeq: batchSeq);
-        return slot;
+        return (slot, _slotTimelineValue[slot]);
+    }
+
+    internal bool TryAcquireReadbackForHost(int slot, ulong batchSeq, ulong signal)
+    {
+        RequireHealthySubmission();
+        if (signal == 0)
+            return TryCompleteSubmit(slot, batchSeq);
+
+        // A later frame may already own the command slot. Acquire the original
+        // copy's signal without blocking the compositor on any subsequent work.
+        ulong semaphore = _graphicsTimelineSemaphore;
+        var info = new VkSemaphoreWaitInfo
+        {
+            SType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            SemaphoreCount = 1,
+            PSemaphores = &semaphore,
+            PValues = &signal
+        };
+        int result = _dev.WaitSemaphores(_device, &info, 0);
+        if (result == VK_TIMEOUT) return false;
+        CheckSubmissionResult(result, "vkWaitSemaphores(async readback)");
+        if (signal > _graphicsTimelineCompleted)
+            _graphicsTimelineCompleted = signal;
+        if (_slotInFlight[slot] && _slotBatchSeq[slot] == batchSeq)
+            RetireObservedSlots();
+        return true;
     }
 
     internal bool CanBeginOneShot()
@@ -966,12 +1085,13 @@ internal sealed unsafe partial class VulkanContext
 
     internal void PollCompletedSlots()
     {
+        if (_notifyingSlotCompletion) return;
         if (UsesTimelineSync)
         {
             PollTimelineCompletions();
             return;
         }
-        for (int i = 0; i < CommandRingSlots; i++)
+        for (int i = 0; i < CommandSlotCount; i++)
         {
             if (_slotInFlight[i])
             {
@@ -1011,6 +1131,7 @@ internal sealed unsafe partial class VulkanContext
             {
                 return;
             }
+            SubmissionJournal?.Reserve();
             drained = _pendingBinaryWaits.ToArray();
             _pendingBinaryWaits.Clear();
             drainedSeq = _unfencedWaitBatchSeq;
@@ -1019,7 +1140,7 @@ internal sealed unsafe partial class VulkanContext
 
         if (UsesTimelineSync)
         {
-            ulong signalVal = ++_graphicsTimelineSubmitted;
+            ulong signalVal = checked(_graphicsTimelineSubmitted + 1);
             var waitInfos = new VkSemaphoreSubmitInfo[drained.Length];
             for (int i = 0; i < drained.Length; i++)
             {
@@ -1048,12 +1169,15 @@ internal sealed unsafe partial class VulkanContext
                     SignalSemaphoreInfoCount = 1,
                     PSignalSemaphoreInfos = &signalInfo
                 };
+                long submitStart = Stopwatch.GetTimestamp();
                 CheckSubmissionResult(_dev.QueueSubmit2(_queue, 1, &submit2, 0UL), "vkQueueSubmit2(presentation-wait)");
+                _graphicsTimelineSubmitted = signalVal;
+                RecordGraphicsSubmit(submitStart, 0, drained.Length, "presentation-wait", batchSeq, signalVal);
             }
             _submissionCount++;
             if (waitForCompletion)
             {
-                WaitForTimelineSemaphoreValue(_graphicsTimelineSemaphore, signalVal, "vkWaitSemaphores(presentation-wait)");
+                WaitForTimelineSemaphoreValue(_graphicsTimelineSemaphore, signalVal, "vkWaitSemaphores(presentation-wait)", "presentation-wait");
                 lock (_sync)
                 {
                     if (_pendingBinaryWaits.Count == 0 && _unfencedWaitBatchSeq <= drainedSeq)
@@ -1086,19 +1210,17 @@ internal sealed unsafe partial class VulkanContext
                     PWaitSemaphores = pSems,
                     PWaitDstStageMask = pStages
                 };
+                long submitStart = Stopwatch.GetTimestamp();
                 CheckSubmissionResult(_dev.QueueSubmit(_queue, 1, &submit, tempFence), "vkQueueSubmit(presentation-wait)");
+                RecordGraphicsSubmit(submitStart, 0, drained.Length, "presentation-wait", batchSeq);
             }
             _submissionCount++;
 
-            var profiler = ActiveProfiler;
-            long start = profiler != null ? Stopwatch.GetTimestamp() : 0;
+            SubmissionJournal?.ReserveHostWait();
+            long start = Stopwatch.GetTimestamp();
             int waitRes = _dev.WaitForFences(_device, 1, &tempFence, VK_TRUE, ulong.MaxValue);
-            if (profiler != null)
-            {
-                profiler.WaitMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-            }
             CheckSubmissionResult(waitRes, "vkWaitForFences(presentation-wait)");
-            _gpuWaitCount++;
+            RecordCompletedWait(start, "presentation-wait", "fence");
 
             lock (_sync)
             {
@@ -1240,7 +1362,11 @@ internal sealed unsafe partial class VulkanContext
                 SignalSemaphoreCount = localSignalSem != 0 ? 1u : 0u,
                 PSignalSemaphores = localSignalSem != 0 ? &localSignalSem : null
             };
+            SubmissionJournal?.Reserve();
+            long submitStart = Stopwatch.GetTimestamp();
             CheckSubmissionResult(_dev.QueueSubmit(_queue, 1, &submit, fence), "vkQueueSubmit");
+            RecordGraphicsSubmit(submitStart, cmdCount, wi,
+                signalSemaphore != 0 ? "external-signal" : waitForFence ? "flush" : "offscreen", batchSeq);
         }
         _submissionCount++;
 
@@ -1249,11 +1375,11 @@ internal sealed unsafe partial class VulkanContext
         _slotInFlight[slot] = true;
         if (waitForFence)
         {
-            WaitForSubmitFence(slot);
+            WaitForSubmitFence(slot, SubmissionJournal?.SynchronousReason ?? "flush");
         }
         else
         {
-            _activeCommandSlot = (slot + 1) % CommandRingSlots;
+            _activeCommandSlot = (slot + 1) % CommandSlotCount;
         }
     }
 
@@ -1270,11 +1396,8 @@ internal sealed unsafe partial class VulkanContext
         ulong batchSeq)
     {
         ulong pendingTransferWait = _pendingTransferTimelineWaitValue;
-        _pendingTransferTimelineWaitValue = 0;
         ulong pendingComputeWait = _pendingComputeTimelineWaitValue;
         ulong pendingComputeStage = _pendingComputeWaitStageMask;
-        _pendingComputeTimelineWaitValue = 0;
-        _pendingComputeWaitStageMask = 0;
 
         int waitCount = (queuedBinaryWaits?.Length ?? 0)
             + (localWaitSem != 0 ? 1 : 0)
@@ -1347,7 +1470,7 @@ internal sealed unsafe partial class VulkanContext
             CommandBuffer = cmd
         };
 
-        ulong signalVal = ++_graphicsTimelineSubmitted;
+        ulong signalVal = checked(_graphicsTimelineSubmitted + 1);
         VkSemaphoreSubmitInfo* signalInfos = stackalloc VkSemaphoreSubmitInfo[2];
         uint signalCount = 0;
         signalInfos[signalCount++] = new VkSemaphoreSubmitInfo
@@ -1380,7 +1503,16 @@ internal sealed unsafe partial class VulkanContext
                 SignalSemaphoreInfoCount = signalCount,
                 PSignalSemaphoreInfos = signalInfos
             };
+            SubmissionJournal?.Reserve();
+            long submitStart = Stopwatch.GetTimestamp();
             CheckSubmissionResult(_dev.QueueSubmit2(_queue, 1, &submit2, 0UL), "vkQueueSubmit2");
+            _graphicsTimelineSubmitted = signalVal;
+            _pendingTransferTimelineWaitValue = 0;
+            _pendingComputeTimelineWaitValue = 0;
+            _pendingComputeWaitStageMask = 0;
+            RecordGraphicsSubmit(submitStart, cmdCount, wi,
+                signalSemaphore != 0 ? "external-signal" : waitForFence ? "flush" : "offscreen", batchSeq,
+                signalVal, pendingTransferWait, pendingComputeWait);
         }
         _submissionCount++;
 
@@ -1390,11 +1522,13 @@ internal sealed unsafe partial class VulkanContext
         _slotInFlight[slot] = true;
         if (waitForFence)
         {
-            WaitForSubmitFence(slot);
+            WaitForTimelineSemaphoreValue(_graphicsTimelineSemaphore, signalVal,
+                "vkWaitSemaphores(graphics)", SubmissionJournal?.SynchronousReason ?? "flush", synchronousSubmit: true);
+            CompleteSlot(slot);
         }
         else
         {
-            _activeCommandSlot = (slot + 1) % CommandRingSlots;
+            _activeCommandSlot = (slot + 1) % CommandSlotCount;
         }
     }
 

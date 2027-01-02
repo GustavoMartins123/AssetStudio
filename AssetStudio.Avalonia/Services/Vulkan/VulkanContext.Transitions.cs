@@ -5,6 +5,10 @@ namespace AssetStudio.Avalonia.Services.Vulkan;
 
 internal sealed unsafe partial class VulkanContext
 {
+    internal long ImageBarriers { get; private set; }
+    internal long BufferBarriers { get; private set; }
+    internal long MemoryBarriers { get; private set; }
+
     internal bool UsesSynchronization2 =>
         Capabilities.SupportsSynchronization2 && _dev.CmdPipelineBarrier2 != null;
 
@@ -19,12 +23,15 @@ internal sealed unsafe partial class VulkanContext
         uint baseMipLevel = 0,
         uint baseArrayLayer = 0,
         uint srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        uint dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED)
+        uint dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        bool recordedOnDedicatedCompute = false,
+        bool synchronizeAccess = false)
     {
-        if (oldLayout == newLayout && srcQueueFamilyIndex == dstQueueFamilyIndex)
+        if (!synchronizeAccess && oldLayout == newLayout && srcQueueFamilyIndex == dstQueueFamilyIndex)
         {
             return;
         }
+        ImageBarriers++;
 
         if (UsesSynchronization2)
         {
@@ -64,6 +71,11 @@ internal sealed unsafe partial class VulkanContext
 
         (uint srcStage, uint srcAccess) = LayoutToStageAccess(oldLayout, isSource: true);
         (uint dstStage, uint dstAccess) = LayoutToStageAccess(newLayout, isSource: false);
+        if (recordedOnDedicatedCompute)
+        {
+            bool acquire = srcQueueFamilyIndex == QueueFamilyIndex;
+            (srcStage, srcAccess, dstStage, dstAccess) = LegacyComputeOwnershipScopes(acquire, acquire ? newLayout : oldLayout);
+        }
 
         var barrier = new VkImageMemoryBarrier
         {
@@ -88,6 +100,20 @@ internal sealed unsafe partial class VulkanContext
         _dev.CmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, null, 0, null, 1, &barrier);
     }
 
+    internal static (uint Source, uint SourceAccess, uint Destination, uint DestinationAccess)
+        LegacyComputeOwnershipScopes(bool acquire, uint computeLayout)
+    {
+        uint writes = computeLayout switch
+        {
+            VK_IMAGE_LAYOUT_GENERAL => VK_ACCESS_SHADER_WRITE_BIT,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL or VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL => 0u,
+            _ => throw new ArgumentOutOfRangeException(nameof(computeLayout))
+        };
+        return acquire
+            ? (VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | writes)
+            : (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, writes, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0u);
+    }
+
     internal void EmitMemoryBarrier2(
         nint cmd,
         ulong srcStageMask,
@@ -95,6 +121,7 @@ internal sealed unsafe partial class VulkanContext
         ulong dstStageMask,
         ulong dstAccessMask)
     {
+        MemoryBarriers++;
         if (UsesSynchronization2)
         {
             var barrier = new VkMemoryBarrier2
@@ -140,6 +167,7 @@ internal sealed unsafe partial class VulkanContext
         uint srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         uint dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED)
     {
+        BufferBarriers++;
         if (UsesSynchronization2)
         {
             var barrier = new VkBufferMemoryBarrier2
@@ -248,6 +276,7 @@ internal sealed unsafe partial class VulkanContext
     {
         if (HasDedicatedTransferQueue && _transferQueueFamilyIndex != _queueFamilyIndex)
         {
+            ImageBarriers++;
             if (UsesSynchronization2)
             {
                 var barrier = new VkImageMemoryBarrier2
@@ -317,6 +346,7 @@ internal sealed unsafe partial class VulkanContext
     {
         if (HasDedicatedTransferQueue && _transferQueueFamilyIndex != _queueFamilyIndex)
         {
+            ImageBarriers++;
             if (UsesSynchronization2)
             {
                 (ulong dstStage2, ulong dstAccess2) = LayoutToStageAccess2(newLayout, isSource: false);
@@ -405,12 +435,13 @@ internal sealed unsafe partial class VulkanContext
                 ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
                 : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
-            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             isSource
                 ? VK_ACCESS_2_NONE
                 : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL => (
-            VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             isSource ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
         VK_IMAGE_LAYOUT_GENERAL => (
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
@@ -439,10 +470,10 @@ internal sealed unsafe partial class VulkanContext
                 ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
                 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
-            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             isSource ? 0u : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT),
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL => (
-            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             isSource ? 0u : VK_ACCESS_SHADER_READ_BIT),
         VK_IMAGE_LAYOUT_GENERAL => (
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -469,7 +500,7 @@ internal sealed unsafe partial class VulkanContext
         }
         if ((stage2 & VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT) != 0)
         {
-            legacy |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+            legacy |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
         }
         return legacy != 0u ? legacy : (isSource ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     }

@@ -23,13 +23,14 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
     {
         public ulong Handle { get; } = handle;
         public int LiveSets;
+        public bool Exhausted;
     }
 
     private readonly List<PersistentPoolEntry> _descriptorPools = new();
     private readonly List<ulong>[] _transientDescriptorPoolsBySlot;
     private readonly List<PersistentPoolEntry> _updateAfterBindPools = new();
-    private readonly int[] _activeTransientPoolIndexBySlot = new int[VulkanContext.CommandRingSlots];
-    private readonly int[] _usedTransientPoolCountBySlot = new int[VulkanContext.CommandRingSlots];
+    private readonly int[] _activeTransientPoolIndexBySlot;
+    private readonly int[] _usedTransientPoolCountBySlot;
 
     private readonly nint _device;
     private readonly DeviceDispatch _dev;
@@ -48,18 +49,26 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
     }
 
     internal VulkanDescriptorPools(nint device, DeviceDispatch dev)
+        : this(device, dev, VulkanContext.CommandRingSlots)
     {
+    }
+
+    internal VulkanDescriptorPools(nint device, DeviceDispatch dev, int commandSlotCount)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(commandSlotCount);
         _device = device;
         _dev = dev;
-        _transientDescriptorPoolsBySlot = new List<ulong>[VulkanContext.CommandRingSlots];
-        for (int i = 0; i < VulkanContext.CommandRingSlots; i++)
+        _activeTransientPoolIndexBySlot = new int[commandSlotCount];
+        _usedTransientPoolCountBySlot = new int[commandSlotCount];
+        _transientDescriptorPoolsBySlot = new List<ulong>[commandSlotCount];
+        for (int i = 0; i < commandSlotCount; i++)
         {
             _transientDescriptorPoolsBySlot[i] = new List<ulong>();
         }
         try
         {
             CreateDescriptorPoolInternal(default);
-            for (int i = 0; i < VulkanContext.CommandRingSlots; i++) CreateTransientDescriptorPoolInternal(i, default);
+            for (int i = 0; i < commandSlotCount; i++) CreateTransientDescriptorPoolInternal(i, default);
         }
         catch
         {
@@ -71,15 +80,19 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
     internal (ulong Pool, ulong Set) AllocateDescriptorSet(ulong setLayout, VulkanDescriptorCounts required = default, bool updateAfterBind = false)
     {
         var poolList = updateAfterBind ? _updateAfterBindPools : _descriptorPools;
-        if (poolList.Count == 0)
+        // A retired descriptor version can return space in any earlier pool.
+        // Only revisit an exhausted pool after a set has actually been freed.
+        for (int index = poolList.Count - 1; ; index--)
         {
-            if (updateAfterBind) CreateUpdateAfterBindPoolInternal(required);
-            else CreateDescriptorPoolInternal(required);
-        }
-
-        for (int attempt = 0; attempt < 2; attempt++)
-        {
-            var entry = poolList[^1];
+            bool fresh = index < 0;
+            if (fresh)
+            {
+                if (updateAfterBind) CreateUpdateAfterBindPoolInternal(required);
+                else CreateDescriptorPoolInternal(required);
+                index = poolList.Count - 1;
+            }
+            var entry = poolList[index];
+            if (entry.Exhausted) continue;
             ulong layoutLocal = setLayout;
             var allocInfo = new VkDescriptorSetAllocateInfo
             {
@@ -94,18 +107,17 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
             if (res == VK_SUCCESS)
             {
                 entry.LiveSets++;
+                if (index != poolList.Count - 1)
+                    (poolList[index], poolList[^1]) = (poolList[^1], poolList[index]);
                 return (entry.Handle, set);
             }
-            if ((res == VK_ERROR_OUT_OF_POOL_MEMORY || res == VK_ERROR_FRAGMENTED_POOL) && attempt == 0)
+            if (!fresh && (res == VK_ERROR_OUT_OF_POOL_MEMORY || res == VK_ERROR_FRAGMENTED_POOL))
             {
-                if (updateAfterBind) CreateUpdateAfterBindPoolInternal(required);
-                else CreateDescriptorPoolInternal(required);
+                entry.Exhausted = true;
                 continue;
             }
             CheckResult(res, "vkAllocateDescriptorSets");
         }
-
-        throw new InvalidOperationException("Failed to allocate Vulkan descriptor set.");
     }
 
     internal ulong AllocateTransientDescriptorSet(int slot, ulong setLayout, VulkanDescriptorCounts required = default)
@@ -236,6 +248,7 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
                 if (pools[i].LiveSets > 0)
                 {
                     pools[i].LiveSets--;
+                    pools[i].Exhausted = false;
                 }
                 return;
             }
