@@ -605,7 +605,11 @@ internal sealed partial class ShaderPreviewRenderer
                 ScreenExtra = new Vec4(1f / Math.Max(1, frameCtx.Height), hasShadow ? 1f : 0f, VolumetricFogGridD, _fogNeedsDensityPass ? 1f : 0f),
                 PrevCamForward = new Vec4(historyValid ? _volumetricFogPrevForward : Vec3.UnitZ, prevToCurrExposureRatio),
                 AnalyticFogColorAndMode = hdrpFarFog
-                    ? new Vec4(hdrpFog.FogColor.X, hdrpFog.FogColor.Y, hdrpFog.FogColor.Z, hdrpFog.ColorMode == 1 ? 2f : 1f)
+                    ? new Vec4(
+                        hdrpFog.FogColor.X * clampedAlbedo.X,
+                        hdrpFog.FogColor.Y * clampedAlbedo.Y,
+                        hdrpFog.FogColor.Z * clampedAlbedo.Z,
+                        hdrpFog.ColorMode == 1 ? 2f : 1f)
                     : default,
                 AnalyticFogMipAndMaxMip = hdrpFarFog
                     ? new Vec4(hdrpFog.MipFogParameters.X, hdrpFog.MipFogParameters.Y, hdrpFog.MipFogParameters.Z, SkyboxCubemapMips - 1)

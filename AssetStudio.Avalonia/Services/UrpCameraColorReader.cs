@@ -523,10 +523,17 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             var sceneVectors = new Dictionary<string, Vec4>(StringComparer.Ordinal);
             var sceneHighlights = new List<Scene3DHighlightEffectInfo>();
             var decals = new List<(MonoBehaviour Component, MonoScript Script)>();
+            bool collectContextPostVolumes = layers != 0 || cameras.Length == 0;
             foreach (var file in files)
-                CollectSceneComponents(file, layers != 0, false, sceneVolumes, [], decals, sceneSelectors, sceneVectors, sceneHighlights, files);
+                CollectSceneComponents(file, collectContextPostVolumes, false, sceneVolumes, [], decals, sceneSelectors, sceneVectors, sceneHighlights, files);
+            var evaluatedContextVolumes = ReadVolumes(sceneVolumes);
+            var contextGrading = inspection is { RenderPostProcessing: true }
+                ? inspection.Grading
+                : cameras.Length == 0 && evaluatedContextVolumes.Length > 0
+                    ? new Scene3DCameraGrading(uint.MaxValue, null)
+                    : null;
             var sceneStack = new Scene3DCameraVolumeStack(context.HdrGrading,
-                inspection is { RenderPostProcessing: true } ? inspection.Grading : null, ReadVolumes(sceneVolumes))
+                contextGrading, evaluatedContextVolumes)
             {
                 PipelineFamilyName = PlayerRenderPipelineSettings.Universal,
                 PipelineMajorVersion = context.Version.Major,
@@ -568,7 +575,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             };
         }
 
-        bool hdr = post && !isLightweightPipeline && ReadHdrGrading(pipelineAsset, strippedPipelineData, strippedUniversalPipeline);
+        bool hdr = (post || cameras.Length == 0) && !isLightweightPipeline && ReadHdrGrading(pipelineAsset, strippedPipelineData, strippedUniversalPipeline, requireFields: post);
         int effectiveRendererIndex = inspectionRendererIndex ?? defaultIndex;
         var urpSettings = urpRenderersByIndex.TryGetValue(effectiveRendererIndex, out var selectedUrpSettings)
             ? selectedUrpSettings
@@ -618,8 +625,9 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         var urpDecalComponents = new List<(MonoBehaviour Component, MonoScript Script)>();
         var highlights = new List<Scene3DHighlightEffectInfo>();
         var vectors = new Dictionary<string, Vec4>(StringComparer.Ordinal);
+        bool collectPostVolumes = layers != 0 || cameras.Length == 0;
         foreach (var file in files)
-            CollectSceneComponents(file, layers != 0, isLightweightPipeline, volumes, legacyPostProcessVolumes, urpDecalComponents, selectors, vectors, highlights, files);
+            CollectSceneComponents(file, collectPostVolumes, isLightweightPipeline, volumes, legacyPostProcessVolumes, urpDecalComponents, selectors, vectors, highlights, files);
         Scene3DCameraVolumeStack? stack;
         int resolvedPipelineGen = urpSettings.UrpGeneration;
         if (isLightweightPipeline)
@@ -641,7 +649,13 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         }
         else
         {
-            stack = new Scene3DCameraVolumeStack(hdr, inspection is { RenderPostProcessing: true } ? inspection.Grading : null, ReadVolumes(volumes))
+            var urpVolumes = ReadVolumes(volumes);
+            var urpGrading = inspection is { RenderPostProcessing: true }
+                ? inspection.Grading
+                : cameras.Length == 0 && (urpVolumes.Length > 0 || defaultVolumeProfile != null)
+                    ? new Scene3DCameraGrading(uint.MaxValue, null)
+                    : null;
+            stack = new Scene3DCameraVolumeStack(hdr, urpGrading, urpVolumes)
             {
                 DefaultProfile = defaultVolumeProfile,
                 PipelineFamilyName = PlayerRenderPipelineSettings.Universal,
@@ -5401,8 +5415,12 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
     private static Vec4? ReadOptionalVec4Override(IDictionary fields, string name)
     {
         if (!fields.Contains(name) || fields[name] is not IDictionary param) return null;
-        if (!ReadOptionalFlag(param, "m_OverrideState", false)) return null;
-        if (!param.Contains("m_Value") || param["m_Value"] is not IDictionary v) return null;
+        string overrideKey = param.Contains("m_OverrideState") ? "m_OverrideState" : "overrideState";
+        if (!ReadOptionalFlag(param, overrideKey, false)) return null;
+        object? rawVal = param.Contains("m_Value") ? param["m_Value"]
+            : param.Contains("value") ? param["value"]
+            : null;
+        if (rawVal is not IDictionary v) return null;
         return new Vec4(
             ReadOptionalFloat(v, "x", 0f),
             ReadOptionalFloat(v, "y", 0f),
@@ -5458,15 +5476,25 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         return path == null ? null : Open(scene, managers, path);
     }
 
-    private bool ReadHdrGrading(MonoBehaviour asset, PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedData, bool stripped)
+    private bool ReadHdrGrading(MonoBehaviour asset, PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedData, bool stripped, bool requireFields = true)
     {
         if (strippedData.HasValue)
             return strippedData.Value.SupportsHdr && strippedData.Value.ColorGradingMode == 1;
         if (stripped)
             return false;
         var fields = Fields(asset, Script(asset));
-        if (fields["m_ColorGradingMode"] is not int mode || mode is not (0 or 1))
-            throw Missing(asset, "m_ColorGradingMode");
+        if (!fields.Contains("m_ColorGradingMode") || fields["m_ColorGradingMode"] is not int mode || mode is not (0 or 1))
+        {
+            if (requireFields)
+                throw Missing(asset, "m_ColorGradingMode");
+            return false;
+        }
+        if (!fields.Contains("m_SupportsHDR"))
+        {
+            if (requireFields)
+                throw Missing(asset, "m_SupportsHDR");
+            return false;
+        }
         return Flag(fields, "m_SupportsHDR") && mode == 1;
     }
 

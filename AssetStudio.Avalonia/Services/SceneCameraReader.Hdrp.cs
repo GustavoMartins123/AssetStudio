@@ -537,9 +537,10 @@ internal sealed partial class SceneCameraReader
                 capturedDirAngularDiameter);
         }
 
-        // Each camera without HDAdditionalCameraData uses its own default volume layer mask (1u), never another camera's mask.
+        // When cameras exist, cameras without HDAdditionalCameraData default to layer 0 (1u).
+        // For additive sub-scenes with no cameras, include all volume layers so global scene volumes remain active.
         var hdrpVolumes = ReadHdrpVolumeStack(files, pipeline, pipelineScript, globals, script, volumeComponents,
-            diffusionProfileComponents, defaultVolumeLayerMask: 1u);
+            diffusionProfileComponents, defaultVolumeLayerMask: cameras.Length == 0 ? uint.MaxValue : 1u);
 
         if (reflectionProbes != null && reflectionComponents.Count > 0)
         {
@@ -3997,8 +3998,8 @@ internal sealed partial class SceneCameraReader
             var ov = new Scene3DHdrpFogOverride(
                 Enabled: ReadOptionalBoolOverride(fields, "enabled"),
                 ColorMode: ReadOptionalIntOverride(fields, "colorMode"),
-                ColorLinear: ReadColorRgbSrgbToLinearOverride(fields, "color"),
-                TintLinear: ReadColorRgbSrgbToLinearOverride(fields, "tint"),
+                ColorLinear: ReadColorRgbHdrOverride(fields, "color"),
+                TintLinear: ReadColorRgbHdrOverride(fields, "tint"),
                 MaxFogDistance: ReadOptionalFloatOverride(fields, "maxFogDistance"),
                 MipFogMaxMip: ReadOptionalFloatOverride(fields, "mipFogMaxMip"),
                 MipFogNear: ReadOptionalFloatOverride(fields, "mipFogNear"),
@@ -4036,8 +4037,8 @@ internal sealed partial class SceneCameraReader
                     SkipBytes(reader, end, 8); // quality
                     bool? enabled10 = ReadBinaryBoolParam(reader, end);
                     int? colorMode10 = ReadBinaryIntParam(reader, end);
-                    Vec3? colorLinear10 = ReadBinaryColorRgbSrgbToLinearParam8(reader, end);
-                    Vec3? tintLinear10 = ReadBinaryColorRgbSrgbToLinearParam8(reader, end);
+                    Vec3? colorLinear10 = ReadBinaryColorRgbParam8(reader, end);
+                    Vec3? tintLinear10 = ReadBinaryColorRgbParam8(reader, end);
                     float? maxFogDist10 = ReadBinaryMinFloatParam8(reader, end);
                     float? mipMax10 = ReadBinaryClampedFloatParam8(reader, end);
                     float? mipNear10 = ReadBinaryMinFloatParam8(reader, end);
@@ -4098,8 +4099,8 @@ internal sealed partial class SceneCameraReader
                 SkipBytes(reader, end, 8); // quality
                 bool? enabled = ReadBinaryBoolParam(reader, end);
                 int? colorMode = ReadBinaryIntParam(reader, end);
-                Vec3? colorLinear = ReadBinaryColorRgbSrgbToLinearParam(reader, end);
-                Vec3? tintLinear = ReadBinaryColorRgbSrgbToLinearParam(reader, end);
+                Vec3? colorLinear = ReadBinaryColorRgbParam(reader, end);
+                Vec3? tintLinear = ReadBinaryColorRgbParam(reader, end);
                 float? maxFogDist = ReadBinaryFloatParam(reader, end);
                 float? mipMax = ReadBinaryFloatParam(reader, end);
                 float? mipNear = ReadBinaryFloatParam(reader, end);
@@ -4138,8 +4139,8 @@ internal sealed partial class SceneCameraReader
                 RequireBytes(reader, end, 200);
                 bool? enabled = ReadBinaryBoolParam(reader, end);
                 int? colorMode = ReadBinaryIntParam(reader, end);
-                Vec3? colorLinear = ReadBinaryColorRgbSrgbToLinearParam8(reader, end);
-                Vec3? tintLinear = ReadBinaryColorRgbSrgbToLinearParam8(reader, end);
+                Vec3? colorLinear = ReadBinaryColorRgbParam8(reader, end);
+                Vec3? tintLinear = ReadBinaryColorRgbParam8(reader, end);
                 float? maxFogDist = ReadBinaryMinFloatParam8(reader, end);
                 float? mipMax = ReadBinaryClampedFloatParam8(reader, end);
                 float? mipNear = ReadBinaryMinFloatParam8(reader, end);
@@ -4169,8 +4170,8 @@ internal sealed partial class SceneCameraReader
             SkipBytes(reader, end, 8); // quality
             bool? enabled = ReadBinaryBoolParam(reader, end);
             int? colorMode = ReadBinaryIntParam(reader, end);
-            Vec3? colorLinear = ReadBinaryColorRgbSrgbToLinearParam(reader, end);
-            Vec3? tintLinear = ReadBinaryColorRgbSrgbToLinearParam(reader, end);
+            Vec3? colorLinear = ReadBinaryColorRgbParam(reader, end);
+            Vec3? tintLinear = ReadBinaryColorRgbParam(reader, end);
             float? maxFogDist = ReadBinaryFloatParam(reader, end);
             float? mipMax = ReadBinaryFloatParam(reader, end);
             float? mipNear = ReadBinaryFloatParam(reader, end);
@@ -5337,10 +5338,9 @@ internal sealed partial class SceneCameraReader
 
     private Scene3DAssetRef? ReadOptionalTextureRefOverride(SerializedFile ownerFile, IDictionary fields, string name)
     {
-        if (!fields.Contains(name) || fields[name] is not IDictionary param || !Flag(param, "m_OverrideState"))
+        if (!TryGetParameterOverride(fields, name, out _, out var rawValue) || rawValue == null)
             return null;
-        if (!param.Contains("m_Value")) return null;
-        var ptr = Pointer<Texture>(param["m_Value"], ownerFile);
+        var ptr = Pointer<Texture>(rawValue, ownerFile);
         return ptr.IsNull ? Scene3DAssetRef.Empty : ResolveTextureRef(ownerFile, ptr);
     }
 
@@ -5355,9 +5355,7 @@ internal sealed partial class SceneCameraReader
 
     private static Scene3DColorCurve? ReadTextureCurveOverride(IDictionary fields, string name, bool loop, float zeroValue)
     {
-        if (!fields.Contains(name) || fields[name] is not IDictionary param || !Flag(param, "m_OverrideState"))
-            return null;
-        if (!param.Contains("m_Value") || param["m_Value"] is not IDictionary curveContainer)
+        if (!TryGetParameterOverride(fields, name, out _, out var rawValue) || rawValue is not IDictionary curveContainer)
             return null;
         IDictionary? animCurve = curveContainer.Contains("m_Curve") && curveContainer["m_Curve"] is IList
             ? curveContainer
@@ -6813,25 +6811,50 @@ internal sealed partial class SceneCameraReader
         return new Scene3DHdrpSkyBaseOverride(rotation, mode, exposure, multiplier, upperLux, desiredLux);
     }
 
+    private static bool TryGetParameterOverride(IDictionary fields, string name, out IDictionary? param, out object? value)
+    {
+        param = null;
+        value = null;
+        if (!fields.Contains(name) || fields[name] is not IDictionary dict)
+            return false;
+        string overrideKey = dict.Contains("m_OverrideState") ? "m_OverrideState"
+            : dict.Contains("overrideState") ? "overrideState"
+            : "m_OverrideState";
+        if (!Flag(dict, overrideKey))
+            return false;
+        param = dict;
+        if (dict.Contains("m_Value"))
+        {
+            value = dict["m_Value"];
+            return true;
+        }
+        if (dict.Contains("value"))
+        {
+            value = dict["value"];
+            return true;
+        }
+        return false;
+    }
+
     private static float? ReadOptionalFloatOverride(IDictionary fields, string name)
     {
-        if (!fields.Contains(name) || fields[name] is not IDictionary param || !Flag(param, "m_OverrideState"))
+        if (!TryGetParameterOverride(fields, name, out _, out var rawValue))
             return null;
-        return param["m_Value"] is float value && float.IsFinite(value) ? value : null;
+        return rawValue is float value && float.IsFinite(value) ? value : null;
     }
 
     private static int? ReadOptionalIntOverride(IDictionary fields, string name)
     {
-        if (!fields.Contains(name) || fields[name] is not IDictionary param || !Flag(param, "m_OverrideState"))
+        if (!TryGetParameterOverride(fields, name, out _, out var rawValue))
             return null;
-        return param["m_Value"] is int value ? value : null;
+        return rawValue is int value ? value : null;
     }
 
     private static bool? ReadOptionalBoolOverride(IDictionary fields, string name)
     {
-        if (!fields.Contains(name) || fields[name] is not IDictionary param || !Flag(param, "m_OverrideState"))
+        if (!TryGetParameterOverride(fields, name, out _, out var rawValue))
             return null;
-        return param["m_Value"] switch
+        return rawValue switch
         {
             bool b => b,
             byte bb when bb <= 1 => bb != 0,
@@ -6841,9 +6864,7 @@ internal sealed partial class SceneCameraReader
 
     private static Vec2? ReadOptionalVec2Override(IDictionary fields, string name)
     {
-        if (!fields.Contains(name) || fields[name] is not IDictionary param || !Flag(param, "m_OverrideState"))
-            return null;
-        if (param["m_Value"] is not IDictionary vec)
+        if (!TryGetParameterOverride(fields, name, out _, out var rawValue) || rawValue is not IDictionary vec)
             return null;
         float x = vec["x"] is float fx && float.IsFinite(fx) ? fx : 0f;
         float y = vec["y"] is float fy && float.IsFinite(fy) ? fy : 0f;
@@ -6852,9 +6873,7 @@ internal sealed partial class SceneCameraReader
 
     private static Scene3DHdrpExposureCurvePoint[]? ReadAnimationCurveOverride(IDictionary fields, string name)
     {
-        if (!fields.Contains(name) || fields[name] is not IDictionary param || !Flag(param, "m_OverrideState"))
-            return null;
-        if (!param.Contains("m_Value") || param["m_Value"] is not IDictionary curveObj)
+        if (!TryGetParameterOverride(fields, name, out _, out var rawValue) || rawValue is not IDictionary curveObj)
             return null;
         if (!curveObj.Contains("m_Curve") || curveObj["m_Curve"] is not IList keys || keys.Count == 0)
             return null;
@@ -6869,15 +6888,25 @@ internal sealed partial class SceneCameraReader
         return points.Count > 0 ? points.ToArray() : null;
     }
 
+    private static Vec3? ReadColorRgbHdrOverride(IDictionary fields, string name)
+    {
+        if (!TryGetParameterOverride(fields, name, out var param, out var rawValue) || rawValue is not IDictionary color)
+            return null;
+        bool isHdr = param == null || !param.Contains("hdr") || ReadOptionalFlag(param, "hdr", true);
+        float r = color["r"] is float fr && float.IsFinite(fr) ? (isHdr ? fr : SrgbToLinearChannel(fr)) : 0f;
+        float g = color["g"] is float fg && float.IsFinite(fg) ? (isHdr ? fg : SrgbToLinearChannel(fg)) : 0f;
+        float b = color["b"] is float fb && float.IsFinite(fb) ? (isHdr ? fb : SrgbToLinearChannel(fb)) : 0f;
+        return new Vec3(r, g, b);
+    }
+
     private static Vec3? ReadColorRgbSrgbToLinearOverride(IDictionary fields, string name)
     {
-        if (!fields.Contains(name) || fields[name] is not IDictionary param || !Flag(param, "m_OverrideState"))
+        if (!TryGetParameterOverride(fields, name, out var param, out var rawValue) || rawValue is not IDictionary color)
             return null;
-        if (param["m_Value"] is not IDictionary color)
-            return null;
-        float r = color["r"] is float fr && float.IsFinite(fr) ? SrgbToLinearChannel(fr) : 0f;
-        float g = color["g"] is float fg && float.IsFinite(fg) ? SrgbToLinearChannel(fg) : 0f;
-        float b = color["b"] is float fb && float.IsFinite(fb) ? SrgbToLinearChannel(fb) : 0f;
+        bool isHdr = param != null && param.Contains("hdr") && ReadOptionalFlag(param, "hdr", false);
+        float r = color["r"] is float fr && float.IsFinite(fr) ? (isHdr ? fr : SrgbToLinearChannel(fr)) : 0f;
+        float g = color["g"] is float fg && float.IsFinite(fg) ? (isHdr ? fg : SrgbToLinearChannel(fg)) : 0f;
+        float b = color["b"] is float fb && float.IsFinite(fb) ? (isHdr ? fb : SrgbToLinearChannel(fb)) : 0f;
         return new Vec3(r, g, b);
     }
 
@@ -6959,16 +6988,14 @@ internal sealed partial class SceneCameraReader
 
     private static uint? ReadOptionalUIntFromIntOverride(IDictionary fields, string name)
     {
-        if (!fields.Contains(name) || fields[name] is not IDictionary param || !Flag(param, "m_OverrideState"))
+        if (!TryGetParameterOverride(fields, name, out _, out var rawValue))
             return null;
-        return TryReadRenderingLayerMask(param["m_Value"], out uint mask) ? mask : null;
+        return TryReadRenderingLayerMask(rawValue, out uint mask) ? mask : null;
     }
 
     private static TEnum? ReadEnumOverride<TEnum>(IDictionary fields, string name) where TEnum : struct, Enum
     {
-        if (!fields.Contains(name) || fields[name] is not IDictionary param || !Flag(param, "m_OverrideState"))
-            return null;
-        if (param["m_Value"] is not int raw)
+        if (!TryGetParameterOverride(fields, name, out _, out var rawValue) || rawValue is not int raw)
             return null;
         var candidate = (TEnum)(object)raw;
         return Enum.IsDefined(candidate) ? candidate : null;
@@ -6976,9 +7003,7 @@ internal sealed partial class SceneCameraReader
 
     private static Vec3? ReadColorRgbOverride(IDictionary fields, string name)
     {
-        if (!fields.Contains(name) || fields[name] is not IDictionary param || !Flag(param, "m_OverrideState"))
-            return null;
-        if (param["m_Value"] is not IDictionary color)
+        if (!TryGetParameterOverride(fields, name, out _, out var rawValue) || rawValue is not IDictionary color)
             return null;
         float r = color["r"] is float fr && float.IsFinite(fr) ? fr : 0f;
         float g = color["g"] is float fg && float.IsFinite(fg) ? fg : 0f;

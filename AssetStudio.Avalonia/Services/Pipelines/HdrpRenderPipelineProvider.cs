@@ -334,12 +334,17 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         float mipFar = float.IsFinite(fog.MipFogFar) ? MathF.Max(fog.MipFogFar, mipNear + 1e-4f) : MathF.Max(1000f, mipNear + 1e-4f);
         float mipMax = float.IsFinite(fog.MipFogMaxMip) ? Math.Clamp(fog.MipFogMaxMip, 0f, 1f) : 0.5f;
 
+        var albedo = new NumericsVector3(
+            float.IsFinite(fog.AlbedoLinear.X) ? MathF.Max(fog.AlbedoLinear.X, 0f) : 1f,
+            float.IsFinite(fog.AlbedoLinear.Y) ? MathF.Max(fog.AlbedoLinear.Y, 0f) : 1f,
+            float.IsFinite(fog.AlbedoLinear.Z) ? MathF.Max(fog.AlbedoLinear.Z, 0f) : 1f);
+
         return new HdrpFogShaderParams(
             Enabled: true,
             ColorMode: colorMode,
             FogColor: new NumericsVector4(col, 0f),
             MipFogParameters: new NumericsVector4(mipNear, mipFar, mipMax, 0f),
-            HeightFogBaseScattering: new NumericsVector4(extinction, extinction, extinction, 0f),
+            HeightFogBaseScattering: new NumericsVector4(extinction * albedo.X, extinction * albedo.Y, extinction * albedo.Z, 0f),
             HeightFogBaseExtinction: extinction,
             HeightFogBaseHeightRWS: baseHeightRWS,
             HeightFogExponents: new NumericsVector4(invScaleHeight, scaleHeight, 0f, 0f),

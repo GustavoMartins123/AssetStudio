@@ -620,6 +620,7 @@ public static partial class VisualPerformanceBenchmark
         var activeCamera = opts.Camera != null
             ? Scene3DVisualCaptureService.ResolveCaptureCamera(opts.Camera, opts.Width, opts.Height, snapshot.Environment?.Cameras)
             : (FindActiveBenchmarkCamera(snapshot) ?? Scene3DVisualCaptureService.ResolveCaptureCamera(cameraSettings, opts.Width, opts.Height, snapshot.Environment?.Cameras));
+        activeCamera = Scene3DVisualCaptureService.ApplyInspectionGrading(activeCamera, snapshot.Environment);
         var (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(
             activeCamera.View,
             activeCamera.Projection(opts.Width, opts.Height),
@@ -1391,6 +1392,7 @@ public static partial class VisualPerformanceBenchmark
         };
         var resolvedCamera = Scene3DVisualCaptureService.ResolveCaptureCamera(
             stepCam, width, height, lighting.Camera is { } active ? [active] : null);
+        resolvedCamera = Scene3DVisualCaptureService.ApplyInspectionGrading(resolvedCamera, lighting.Environment);
         (viewUnity, projUnity, eyeUnity) = ShaderPreviewRenderer.ConvertSceneCamera(
             resolvedCamera.View, resolvedCamera.Projection(width, height), resolvedCamera.PositionRH);
         lighting = lighting with { Camera = resolvedCamera };

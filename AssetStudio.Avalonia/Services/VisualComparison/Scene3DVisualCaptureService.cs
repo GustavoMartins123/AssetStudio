@@ -1312,13 +1312,14 @@ public sealed class Scene3DVisualCaptureService
         out Scene3DEffectiveLighting syntheticLighting)
     {
         var cameraSettings = request.Camera ?? syntheticScene.Camera;
+        var environment = ApplyCaptureVolume(syntheticScene.EffectiveLighting.Environment, request);
         var activeCamera = ReframeCamera(syntheticScene.EffectiveLighting.Camera,
             ToSceneCameraInfo(cameraSettings, request.Width, request.Height), cameraSettings);
-        activeCamera = ApplyCaptureGrading(activeCamera, syntheticScene.EffectiveLighting.Environment, request);
+        activeCamera = ApplyCaptureGrading(activeCamera, environment, request);
         syntheticLighting = syntheticScene.EffectiveLighting with
         {
             Camera = activeCamera,
-            Environment = ApplyCaptureVolume(syntheticScene.EffectiveLighting.Environment, request)
+            Environment = environment
         };
 
         if (syntheticScene.EnvironmentCubemap != null)
@@ -3339,16 +3340,32 @@ public sealed class Scene3DVisualCaptureService
         renderer.SetAdvancedPostFxState(request.EvaluatedAdvancedPostFxOverride);
     }
 
+    internal static Scene3DCameraInfo ApplyInspectionGrading(
+        Scene3DCameraInfo camera, Scene3DEnvironmentInfo? environment)
+    {
+        if (camera.Source.IsValid || camera.Grading.HasValue || !camera.RenderPostProcessing
+            || environment?.HdrpVolumes != null || IsHdrpPipeline(environment))
+            return camera;
+
+        return environment?.CameraVolumes?.InspectionGrading is { } inspectionGrading
+            ? camera with { Grading = inspectionGrading }
+            : camera;
+    }
+
     internal static Scene3DCameraInfo ApplyCaptureGrading(
         Scene3DCameraInfo camera, Scene3DEnvironmentInfo? environment, VisualCaptureRequest request)
     {
         if (camera.Source.IsValid || camera.Grading.HasValue || !camera.RenderPostProcessing
-            || request.AdvancedPostFxOverride is not { HasAnyOverride: true } volume
-            || (uint)volume.Layer >= 32u || environment?.HdrpVolumes != null || IsHdrpPipeline(environment))
+            || environment?.HdrpVolumes != null || IsHdrpPipeline(environment))
             return camera;
 
-        var grading = environment?.CameraVolumes?.InspectionGrading ?? new Scene3DCameraGrading(1u << volume.Layer, null);
-        return camera with { Grading = grading };
+        if (request.AdvancedPostFxOverride is { HasAnyOverride: true } volume && (uint)volume.Layer < 32u)
+        {
+            var overrideGrading = environment?.CameraVolumes?.InspectionGrading ?? new Scene3DCameraGrading(1u << volume.Layer, null);
+            return camera with { Grading = overrideGrading };
+        }
+
+        return ApplyInspectionGrading(camera, environment);
     }
 
     internal static Scene3DEnvironmentInfo? ApplyCaptureVolume(Scene3DEnvironmentInfo? environment, VisualCaptureRequest request)

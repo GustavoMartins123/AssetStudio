@@ -536,6 +536,7 @@ public static partial class VisualPerformanceBenchmark
         {
             var camera = Scene3DVisualCaptureService.ResolveCaptureCamera(CameraPath[index], Request.Width, Request.Height,
                 lighting.Camera is { } active ? [active] : null);
+            camera = Scene3DVisualCaptureService.ApplyInspectionGrading(camera, lighting.Environment);
             (view, projection, eye) = ShaderPreviewRenderer.ConvertSceneCamera(camera.View,
                 camera.Projection(Request.Width, Request.Height), camera.PositionRH);
             lighting = lighting with { Camera = camera };

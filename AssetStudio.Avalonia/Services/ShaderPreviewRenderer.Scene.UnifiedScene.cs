@@ -2168,9 +2168,15 @@ internal sealed partial class ShaderPreviewRenderer
                         CopyCameraDepth(CameraDepthViews.Texture2D);
                     }
                 }
-                frameCtx.HdrpLitSsr = ssrAllowed && anyOpaqueLit && frameCtx.HasHdrpLitDraws && frameCtx.AdvancedPostFx.HasSsr;
+                bool ssrConfigured = ssrAllowed && frameCtx.AdvancedPostFx.HasSsr;
+                frameCtx.HdrpLitSsr = ssrConfigured && anyOpaqueLit && frameCtx.HasHdrpLitDraws;
                 if (frameCtx.HdrpLitSsr)
                     PrepareLitSsr(frameCtx);
+                else if (!ssrConfigured)
+                {
+                    if (_litSsrTargets != null || _ssrDepthLevels != null)
+                        ReleaseLitSsrTargets();
+                }
                 else
                     TickLitSsrIdleRetention();
                 if (litAo || frameCtx.HdrpLitContactShadows || (frameCtx.HasHdrpLitDraws &&

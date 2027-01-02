@@ -928,6 +928,7 @@ internal sealed partial class ShaderPreviewRenderer
             LastFrameVolumetricFogActive = false;
             LastFrameVolumetricFogUsedCompute = false;
             LastFrameSsrActive = false;
+            LastSsrSceneInputs = default;
             LastFrameApvActive = false;
             _hdrpAoReadyLastFrame = false;
             _urpAoReadyLastFrame = false;
