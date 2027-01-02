@@ -230,6 +230,7 @@ internal sealed partial class ShaderPreviewRenderer
         private GpuIndirectBufferHandle _vkMdiIndirectBuffer;
         private int _vkMdiCmdCapacity;
         private int _vkMdiCmdCursor;
+        private (GpuIndirectBufferHandle Buffer, int Count) _residentVulkanCommands;
         private GpuIndirectBufferHandle _d3d12MdiIndirectBuffer;
         private int _d3d12MdiCmdCapacity;
         private int _d3d12MdiCmdCursor;
@@ -261,6 +262,9 @@ internal sealed partial class ShaderPreviewRenderer
         private bool _lastFramePersistentSceneIncrementalUpdate;
         private bool _lastFrameGpuOcclusionAdaptiveBypassed;
         private bool _lastFrameBindlessActive;
+        internal bool RebuildVulkanMdiMaterialsOnTransform { get; set; }
+        internal int LastFrameReusedMdiMaterials { get; private set; }
+        internal long LastFrameReusedMdiTextureIndices { get; private set; }
         private bool _lastFrameMdiCountActive;
 
         internal int LastFrameMdiCallCount => _vkMdiTelemetrySeq == _renderCallSeq ? _lastFrameMdiCallCount : 0;
@@ -1234,11 +1238,16 @@ internal sealed partial class ShaderPreviewRenderer
                 return false;
             }
 
+            // A failed upload must not publish a CPU mirror that is newer than the GPU contents.
+            if (isCullCache) _vkStaticCullMdiValid = false;
+            else _vkStaticMdiValid = false;
             var itemSlots = isCullCache ? _persistentCullItemSlots : _persistentMdiItemSlots;
             var stdMirror = isCullCache ? _persistentCullStdMirror : _persistentMdiStdMirror;
             var extMirror = isCullCache ? _persistentCullExtMirror : _persistentMdiExtMirror;
             var stdBuf = isCullCache ? _vkStaticCullStdBuffer : _vkStaticMdiStdBuffer;
             var extBuf = isCullCache ? _vkStaticCullExtBuffer : _vkStaticMdiExtBuffer;
+            var cullRuns = CollectionsMarshal.AsSpan(_vkStaticCullMdiRuns);
+            var drawRuns = CollectionsMarshal.AsSpan(_vkStaticMdiRuns);
 
             _dirtyStdSlotsScratch.Clear();
             _dirtyExtSlotsScratch.Clear();
@@ -1248,6 +1257,15 @@ internal sealed partial class ShaderPreviewRenderer
                 _dirtyCullInstanceSlotsScratch.Clear();
             }
             int dirtySingleFallbackCount = 0;
+            // The caller has matched scene identity, material and environment
+            // revisions. Transform-only changes preserve the lightmap index.
+            bool reuseMaterials = _device.BackendKind == ShaderPreviewBackendKind.Vulkan
+                && !RebuildVulkanMdiMaterialsOnTransform;
+            long bindingVersion = (isCullCache ? _vkStaticCullMdiKey : _vkStaticMdiKey).BindlessMutationVersion;
+            int reusedMaterials = 0;
+            long reusedIndices = 0;
+            int previousRun = -1;
+            var runDrawCtx = default(DrawContext);
 
             int prevStdSlot = -1;
             bool stdAlreadySorted = true;
@@ -1316,7 +1334,11 @@ internal sealed partial class ShaderPreviewRenderer
                     var fbMat = GetFallbackMaterialByKey(d.MaterialKey);
                     var drawCtx = default(DrawContext);
                     ResolvePerDrawEnvironment(in d, frameCtx, ref drawCtx);
-                    var runDrawCtx = isCullCache ? _vkStaticCullMdiRuns[slotInfo.RunIndex].DrawCtx : _vkStaticMdiRuns[slotInfo.RunIndex].DrawCtx;
+                    if (previousRun != slotInfo.RunIndex)
+                    {
+                        previousRun = slotInfo.RunIndex;
+                        runDrawCtx = isCullCache ? cullRuns[previousRun].DrawCtx : drawRuns[previousRun].DrawCtx;
+                    }
                     var candSpecImg = drawCtx.SpecCube.Image.IsValid ? drawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
                     var runSpecImg = runDrawCtx.SpecCube.Image.IsValid ? runDrawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
                     if (candSpecImg != runSpecImg
@@ -1346,9 +1368,20 @@ internal sealed partial class ShaderPreviewRenderer
                     }
 
                     int drawSlot = slotInfo.DrawSlot;
+                    bool keepMaterial = reuseMaterials && bindingVersion == _vkBindlessMutationVersion;
+                    if (keepMaterial)
+                    {
+                        reusedMaterials++;
+                        if (slotInfo.IsBindless)
+                            reusedIndices += slotInfo.IsExtended ? 10 : 7;
+                    }
                     if (slotInfo.IsExtended)
                     {
-                        if (!TryBuildFallbackMdiExtendedDrawData(in d, fbMat, frameCtx, in drawCtx, slotInfo.IsMirrored, slotInfo.IsBindless, out var updatedExt))
+                        if (keepMaterial)
+                        {
+                            extMirror[drawSlot].ObjectCb = BuildFallbackObjectCb(in d, fbMat, frameCtx, in drawCtx, slotInfo.IsMirrored);
+                        }
+                        else if (!TryBuildFallbackMdiExtendedDrawData(in d, fbMat, frameCtx, in drawCtx, slotInfo.IsMirrored, slotInfo.IsBindless, out extMirror[drawSlot]))
                         {
                             _dirtyStdSlotsScratch.Clear();
                             _dirtyExtSlotsScratch.Clear();
@@ -1357,7 +1390,6 @@ internal sealed partial class ShaderPreviewRenderer
                             else ReleaseStaticVulkanMdiBuffers();
                             return false;
                         }
-                        extMirror[drawSlot] = updatedExt;
                         if (drawSlot < prevExtSlot) extAlreadySorted = false;
                         prevExtSlot = drawSlot;
                         if (drawSlot < minExtSlot) minExtSlot = drawSlot;
@@ -1366,7 +1398,11 @@ internal sealed partial class ShaderPreviewRenderer
                     }
                     else
                     {
-                        if (!TryBuildFallbackMdiDrawData(in d, fbMat, frameCtx, in drawCtx, slotInfo.IsMirrored, slotInfo.IsBindless, out var updatedStd))
+                        if (keepMaterial)
+                        {
+                            stdMirror[drawSlot].ObjectCb = BuildFallbackObjectCb(in d, fbMat, frameCtx, in drawCtx, slotInfo.IsMirrored);
+                        }
+                        else if (!TryBuildFallbackMdiDrawData(in d, fbMat, frameCtx, in drawCtx, slotInfo.IsMirrored, slotInfo.IsBindless, out stdMirror[drawSlot]))
                         {
                             _dirtyStdSlotsScratch.Clear();
                             _dirtyExtSlotsScratch.Clear();
@@ -1375,7 +1411,6 @@ internal sealed partial class ShaderPreviewRenderer
                             else ReleaseStaticVulkanMdiBuffers();
                             return false;
                         }
-                        stdMirror[drawSlot] = updatedStd;
                         if (drawSlot < prevStdSlot) stdAlreadySorted = false;
                         prevStdSlot = drawSlot;
                         if (drawSlot < minStdSlot) minStdSlot = drawSlot;
@@ -1389,7 +1424,7 @@ internal sealed partial class ShaderPreviewRenderer
                     itemSlots[i].LightmapScaleOffset = d.LightmapScaleOffset;
                     if (updateStaticCullInstances)
                     {
-                        var run = _vkStaticCullMdiRuns[slotInfo.RunIndex];
+                        ref readonly var run = ref cullRuns[slotInfo.RunIndex];
                         int instSlot = run.MdiInstanceStart + (i - run.FirstItemIndex);
                         ComputeConservativeDrawAabb(in d, out var minW, out var maxW);
                         _persistentCullInstancesMirror[instSlot].AabbMin = minW;
@@ -1425,14 +1460,18 @@ internal sealed partial class ShaderPreviewRenderer
             {
                 _persistentCullSyncedTransformSeq = _unifiedTransformUpdateSeq;
                 _vkStaticCullMdiKey = _vkStaticCullMdiKey with { BindlessMutationVersion = _vkBindlessMutationVersion };
+                _vkStaticCullMdiValid = true;
             }
             else
             {
                 _persistentMdiSyncedTransformSeq = _unifiedTransformUpdateSeq;
                 _vkStaticMdiKey = _vkStaticMdiKey with { BindlessMutationVersion = _vkBindlessMutationVersion };
+                _vkStaticMdiValid = true;
             }
 
             int totalDirty = _dirtyStdSlotsScratch.Count + _dirtyExtSlotsScratch.Count + dirtySingleFallbackCount;
+            LastFrameReusedMdiMaterials += reusedMaterials;
+            LastFrameReusedMdiTextureIndices += reusedIndices;
             RecordPersistentSceneTelemetry(
                 hit: true,
                 incrementalUpdate: totalDirty > 0,
@@ -1501,6 +1540,15 @@ internal sealed partial class ShaderPreviewRenderer
             ref long uploadedBytes,
             ref int dirtyRanges) where T : unmanaged
         {
+            if (_bufferRangeWriter is { } writer)
+            {
+                if (!alreadySorted) dirtySlots.Sort();
+                var source = MemoryMarshal.AsBytes(mirror.AsSpan(0, checked(maxSlot + 1)));
+                var written = writer.UpdateStructuredElements(gpuBuffer, source, elementStride, CollectionsMarshal.AsSpan(dirtySlots));
+                uploadedBytes += written.Bytes;
+                dirtyRanges += written.Ranges;
+                return;
+            }
             int rangeCount = PlanDirtyMdiRanges(dirtySlots, alreadySorted, minSlot, maxSlot, elementStride, _mdiUploadRangesScratch);
             for (int r = 0; r < rangeCount; r++)
             {
@@ -1773,6 +1821,7 @@ internal sealed partial class ShaderPreviewRenderer
                     var dst = new Span<FallbackMdiDrawData>((FallbackMdiDrawData*)mapped + baseIdx, count);
                     draws.CopyTo(dst);
                     writtenBytes = checked(count * FallbackMdiDrawData.SizeInBytes);
+                    _bufferRangeWriter?.RecordMappedWrite(_vkMdiDrawDataBuffer, checked(baseIdx * FallbackMdiDrawData.SizeInBytes), writtenBytes);
                 }
                 finally
                 {
@@ -1833,6 +1882,7 @@ internal sealed partial class ShaderPreviewRenderer
                     var dst = new Span<FallbackMdiExtendedDrawData>((FallbackMdiExtendedDrawData*)mapped + baseIdx, count);
                     draws.CopyTo(dst);
                     writtenBytes = checked(count * FallbackMdiExtendedDrawData.SizeInBytes);
+                    _bufferRangeWriter?.RecordMappedWrite(_vkMdiExtendedDrawDataBuffer, checked(baseIdx * FallbackMdiExtendedDrawData.SizeInBytes), writtenBytes);
                 }
                 finally
                 {
@@ -1843,14 +1893,38 @@ internal sealed partial class ShaderPreviewRenderer
             return baseIdx;
         }
 
-        private int UploadVulkanMdiCommandsArena(ReadOnlySpan<uint> commandWords)
+        private void WriteInstancedMdiCommand(int commandIndex, int indexCount, int instanceCount, int startIndex, int firstInstance)
+        {
+            Span<uint> command = _cpuMdiCommands.AsSpan(checked(commandIndex * 5), 5);
+            // The CPU scratch is also the exact image of the last upload. Invalidate before
+            // the first changed word, including writes to a chunk that might later be rolled back.
+            if (commandIndex < _residentVulkanCommands.Count)
+            {
+                if (command[0] == (uint)indexCount && command[1] == (uint)instanceCount &&
+                    command[2] == (uint)startIndex && command[3] == 0 && command[4] == (uint)firstInstance)
+                    return;
+                _residentVulkanCommands = default;
+            }
+            command[0] = checked((uint)indexCount);
+            command[1] = checked((uint)instanceCount);
+            command[2] = checked((uint)startIndex);
+            command[3] = 0;
+            command[4] = checked((uint)firstInstance);
+        }
+
+        private int UploadVulkanMdiCommandsArena(int cmdCount)
         {
             BeginVulkanMdiArenaFrame();
-            int cmdCount = commandWords.Length / 5;
             if (cmdCount <= 0)
             {
                 return 0;
             }
+            if (_residentVulkanCommands.Count == cmdCount && _residentVulkanCommands.Buffer == _vkMdiIndirectBuffer)
+            {
+                return _vkMdiCmdCursor - cmdCount;
+            }
+            _residentVulkanCommands = default;
+            var commandWords = _cpuMdiCommands.AsSpan(0, checked(cmdCount * 5));
 
             int desiredMinCap = checked(cmdCount * VulkanMdiArenaRingMultiplier);
             if (!_vkMdiIndirectBuffer.IsValid || desiredMinCap > _vkMdiCmdCapacity)
@@ -1865,7 +1939,7 @@ internal sealed partial class ShaderPreviewRenderer
                 _vkMdiCmdCursor = 0;
             }
 
-            bool noOverwrite = _vkMdiCmdCursor > 0 && _vkMdiCmdCursor + cmdCount <= _vkMdiCmdCapacity;
+            bool noOverwrite = _vkMdiCmdCursor > 0 && cmdCount <= _vkMdiCmdCapacity - _vkMdiCmdCursor;
             if (!noOverwrite)
             {
                 _vkMdiCmdCursor = 0;
@@ -1874,6 +1948,8 @@ internal sealed partial class ShaderPreviewRenderer
             int baseCmd = _vkMdiCmdCursor;
             _device.UpdateIndirectArgumentsBufferRange(_vkMdiIndirectBuffer, baseCmd, commandWords, noOverwrite);
             _vkMdiCmdCursor = baseCmd + cmdCount;
+            if (_device.BackendKind == ShaderPreviewBackendKind.Vulkan)
+                _residentVulkanCommands = (_vkMdiIndirectBuffer, cmdCount);
             return baseCmd;
         }
 
@@ -2332,6 +2408,7 @@ internal sealed partial class ShaderPreviewRenderer
 
         private void ResetVulkanMdiSceneBuffers()
         {
+            _residentVulkanCommands = default;
             ReleaseStaticVulkanMdiBuffers();
             ReleaseStaticVulkanCullMdiBuffers();
             if (_vkMdiIndirectBuffer.IsValid)
@@ -2487,6 +2564,7 @@ internal sealed partial class ShaderPreviewRenderer
 
         private void DisposeVulkanMdiResources()
         {
+            _residentVulkanCommands = default;
             ReleaseStaticVulkanMdiBuffers();
             ReleaseStaticVulkanCullMdiBuffers();
             foreach (var handle in _vkFallbackMdiBindlessPipelines.Values)

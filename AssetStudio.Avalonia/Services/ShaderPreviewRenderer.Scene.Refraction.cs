@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
@@ -36,6 +37,13 @@ internal sealed partial class ShaderPreviewRenderer
         private readonly GpuTextureHandle[] _surfaceExtraTargets = new GpuTextureHandle[1];
         private GpuBufferHandle _reflectionFrameBuffer;
         private GpuBufferHandle _reflectionSurfaceBuffer;
+        private ReflectionSurfaceBinding[] _reflectionBindings = [];
+
+        private readonly record struct ReflectionSurfaceBinding(
+            int MeshSlot, ShaderPreviewCull Cull, bool Mirrored,
+            GpuTextureHandle Base, GpuTextureHandle Normal, GpuTextureHandle Mask,
+            GpuSamplerHandle BaseSampler, GpuSamplerHandle NormalSampler, GpuSamplerHandle MaskSampler);
+
         private readonly Dictionary<(ShaderPreviewCull, bool, PreviewVertexLayoutKind, bool), GpuGraphicsPipelineHandle> _reflectionSurfacePipelines = new();
         private bool _hasOpaqueReflectionSurface;
         private GpuTextureHandle _refractionDepthTex;
@@ -47,6 +55,10 @@ internal sealed partial class ShaderPreviewRenderer
         private bool _refractionInitialized;
 
         internal bool LastFrameRefractionActive { get; private set; }
+        internal int SurfaceRecordingWorkers { get; set; }
+        internal bool ForceDisableSurfacePacking { get; set; }
+        internal int LastFramePackedSurfaces { get; private set; }
+        internal int LastFrameSurfaceMaps { get; private set; }
         internal GpuTextureHandle RefractionOutputTexture => _refractionOutputTex;
 
         private static bool IsRefractiveFallbackMaterial(FallbackSceneMaterial fbMat) =>
@@ -188,13 +200,19 @@ internal sealed partial class ShaderPreviewRenderer
             }
             else
                 _device.UpdateBuffer(_reflectionFrameBuffer, MemoryMarshal.CreateReadOnlySpan(ref viewCb, 1));
-            if (!_reflectionSurfaceBuffer.IsValid)
+            bool packSurfaces = _device.BackendKind == ShaderPreviewBackendKind.Vulkan &&
+                !ForceDisableSurfacePacking && EnsureCbRingBuffer();
+            if (!packSurfaces && !_reflectionSurfaceBuffer.IsValid)
             {
                 _reflectionSurfaceBuffer = _device.CreateBuffer<ReflectionSurfaceCb>([default], PreviewBufferKind.Constant, mutable: true);
                 _device.TagBufferCategory(_reflectionSurfaceBuffer, GpuMemoryCategory.ConstantBuffers);
             }
             var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
             var bindState = default(PassBindState);
+            int objectStride = AlignCbRingSize(Unsafe.SizeOf<FallbackObjectCb>());
+            int surfaceStride = AlignCbRingSize(Unsafe.SizeOf<ReflectionSurfaceCb>());
+            int stride = checked(objectStride + surfaceStride);
+            ReflectionSurfaceBinding lastBinding = default;
             bool drew = false;
             try
             {
@@ -217,74 +235,176 @@ internal sealed partial class ShaderPreviewRenderer
 
             void DrawSurfaces(List<Scene3DShaderDraw> draws)
             {
-                foreach (ref readonly var draw in CollectionsMarshal.AsSpan(draws))
+                var items = CollectionsMarshal.AsSpan(draws);
+                if (!packSurfaces)
                 {
-                    token.ThrowIfCancellationRequested();
-                    if (!TryGetMesh(draw.MeshKey, out var mesh) || mesh.Count == 0) continue;
-                    var mirrored = IsMirroredTransform(draw.WorldUnity);
-                    ShaderPreviewCull cull;
-                    GpuTextureHandle baseMap, normalMap, maskMap;
-                    GpuSamplerHandle baseSampler, normalSampler, maskSampler;
-                    FallbackObjectCb obj;
-                    var context = default(DrawContext);
-                    var surface = new ReflectionSurfaceCb { MetallicSmoothnessRemap = new Vec4(0f, 1f, 0f, 1f) };
-                    if (draw.IsFallbackPbr)
+                    foreach (ref readonly var draw in items)
                     {
-                        if (!TryGetFallbackMaterial(draw.MaterialKey, out var mat)
-                            || (transmission && !IsRefractiveFallbackMaterial(mat))) continue;
-                        cull = mat.PipelineStateKey.CullMode;
-                        obj = BuildFallbackObjectCb(in draw, mat, frameCtx, in context, mirrored);
-                        baseMap = mat.BaseMap.Image.IsValid ? mat.BaseMap.Image : _fallbackWhiteTex.Image;
-                        normalMap = mat.NormalMap.Image.IsValid ? mat.NormalMap.Image : _fallbackNormalTex.Image;
-                        maskMap = mat.MaskMap.Image.IsValid ? mat.MaskMap.Image : _fallbackWhiteTex.Image;
-                        baseSampler = mat.MaterialSampler.IsValid ? mat.MaterialSampler : _fallbackLinearWrapSampler;
-                        normalSampler = mat.NormalSampler.IsValid ? mat.NormalSampler : baseSampler;
-                        maskSampler = mat.MaskSampler.IsValid ? mat.MaskSampler : baseSampler;
-                        surface.NormalST = mat.Data.NormalUvScaleOffset;
-                        surface.MaskST = mat.Data.MaskUvScaleOffset;
-                        surface.MetallicSmoothnessRemap = new Vec4(mat.Data.MetallicRemap, mat.Data.SmoothnessRemap.X, mat.Data.SmoothnessRemap.Y);
-                        if (transmission)
-                            surface.OpticalProperties = ResolveTransmissionProperties(mat.Data, mesh.LocalMax - mesh.LocalMin, draw.WorldUnity);
+                        token.ThrowIfCancellationRequested();
+                        if (!PrepareSurface(in draw, out var binding, out var obj, out var surface)) continue;
+                        BindSurface(in binding);
+                        _device.UpdateBuffer(_fallbackObjectCb, MemoryMarshal.CreateReadOnlySpan(ref obj, 1));
+                        _device.UpdateBuffer(_reflectionSurfaceBuffer, MemoryMarshal.CreateReadOnlySpan(ref surface, 1));
+                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, FallbackObjectCb.Slot, _fallbackObjectCb);
+                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, FallbackObjectCb.Slot, _fallbackObjectCb);
+                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 2, _reflectionSurfaceBuffer);
+                        DrawSurface(in binding);
                     }
-                    else
-                    {
-                        // Native transparent shaders consume the unmodified camera textures themselves.
-                        if (transmission || !TryGetMaterial(draw.MaterialKey, out var mat)) continue;
-                        cull = mat.PrimaryCull;
-                        obj = BuildRealMaterialDiagnosticObjectCb(in draw, mat, frameCtx, in context, mirrored,
-                            out baseMap, out normalMap, out maskMap, out _, out baseSampler);
-                        normalSampler = maskSampler = baseSampler;
-                        surface.NormalST = mat.Scene.Values.GetValueOrDefault("_BumpMap_ST", obj.UvScaleOffset);
-                        surface.MaskST = mat.Scene.Values.GetValueOrDefault("_MaskMap_ST", obj.UvScaleOffset);
-                    }
-                    surface.BaseST = obj.UvScaleOffset;
-                    obj.LightmapST = obj.UvScaleOffset = new Vec4(1f, 1f, 0f, 0f);
-                    var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
-                    var pipeline = GetReflectionSurfacePipeline(cull, !mirrored, layout, transmission);
-                    if (!bindState.HasPipeline || bindState.LastPipeline != pipeline)
-                    {
-                        _device.SetRenderPass(new PreviewRenderPassDesc(_reflectionNormalTex,
-                            transmission ? _refractionDepthTex : _depthTexture, pipeline, vpX, vpY, vpW, vpH,
-                            SecondaryColorTarget: _refractionTintTex, AdditionalColorTargets: _surfaceExtraTargets));
-                        bindState.HasPipeline = true;
-                        bindState.LastPipeline = pipeline;
-                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _reflectionFrameBuffer);
-                    }
-                    BindMeshGeometry(in mesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState);
-                    _device.UpdateBuffer(_fallbackObjectCb, MemoryMarshal.CreateReadOnlySpan(ref obj, 1));
-                    _device.UpdateBuffer(_reflectionSurfaceBuffer, MemoryMarshal.CreateReadOnlySpan(ref surface, 1));
-                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, FallbackObjectCb.Slot, _fallbackObjectCb);
-                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, FallbackObjectCb.Slot, _fallbackObjectCb);
-                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 2, _reflectionSurfaceBuffer);
-                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, baseMap);
-                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, normalMap);
-                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, maskMap);
-                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, baseSampler);
-                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, 1, normalSampler);
-                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, 2, maskSampler);
-                    _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
-                    drew = true;
+                    return;
                 }
+
+                int next = 0;
+                while (next < items.Length)
+                {
+                    int available = _cbRingCapacity;
+                    if (_device.Capabilities.SupportsMapNoOverwriteCb && _cbRingOffset > 0 &&
+                        _cbRingCapacity - _cbRingOffset >= stride)
+                        available -= _cbRingOffset;
+                    int capacity = Math.Min(items.Length - next, Math.Max(1, available / stride));
+                    int count = 0, start = 0, offset = 0;
+                    nint mapped = 0;
+                    try
+                    {
+                        while (next < items.Length && count < capacity)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            ref readonly var draw = ref items[next++];
+                            if (!PrepareSurface(in draw, out var binding, out var obj, out var surface)) continue;
+                            if (count == 0)
+                            {
+                                if (_reflectionBindings.Length < capacity)
+                                {
+                                    int grown = Math.Max(capacity, _reflectionBindings.Length * 2);
+                                    _reflectionBindings = new ReflectionSurfaceBinding[Math.Min(grown, Math.Max(1, _cbRingCapacity / stride))];
+                                }
+                                mapped = BeginCbRingChunkMap(checked(capacity * stride), out start);
+                                offset = start;
+                            }
+                            PackStructToRing(mapped, ref offset, in obj);
+                            PackStructToRing(mapped, ref offset, in surface);
+                            _reflectionBindings[count++] = binding;
+                        }
+                    }
+                    finally
+                    {
+                        if (mapped != 0) EndCbRingChunkMap(start, offset);
+                    }
+
+                    if (count == 0) continue;
+                    LastFrameSurfaceMaps++;
+                    LastFramePackedSurfaces += count;
+                    // Each range is consumed before remapping can discard its backing.
+                    IPreviewSurfaceRecorder? recorder = SurfaceRecordingWorkers > 1 && count > 1
+                        ? (IPreviewSurfaceRecorder)_device : null;
+                    recorder?.BeginSurfaceRecording(Math.Min(SurfaceRecordingWorkers, count));
+                    try
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            ref readonly var binding = ref _reflectionBindings[i];
+                            BindSurface(in binding);
+                            int objectOffset = start + i * stride;
+                            _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, FallbackObjectCb.Slot, _cbRingBuffer, objectOffset, objectStride);
+                            _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, FallbackObjectCb.Slot, _cbRingBuffer, objectOffset, objectStride);
+                            _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 2, _cbRingBuffer, objectOffset + objectStride, surfaceStride);
+                            DrawSurface(in binding);
+                        }
+                    }
+                    finally
+                    {
+                        recorder?.EndSurfaceRecording();
+                    }
+                }
+            }
+
+            bool PrepareSurface(in Scene3DShaderDraw draw, out ReflectionSurfaceBinding binding,
+                out FallbackObjectCb obj, out ReflectionSurfaceCb surface)
+            {
+                binding = default;
+                obj = default;
+                surface = default;
+                if (!TryGetMeshSlot(draw.MeshKey, out int meshSlot)) return false;
+                ref readonly var mesh = ref _denseMeshes[meshSlot];
+                if (mesh.Count == 0) return false;
+                var mirrored = IsMirroredTransform(draw.WorldUnity);
+                ShaderPreviewCull cull;
+                GpuTextureHandle baseMap, normalMap, maskMap;
+                GpuSamplerHandle baseSampler, normalSampler, maskSampler;
+                var context = default(DrawContext);
+                surface = new ReflectionSurfaceCb { MetallicSmoothnessRemap = new Vec4(0f, 1f, 0f, 1f) };
+                if (draw.IsFallbackPbr)
+                {
+                    if (!TryGetFallbackMaterial(draw.MaterialKey, out var mat)
+                        || (transmission && !IsRefractiveFallbackMaterial(mat))) return false;
+                    cull = mat.PipelineStateKey.CullMode;
+                    obj = BuildFallbackObjectCb(in draw, mat, frameCtx, in context, mirrored);
+                    baseMap = mat.BaseMap.Image.IsValid ? mat.BaseMap.Image : _fallbackWhiteTex.Image;
+                    normalMap = mat.NormalMap.Image.IsValid ? mat.NormalMap.Image : _fallbackNormalTex.Image;
+                    maskMap = mat.MaskMap.Image.IsValid ? mat.MaskMap.Image : _fallbackWhiteTex.Image;
+                    baseSampler = mat.MaterialSampler.IsValid ? mat.MaterialSampler : _fallbackLinearWrapSampler;
+                    normalSampler = mat.NormalSampler.IsValid ? mat.NormalSampler : baseSampler;
+                    maskSampler = mat.MaskSampler.IsValid ? mat.MaskSampler : baseSampler;
+                    surface.NormalST = mat.Data.NormalUvScaleOffset;
+                    surface.MaskST = mat.Data.MaskUvScaleOffset;
+                    surface.MetallicSmoothnessRemap = new Vec4(mat.Data.MetallicRemap, mat.Data.SmoothnessRemap.X, mat.Data.SmoothnessRemap.Y);
+                    if (transmission)
+                        surface.OpticalProperties = ResolveTransmissionProperties(mat.Data, mesh.LocalMax - mesh.LocalMin, draw.WorldUnity);
+                }
+                else
+                {
+                    // Native transparent shaders consume the unmodified camera textures themselves.
+                    if (transmission || !TryGetMaterial(draw.MaterialKey, out var mat)) return false;
+                    cull = mat.PrimaryCull;
+                    obj = BuildRealMaterialDiagnosticObjectCb(in draw, mat, frameCtx, in context, mirrored,
+                        out baseMap, out normalMap, out maskMap, out _, out baseSampler);
+                    normalSampler = maskSampler = baseSampler;
+                    surface.NormalST = mat.Scene.Values.GetValueOrDefault("_BumpMap_ST", obj.UvScaleOffset);
+                    surface.MaskST = mat.Scene.Values.GetValueOrDefault("_MaskMap_ST", obj.UvScaleOffset);
+                }
+                surface.BaseST = obj.UvScaleOffset;
+                obj.LightmapST = obj.UvScaleOffset = new Vec4(1f, 1f, 0f, 0f);
+                binding = new ReflectionSurfaceBinding(meshSlot, cull, mirrored, baseMap, normalMap, maskMap,
+                    baseSampler, normalSampler, maskSampler);
+                return true;
+            }
+
+            void BindSurface(in ReflectionSurfaceBinding binding)
+            {
+                ref readonly var mesh = ref _denseMeshes[binding.MeshSlot];
+                var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
+                var pipeline = GetReflectionSurfacePipeline(binding.Cull, !binding.Mirrored, layout, transmission);
+                if (!bindState.HasPipeline || bindState.LastPipeline != pipeline)
+                {
+                    _device.SetRenderPass(new PreviewRenderPassDesc(_reflectionNormalTex,
+                        transmission ? _refractionDepthTex : _depthTexture, pipeline, vpX, vpY, vpW, vpH,
+                        SecondaryColorTarget: _refractionTintTex, AdditionalColorTargets: _surfaceExtraTargets));
+                    lastBinding = default;
+                    bindState.HasPipeline = true;
+                    bindState.LastPipeline = pipeline;
+                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _reflectionFrameBuffer);
+                }
+                BindMeshGeometry(in mesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState);
+            }
+
+            void DrawSurface(in ReflectionSurfaceBinding binding)
+            {
+                ref readonly var mesh = ref _denseMeshes[binding.MeshSlot];
+                if (!packSurfaces || lastBinding.Base != binding.Base)
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, binding.Base);
+                if (!packSurfaces || lastBinding.Normal != binding.Normal)
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, binding.Normal);
+                if (!packSurfaces || lastBinding.Mask != binding.Mask)
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, binding.Mask);
+                if (!packSurfaces || lastBinding.BaseSampler != binding.BaseSampler)
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, binding.BaseSampler);
+                if (!packSurfaces || lastBinding.NormalSampler != binding.NormalSampler)
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, 1, binding.NormalSampler);
+                if (!packSurfaces || lastBinding.MaskSampler != binding.MaskSampler)
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, 2, binding.MaskSampler);
+                lastBinding = binding;
+                _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
+                drew = true;
             }
         }
 
@@ -380,6 +500,7 @@ internal sealed partial class ShaderPreviewRenderer
             _reflectionNormalTex = default;
             _reflectionFrameBuffer = default;
             _reflectionSurfaceBuffer = default;
+            _reflectionBindings = [];
             _surfaceExtraTargets[0] = default;
             _hasOpaqueReflectionSurface = false;
             ReleaseTexture(_refractionDepthTex);

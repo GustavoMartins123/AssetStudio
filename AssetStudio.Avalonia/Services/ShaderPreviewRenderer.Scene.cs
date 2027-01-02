@@ -111,6 +111,7 @@ internal sealed partial class ShaderPreviewRenderer
         internal readonly record struct OpaqueDrawSortEntry(ulong High, ulong Low, int Index);
 
         private readonly IShaderPreviewDevice _device;
+        private readonly IPreviewBufferRangeWriter? _bufferRangeWriter;
         private readonly bool _sharedPresentRequested;
         private readonly ScenePresentTargets _presentTargets;
         private readonly SceneFrameReadback _readback;
@@ -657,6 +658,8 @@ internal sealed partial class ShaderPreviewRenderer
         {
             ArgumentNullException.ThrowIfNull(device);
             _device = device;
+            _bufferRangeWriter = device.BackendKind == ShaderPreviewBackendKind.Vulkan && device.Capabilities.SupportsBufferRangeUpdate
+                ? device.BufferRangeWriter : null;
             _sharedPresentRequested = enableSharedPresent;
             _presentTargets = new ScenePresentTargets(device);
             _readback = new SceneFrameReadback(device);
@@ -876,6 +879,10 @@ internal sealed partial class ShaderPreviewRenderer
             token.ThrowIfCancellationRequested();
             _renderCallSeq++;
             LastFrameCbRingMapCount = 0;
+            LastFrameSurfaceMaps = 0;
+            LastFramePackedSurfaces = 0;
+            LastFrameReusedMdiMaterials = 0;
+            LastFrameReusedMdiTextureIndices = 0;
             LastFrameCbRingSliceCount = 0;
             LastFrameDrawCallCount = 0;
             LastFrameInstancedDrawCallCount = 0;

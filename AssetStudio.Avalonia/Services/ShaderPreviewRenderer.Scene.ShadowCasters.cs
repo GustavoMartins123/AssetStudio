@@ -501,12 +501,7 @@ internal sealed partial class ShaderPreviewRenderer
                                                 localInst++;
                                             }
                                             ref readonly var subMesh = ref GetMeshByKey(subMeshKey);
-                                            int cw = chunkMdiCmdCount * 5;
-                                            _cpuMdiCommands[cw] = checked((uint)subMesh.Count);
-                                            _cpuMdiCommands[cw + 1] = checked((uint)(localInst - subStart));
-                                            _cpuMdiCommands[cw + 2] = checked((uint)subMesh.StartIndex);
-                                            _cpuMdiCommands[cw + 3] = 0u;
-                                            _cpuMdiCommands[cw + 4] = checked((uint)subStart);
+                                            WriteInstancedMdiCommand(chunkMdiCmdCount, subMesh.Count, localInst - subStart, subMesh.StartIndex, subStart);
                                             chunkMdiCmdCount++;
                                         }
                                     }
@@ -619,7 +614,7 @@ internal sealed partial class ShaderPreviewRenderer
                 }
 
                 int chunkMdiCmdBase = chunkMdiCmdCount > 0
-                    ? UploadVulkanMdiCommandsArena(_cpuMdiCommands.AsSpan(0, chunkMdiCmdCount * 5))
+                    ? UploadVulkanMdiCommandsArena(chunkMdiCmdCount)
                     : 0;
 
                 _chunkSliceCount = 0;

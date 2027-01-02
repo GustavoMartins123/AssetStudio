@@ -961,7 +961,8 @@ internal sealed partial class ShaderPreviewRenderer
         {
             if (_cbRingOffset > _cbRingLastCommittedOffset)
             {
-                _cbRingFrameBytesConsumed += _cbRingOffset - _cbRingLastCommittedOffset;
+                int length = _cbRingOffset - _cbRingLastCommittedOffset;
+                _cbRingFrameBytesConsumed += length;
             }
             _cbRingLastCommittedOffset = _cbRingOffset;
         }
@@ -1582,9 +1583,12 @@ internal sealed partial class ShaderPreviewRenderer
                 _cbRingConsecutiveUndersizedFrames = 0;
                 BeginCbRingFrameWrapGuard();
             }
+            // Reclaim an idle ring before its first draw. Wrapping later in the same batch
+            // would require a second physical buffer to preserve the earlier draws.
             bool noOverwrite = _cbRingOffset > 0
-                && _cbRingOffset + maxNeededBytes <= _cbRingAllocatedBytes
-                && _device.Capabilities.SupportsMapNoOverwriteCb;
+                && maxNeededBytes <= _cbRingAllocatedBytes - _cbRingOffset
+                && _device.Capabilities.SupportsMapNoOverwriteCb
+                && (_cbRingFrameBytesConsumed != 0 || _bufferRangeWriter?.CanRewindConstantBuffer(_cbRingBuffer) != true);
             if (!noOverwrite)
             {
                 _cbRingOffset = 0;
@@ -1601,6 +1605,8 @@ internal sealed partial class ShaderPreviewRenderer
         {
             int writtenBytes = writeOffset > startOffset ? writeOffset - startOffset : 0;
             _device.UnmapDynamicBuffer(_cbRingBuffer, writtenBytes);
+            if (writtenBytes != 0)
+                _bufferRangeWriter?.RecordMappedWrite(_cbRingBuffer, startOffset, writtenBytes);
             _cbRingOffset = writeOffset;
         }
 

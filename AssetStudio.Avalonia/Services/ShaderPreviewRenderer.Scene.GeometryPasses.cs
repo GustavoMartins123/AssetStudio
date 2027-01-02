@@ -636,6 +636,8 @@ internal sealed partial class ShaderPreviewRenderer
                                 }
                                 else
                                 {
+                                    // PBR batches append and patch instance counts and draw-data bases in place.
+                                    _residentVulkanCommands = default;
                                     EnsureArrayCapacity(ref _cpuMdiCommands, (chunkMdiCmdCount + 1) * 5, 1280);
                                     int cmdW0 = chunkMdiCmdCount * 5;
                                     _cpuMdiCommands[cmdW0] = checked((uint)firstMesh.Count);
@@ -844,12 +846,7 @@ internal sealed partial class ShaderPreviewRenderer
                                                 localInst++;
                                             }
                                             ref readonly var subMesh = ref GetMeshByKey(subMeshKey);
-                                            int cw = chunkMdiCmdCount * 5;
-                                            _cpuMdiCommands[cw] = checked((uint)subMesh.Count);
-                                            _cpuMdiCommands[cw + 1] = checked((uint)(localInst - subStart));
-                                            _cpuMdiCommands[cw + 2] = checked((uint)subMesh.StartIndex);
-                                            _cpuMdiCommands[cw + 3] = 0u;
-                                            _cpuMdiCommands[cw + 4] = checked((uint)subStart);
+                                            WriteInstancedMdiCommand(chunkMdiCmdCount, subMesh.Count, localInst - subStart, subMesh.StartIndex, subStart);
                                             chunkMdiCmdCount++;
                                         }
                                     }
@@ -1055,7 +1052,7 @@ internal sealed partial class ShaderPreviewRenderer
                 }
                 if (chunkMdiCmdCount > 0)
                 {
-                    chunkMdiCmdBase = UploadVulkanMdiCommandsArena(_cpuMdiCommands.AsSpan(0, chunkMdiCmdCount * 5));
+                    chunkMdiCmdBase = UploadVulkanMdiCommandsArena(chunkMdiCmdCount);
                 }
                 if (chunkD3d12FallbackCmdCount > 0)
                 {
