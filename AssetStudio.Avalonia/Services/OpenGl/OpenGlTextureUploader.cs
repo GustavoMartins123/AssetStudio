@@ -936,7 +936,6 @@ internal sealed unsafe class OpenGlTextureUploader(
         const uint GL_ACTIVE_TEXTURE = 0x84E0;
         const uint GL_SAMPLER_BINDING = 0x8919;
         const uint GL_VIEWPORT = 0x0BA2;
-        const uint GL_COLOR_WRITEMASK = 0x0C23;
         const uint GL_DEPTH_WRITEMASK = 0x0B72;
         const uint GL_DEPTH_FUNC = 0x0B74;
 
@@ -1028,13 +1027,10 @@ internal sealed unsafe class OpenGlTextureUploader(
         int savedTex0 = _gl.GetInteger(texBindingPname);
         int* savedViewport = stackalloc int[4];
         _gl.GetIntegerv(GL_VIEWPORT, savedViewport);
-        int* savedColorMask = stackalloc int[4];
-        _gl.GetIntegerv(GL_COLOR_WRITEMASK, savedColorMask);
         int savedDepthMask = _gl.GetInteger(GL_DEPTH_WRITEMASK);
         int savedDepthFunc = _gl.GetInteger(GL_DEPTH_FUNC);
         bool savedDepthTest = _glIsEnabled != null && _glIsEnabled(GlDispatchTable.GL_DEPTH_TEST) != 0;
         bool savedCull = _glIsEnabled != null && _glIsEnabled(GlDispatchTable.GL_CULL_FACE) != 0;
-        bool savedBlend = _glIsEnabled != null && _glIsEnabled(GlDispatchTable.GL_BLEND) != 0;
         bool savedScissor = _glIsEnabled != null && _glIsEnabled(GlDispatchTable.GL_SCISSOR_TEST) != 0;
         bool savedStencil = _glIsEnabled != null && _glIsEnabled(GlDispatchTable.GL_STENCIL_TEST) != 0;
         bool savedSrgb = _glIsEnabled != null && _glIsEnabled(GlDispatchTable.GL_FRAMEBUFFER_SRGB) != 0;
@@ -1045,12 +1041,10 @@ internal sealed unsafe class OpenGlTextureUploader(
             _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, _shadowMirrorFbo);
             _gl.DrawBuffer(GlDispatchTable.GL_NONE);
             _gl.Viewport(0, 0, width, height);
-            _gl.ColorMask(0, 0, 0, 0);
             _gl.DepthMask(1);
             _gl.Enable(GlDispatchTable.GL_DEPTH_TEST);
             _gl.DepthFunc(GlDispatchTable.GL_ALWAYS);
             _gl.Disable(GlDispatchTable.GL_CULL_FACE);
-            _gl.Disable(GlDispatchTable.GL_BLEND);
             _gl.Disable(GlDispatchTable.GL_SCISSOR_TEST);
             _gl.Disable(GlDispatchTable.GL_STENCIL_TEST);
             _gl.Disable(GlDispatchTable.GL_FRAMEBUFFER_SRGB);
@@ -1135,16 +1129,10 @@ internal sealed unsafe class OpenGlTextureUploader(
             _gl.BindTexture(target, (uint)savedTex0);
             _gl.ActiveTexture((uint)savedActiveTex);
             _gl.Viewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
-            _gl.ColorMask(
-                savedColorMask[0] != 0 ? (byte)1 : (byte)0,
-                savedColorMask[1] != 0 ? (byte)1 : (byte)0,
-                savedColorMask[2] != 0 ? (byte)1 : (byte)0,
-                savedColorMask[3] != 0 ? (byte)1 : (byte)0);
             _gl.DepthMask(savedDepthMask != 0 ? (byte)1 : (byte)0);
             _gl.DepthFunc((uint)savedDepthFunc);
             if (savedDepthTest) _gl.Enable(GlDispatchTable.GL_DEPTH_TEST); else _gl.Disable(GlDispatchTable.GL_DEPTH_TEST);
             if (savedCull) _gl.Enable(GlDispatchTable.GL_CULL_FACE); else _gl.Disable(GlDispatchTable.GL_CULL_FACE);
-            if (savedBlend) _gl.Enable(GlDispatchTable.GL_BLEND); else _gl.Disable(GlDispatchTable.GL_BLEND);
             if (savedScissor) _gl.Enable(GlDispatchTable.GL_SCISSOR_TEST); else _gl.Disable(GlDispatchTable.GL_SCISSOR_TEST);
             if (savedStencil) _gl.Enable(GlDispatchTable.GL_STENCIL_TEST); else _gl.Disable(GlDispatchTable.GL_STENCIL_TEST);
             if (savedSrgb) _gl.Enable(GlDispatchTable.GL_FRAMEBUFFER_SRGB); else _gl.Disable(GlDispatchTable.GL_FRAMEBUFFER_SRGB);

@@ -603,8 +603,9 @@ public sealed class DxbcTranspilerTests(ITestOutputHelper output)
             Assert.NotNull(prog.TessEvaluation);
             Assert.Equal(3, prog.TessellationControlPoints);
             Assert.Contains("layout(vertices = 3) out;", prog.TessControl!.GlslSource, StringComparison.Ordinal);
-            Assert.Contains("gl_TessLevelOuter[0]", prog.TessControl.GlslSource, StringComparison.Ordinal);
-            Assert.Contains("layout(triangles,", prog.TessEvaluation!.GlslSource, StringComparison.Ordinal);
+            Assert.Contains("opc0.x = 2.0;", prog.TessControl.GlslSource, StringComparison.Ordinal);
+            Assert.Contains("gl_TessLevelOuter[0] = opc0.x;", prog.TessControl.GlslSource, StringComparison.Ordinal);
+            Assert.Contains("layout(triangles, equal_spacing, ccw) in;", prog.TessEvaluation!.GlslSource, StringComparison.Ordinal);
             Assert.Contains("gl_TessCoord", prog.TessEvaluation.GlslSource, StringComparison.Ordinal);
             glCompiler?.AssertGraphicsProgramCompilesAndLinks(prog, $"Hull+Domain Tessellation (GLSL {profile.GlslVersion})");
         }

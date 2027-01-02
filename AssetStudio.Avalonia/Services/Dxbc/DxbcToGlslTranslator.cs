@@ -244,7 +244,8 @@ internal static class DxbcToGlslTranslator
                 outputPatchInterface: null,
                 applyClipTransform: gsProgram == null,
                 emitLayerToVarying: false,
-                hasAppendBuffer: false);
+                hasAppendBuffer: false,
+                hullProgram: hsProgram);
             tesStage = new TranslatedGlslStage(DxbcShaderStage.Domain, tesEmitter.Emit(out _, out _, out _));
         }
 
@@ -638,6 +639,7 @@ internal static class DxbcToGlslTranslator
         private readonly bool _emitLayerToVarying;
         private readonly bool _hasAppendBuffer;
         private readonly SharedTextureSlots? _sharedTextures;
+        private readonly DxbcProgram? _hullProgram;
         private readonly string _prefix;
 
         private readonly Dictionary<int, DxbcResourceDecl> _resourcesBySlot = [];
@@ -668,6 +670,9 @@ internal static class DxbcToGlslTranslator
         private readonly List<(uint Register, uint SemanticIndex, byte Mask)> _clipDistOutputs = [];
         private readonly List<(uint Register, uint SemanticIndex, byte Mask)> _cullDistOutputs = [];
         private bool _writesDepth;
+        private bool _inHullPatchPhase;
+        private bool _usePatchOutputArray;
+        private uint _patchOutputArrayLength;
         private readonly Dictionary<uint, int> _psTargetRegs = [];
         private int _indent = 1;
 
@@ -690,10 +695,12 @@ internal static class DxbcToGlslTranslator
             bool applyClipTransform,
             bool emitLayerToVarying,
             bool hasAppendBuffer,
-            SharedTextureSlots? sharedTextures = null)
+            SharedTextureSlots? sharedTextures = null,
+            DxbcProgram? hullProgram = null)
         {
             _program = program;
             _sharedTextures = sharedTextures;
+            _hullProgram = hullProgram;
             _profile = profile;
             _allocator = allocator;
             _uboBindings = uboBindings;
@@ -872,6 +879,41 @@ internal static class DxbcToGlslTranslator
             foreach (var pc in _program.PatchConstants)
             {
                 _patchOutputRegs.Add(pc.Register);
+            }
+
+            if (_program.Stage == DxbcShaderStage.Hull && _patchOutputRegs.Count > 0)
+            {
+                bool inPatchPhase = false;
+                uint maxPatchReg = 0;
+                foreach (uint reg in _patchOutputRegs)
+                {
+                    if (reg > maxPatchReg) maxPatchReg = reg;
+                }
+                foreach (var inst in _program.Instructions)
+                {
+                    if (inst.Opcode is DxbcOpcode.HsDecls or DxbcOpcode.HsControlPointPhase)
+                    {
+                        inPatchPhase = false;
+                        continue;
+                    }
+                    if (inst.Opcode is DxbcOpcode.HsForkPhase or DxbcOpcode.HsJoinPhase)
+                    {
+                        inPatchPhase = true;
+                        continue;
+                    }
+                    if (!inPatchPhase) continue;
+                    foreach (var op in inst.Operands)
+                    {
+                        if (op.Type is DxbcOperandType.Output or DxbcOperandType.InputPatchConstant
+                            && op.Indices.Length > 0 && op.Indices[0].IsRelative)
+                        {
+                            _usePatchOutputArray = true;
+                            _patchOutputArrayLength = maxPatchReg + 1u;
+                            break;
+                        }
+                    }
+                    if (_usePatchOutputArray) break;
+                }
             }
 
             bool graphics = _program.Stage != DxbcShaderStage.Compute;
@@ -1262,20 +1304,40 @@ internal static class DxbcToGlslTranslator
                     break;
                 case DxbcShaderStage.Domain:
                 {
-                    string domain = _program.TessellatorDomain switch
+                    var tessDomain = _program.TessellatorDomain != DxbcTessellatorDomain.Undefined
+                        ? _program.TessellatorDomain
+                        : (_hullProgram?.TessellatorDomain ?? DxbcTessellatorDomain.Triangle);
+                    string domain = tessDomain switch
                     {
                         DxbcTessellatorDomain.Quad => "quads",
                         DxbcTessellatorDomain.Isoline => "isolines",
                         _ => "triangles"
                     };
-                    string spacing = _program.TessellatorPartitioning switch
+                    var tessPartitioning = _program.TessellatorPartitioning != DxbcTessellatorPartitioning.Undefined
+                        ? _program.TessellatorPartitioning
+                        : (_hullProgram?.TessellatorPartitioning ?? DxbcTessellatorPartitioning.Integer);
+                    string spacing = tessPartitioning switch
                     {
                         DxbcTessellatorPartitioning.FractionalOdd => "fractional_odd_spacing",
                         DxbcTessellatorPartitioning.FractionalEven => "fractional_even_spacing",
                         _ => "equal_spacing"
                     };
-                    string winding = _program.TessellatorOutputPrimitive == DxbcTessellatorOutputPrimitive.TriangleCcw ? "ccw" : "cw";
-                    sb.AppendLine($"layout({domain}, {spacing}, {winding}) in;");
+                    var tessOutputPrimitive = _program.TessellatorOutputPrimitive != DxbcTessellatorOutputPrimitive.Undefined
+                        ? _program.TessellatorOutputPrimitive
+                        : (_hullProgram?.TessellatorOutputPrimitive ?? DxbcTessellatorOutputPrimitive.TriangleCw);
+                    if (tessOutputPrimitive == DxbcTessellatorOutputPrimitive.Point)
+                    {
+                        sb.AppendLine($"layout({domain}, {spacing}, point_mode) in;");
+                    }
+                    else if (tessDomain == DxbcTessellatorDomain.Isoline || tessOutputPrimitive == DxbcTessellatorOutputPrimitive.Line)
+                    {
+                        sb.AppendLine($"layout({domain}, {spacing}) in;");
+                    }
+                    else
+                    {
+                        string winding = tessOutputPrimitive == DxbcTessellatorOutputPrimitive.TriangleCcw ? "cw" : "ccw";
+                        sb.AppendLine($"layout({domain}, {spacing}, {winding}) in;");
+                    }
                     break;
                 }
             }
@@ -1746,9 +1808,17 @@ internal static class DxbcToGlslTranslator
 
             if (_program.Stage == DxbcShaderStage.Hull)
             {
-                foreach (uint reg in _patchOutputRegs.OrderBy(r => r))
+                sb.AppendLine("uint dxbc_phase_inst = 0u;");
+                if (_usePatchOutputArray)
                 {
-                    sb.AppendLine($"vec4 opc{reg} = vec4(0.0);");
+                    sb.AppendLine($"vec4 opc_arr[{_patchOutputArrayLength}];");
+                }
+                else
+                {
+                    foreach (uint reg in _patchOutputRegs.OrderBy(r => r))
+                    {
+                        sb.AppendLine($"vec4 opc{reg} = vec4(0.0);");
+                    }
                 }
             }
 
@@ -1855,7 +1925,15 @@ internal static class DxbcToGlslTranslator
             {
                 sb.AppendLine($"void dxbc_fork_{f}() {{");
                 _indent = 1;
-                EmitInstructionRange(sb, forkPhases[f].Start, forkPhases[f].End);
+                _inHullPatchPhase = true;
+                try
+                {
+                    EmitInstructionRange(sb, forkPhases[f].Start, forkPhases[f].End);
+                }
+                finally
+                {
+                    _inHullPatchPhase = false;
+                }
                 sb.AppendLine("}");
             }
 
@@ -1863,7 +1941,15 @@ internal static class DxbcToGlslTranslator
             {
                 sb.AppendLine($"void dxbc_join_{j}() {{");
                 _indent = 1;
-                EmitInstructionRange(sb, joinPhases[j].Start, joinPhases[j].End);
+                _inHullPatchPhase = true;
+                try
+                {
+                    EmitInstructionRange(sb, joinPhases[j].Start, joinPhases[j].End);
+                }
+                finally
+                {
+                    _inHullPatchPhase = false;
+                }
                 sb.AppendLine("}");
             }
 
@@ -1901,23 +1987,54 @@ internal static class DxbcToGlslTranslator
 
             sb.AppendLine("    barrier();");
             sb.AppendLine("    if (gl_InvocationID == 0) {");
-            for (int f = 0; f < forkPhases.Count; f++) sb.AppendLine($"        dxbc_fork_{f}();");
-            for (int j = 0; j < joinPhases.Count; j++) sb.AppendLine($"        dxbc_join_{j}();");
+            if (_usePatchOutputArray)
+            {
+                sb.AppendLine($"        for (uint dxbc_i = 0u; dxbc_i < {_patchOutputArrayLength}u; dxbc_i++) opc_arr[dxbc_i] = vec4(0.0);");
+            }
+            for (int f = 0; f < forkPhases.Count; f++)
+            {
+                uint instCount = _program.HsForkPhaseInstanceCounts != null && f < _program.HsForkPhaseInstanceCounts.Count
+                    ? _program.HsForkPhaseInstanceCounts[f]
+                    : 1u;
+                if (instCount > 1u)
+                {
+                    sb.AppendLine($"        for (dxbc_phase_inst = 0u; dxbc_phase_inst < {instCount}u; dxbc_phase_inst++) {{ dxbc_fork_{f}(); }}");
+                }
+                else
+                {
+                    sb.AppendLine($"        dxbc_phase_inst = 0u; dxbc_fork_{f}();");
+                }
+            }
+            for (int j = 0; j < joinPhases.Count; j++)
+            {
+                uint instCount = _program.HsJoinPhaseInstanceCounts != null && j < _program.HsJoinPhaseInstanceCounts.Count
+                    ? _program.HsJoinPhaseInstanceCounts[j]
+                    : 1u;
+                if (instCount > 1u)
+                {
+                    sb.AppendLine($"        for (dxbc_phase_inst = 0u; dxbc_phase_inst < {instCount}u; dxbc_phase_inst++) {{ dxbc_join_{j}(); }}");
+                }
+                else
+                {
+                    sb.AppendLine($"        dxbc_phase_inst = 0u; dxbc_join_{j}();");
+                }
+            }
             foreach (var pc in _program.PatchConstants)
             {
+                string opcRef = _usePatchOutputArray ? $"opc_arr[{pc.Register}]" : $"opc{pc.Register}";
                 if (pc.SystemValue == DxbcSystemValue.FinalTriEdgeTessFactor || pc.SystemValue == DxbcSystemValue.FinalQuadEdgeTessFactor)
                 {
                     string comp = CompChar(FirstMaskBit(pc.Mask));
-                    sb.AppendLine($"        gl_TessLevelOuter[{pc.SemanticIndex}] = opc{pc.Register}.{comp};");
+                    sb.AppendLine($"        gl_TessLevelOuter[{pc.SemanticIndex}] = {opcRef}.{comp};");
                 }
                 else if (pc.SystemValue == DxbcSystemValue.FinalTriInsideTessFactor || pc.SystemValue == DxbcSystemValue.FinalQuadInsideTessFactor)
                 {
                     string comp = CompChar(FirstMaskBit(pc.Mask));
-                    sb.AppendLine($"        gl_TessLevelInner[{pc.SemanticIndex}] = opc{pc.Register}.{comp};");
+                    sb.AppendLine($"        gl_TessLevelInner[{pc.SemanticIndex}] = {opcRef}.{comp};");
                 }
                 else if (_outputPatchInterface != null && _outputPatchInterface.ByRegister.TryGetValue(pc.Register, out var patchSlot))
                 {
-                    sb.AppendLine($"        {patchSlot.GlslName} = opc{pc.Register};");
+                    sb.AppendLine($"        {patchSlot.GlslName} = {opcRef};");
                 }
             }
             sb.AppendLine("    }");
@@ -3939,8 +4056,8 @@ internal static class DxbcToGlslTranslator
             {
                 DxbcOperandType.Temp => $"r{dst.Indices[0].Immediate}",
                 DxbcOperandType.IndexableTemp => $"x{dst.Indices[0].Immediate}[{FormatIndex(dst.Indices[1])}]",
-                DxbcOperandType.Output => _program.Stage == DxbcShaderStage.Hull && _patchOutputRegs.Contains(dst.Indices[0].Immediate) && !_outputRegs.Contains(dst.Indices[0].Immediate)
-                    ? $"opc{dst.Indices[0].Immediate}" : $"o{dst.Indices[0].Immediate}",
+                DxbcOperandType.Output => _program.Stage == DxbcShaderStage.Hull && _inHullPatchPhase
+                    ? FormatPatchOutputReg(dst) : $"o{dst.Indices[0].Immediate}",
                 DxbcOperandType.OutputControlPoint => $"o{dst.Indices[1].Immediate}",
                 _ => throw new NotSupportedException($"Unsupported DXBC destination operand {dst.Type}.")
             };
@@ -4015,7 +4132,9 @@ internal static class DxbcToGlslTranslator
             DxbcOperandType.InputControlPoint => FormatIndexedInputSource(op),
             DxbcOperandType.InputPatchConstant => FormatPatchConstantInput(op),
             DxbcOperandType.InputDomainPoint => "vec4(gl_TessCoord, 0.0)",
-            DxbcOperandType.Output => $"o{op.Indices[0].Immediate}",
+            DxbcOperandType.Output => _program.Stage == DxbcShaderStage.Hull && _inHullPatchPhase
+                ? FormatPatchOutputReg(op) : $"o{op.Indices[0].Immediate}",
+            DxbcOperandType.OutputControlPoint => FormatHullOutputControlPointSource(op),
             _ => throw new NotSupportedException($"Unsupported DXBC float source operand {op.Type}.")
         };
 
@@ -4047,9 +4166,36 @@ internal static class DxbcToGlslTranslator
             return "vec4(0.0)";
         }
 
+        private string FormatHullOutputControlPointSource(DxbcOperand op)
+        {
+            string cpIdx = FormatIndex(op.Indices[0]);
+            uint reg = op.Indices[1].Immediate;
+            if (_outputInterface != null)
+            {
+                if (_outputInterface.PositionRegister == reg)
+                {
+                    return $"gl_out[{cpIdx}].gl_Position";
+                }
+                if (_outputInterface.ByRegister.TryGetValue(reg, out var slot))
+                {
+                    return $"{slot.GlslName}[{cpIdx}]";
+                }
+            }
+            return "vec4(0.0)";
+        }
+
+        private string FormatPatchOutputReg(DxbcOperand op) =>
+            _usePatchOutputArray
+                ? $"opc_arr[{FormatIndex(op.Indices[0])}]"
+                : $"opc{op.Indices[0].Immediate}";
+
         private string FormatPatchConstantInput(DxbcOperand op)
         {
             uint reg = op.Indices[0].Immediate;
+            if (_program.Stage == DxbcShaderStage.Hull && _inHullPatchPhase)
+            {
+                return FormatPatchOutputReg(op);
+            }
             if (_producerPatchInterface != null && _producerPatchInterface.ByRegister.TryGetValue(reg, out var patchSlot))
             {
                 return patchSlot.GlslName;
@@ -4075,7 +4221,7 @@ internal static class DxbcToGlslTranslator
                 DxbcOperandType.OutputControlPointId => "uvec4(uint(gl_InvocationID))",
                 DxbcOperandType.InputPrimitiveId => "uvec4(uint(gl_PrimitiveID))",
                 DxbcOperandType.InputGsInstanceId => "uvec4(uint(gl_InvocationID))",
-                DxbcOperandType.InputForkInstanceId or DxbcOperandType.InputJoinInstanceId => "uvec4(0u)",
+                DxbcOperandType.InputForkInstanceId or DxbcOperandType.InputJoinInstanceId => "uvec4(dxbc_phase_inst)",
                 DxbcOperandType.InputCoverageMask => "uvec4(uint(gl_SampleMaskIn[0]))",
                 _ => "uvec4(0u)"
             };

@@ -26,6 +26,8 @@ internal sealed class DxbcDeclarationState
     internal DxbcPrimitiveTopologyType GsInputPrimitive = DxbcPrimitiveTopologyType.Undefined;
     internal DxbcOutputTopology GsOutputTopology = DxbcOutputTopology.Undefined;
     internal uint GsMaxOutputVertices;
+    internal List<uint> HsForkPhaseInstanceCounts { get; } = [];
+    internal List<uint> HsJoinPhaseInstanceCounts { get; } = [];
 }
 
 internal static class DxbcDeclarationParser
@@ -404,14 +406,26 @@ internal static class DxbcDeclarationParser
                 state.TessOutputPrimitive = (DxbcTessellatorOutputPrimitive)(controls & 0x7u);
                 break;
 
+            case DxbcOpcode.DclHsForkPhaseInstanceCount:
+                if (cursor < instEnd && state.HsForkPhaseInstanceCounts.Count > 0)
+                {
+                    state.HsForkPhaseInstanceCounts[^1] = Math.Max(1u, words[cursor]);
+                }
+                break;
+
+            case DxbcOpcode.DclHsJoinPhaseInstanceCount:
+                if (cursor < instEnd && state.HsJoinPhaseInstanceCounts.Count > 0)
+                {
+                    state.HsJoinPhaseInstanceCounts[^1] = Math.Max(1u, words[cursor]);
+                }
+                break;
+
             case DxbcOpcode.DclIndexRange:
             case DxbcOpcode.DclStream:
             case DxbcOpcode.DclFunctionBody:
             case DxbcOpcode.DclFunctionTable:
             case DxbcOpcode.DclInterface:
             case DxbcOpcode.DclHsMaxTessFactor:
-            case DxbcOpcode.DclHsForkPhaseInstanceCount:
-            case DxbcOpcode.DclHsJoinPhaseInstanceCount:
             case DxbcOpcode.DclGsInstanceCount:
                 break;
         }

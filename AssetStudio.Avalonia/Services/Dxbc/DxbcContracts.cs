@@ -334,6 +334,8 @@ internal sealed record DxbcProgram(
     IReadOnlyList<DxbcInstruction> Instructions)
 {
     public DxbcRdefInfo? Rdef { get; init; }
+    public IReadOnlyList<uint>? HsForkPhaseInstanceCounts { get; init; }
+    public IReadOnlyList<uint>? HsJoinPhaseInstanceCounts { get; init; }
     public bool UsesDiscard { get; } = ComputeUsesDiscard(Stage, Instructions);
 
     private static bool ComputeUsesDiscard(DxbcShaderStage stage, IReadOnlyList<DxbcInstruction> instructions)

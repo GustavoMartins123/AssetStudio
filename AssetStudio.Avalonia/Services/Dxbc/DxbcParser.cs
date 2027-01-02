@@ -214,6 +214,15 @@ internal static class DxbcParser
                 continue;
             }
 
+            if (opcode == DxbcOpcode.HsForkPhase)
+            {
+                declState.HsForkPhaseInstanceCounts.Add(1u);
+            }
+            else if (opcode == DxbcOpcode.HsJoinPhase)
+            {
+                declState.HsJoinPhaseInstanceCounts.Add(1u);
+            }
+
             var operands = new List<DxbcOperand>();
             while (cursor < instEnd)
             {
@@ -273,7 +282,9 @@ internal static class DxbcParser
             declState.GsMaxOutputVertices,
             instructions)
         {
-            Rdef = rdef
+            Rdef = rdef,
+            HsForkPhaseInstanceCounts = declState.HsForkPhaseInstanceCounts.Count > 0 ? declState.HsForkPhaseInstanceCounts : null,
+            HsJoinPhaseInstanceCounts = declState.HsJoinPhaseInstanceCounts.Count > 0 ? declState.HsJoinPhaseInstanceCounts : null
         };
     }
 

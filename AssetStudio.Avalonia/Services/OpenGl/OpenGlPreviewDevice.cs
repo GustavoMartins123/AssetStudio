@@ -138,6 +138,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     private uint _zeroFallbackBuffer;
     private uint _zeroFallbackUavBuffer;
     private uint _zeroFallbackTbo;
+    private uint _defaultFallbackSampler;
+    private uint _defaultFallbackShadowSampler;
     private readonly Dictionary<ZeroFallbackTextureKey, (uint Texture, long Bytes)> _zeroFallbackTextures = new();
     private long _zeroFallbackTextureBytes;
 
@@ -2174,6 +2176,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     private void ApplyGraphicsBindings(GlGraphicsPipelineResource pipeline)
     {
+        UseProgram(pipeline.EffectiveProgram);
         bool pipelineChanged = !ReferenceEquals(_lastAppliedGraphicsPipeline, pipeline)
             || (_bindingDirty & GlBindingDirtyFlags.Pipeline) != 0;
         bool needUniforms = pipelineChanged || (_bindingDirty & GlBindingDirtyFlags.Uniforms) != 0;
@@ -2245,8 +2248,6 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             }
             else
             {
-                if (generated)
-                    throw new InvalidDataException($"Missing {stage} buffer {ub.DxbcSlot} for {ub.GlslBlockName}.");
                 long requestedBytes = Math.Max(16L, (long)ub.Vec4Count * 16L);
                 nint size = (nint)Math.Min(requestedBytes, ZeroFallbackBufferBytes);
                 BindUniformBufferRange((uint)ub.BindingPoint, EnsureZeroFallbackBuffer(), 0, size);
@@ -2271,9 +2272,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 var tex = _resources.GetTexture(texHandle);
                 if (tex.Target != expectedTarget)
                 {
-                    if (generated)
-                        throw new InvalidDataException($"Texture {cs.TextureSlot} does not match {cs.Dimension} for {cs.GlslUniformName}.");
                     finalTarget = expectedTarget;
+                    SetActiveTextureUnit(unit);
                     finalTexture = EnsureZeroFallbackTexture(expectedTarget, cs.IsShadowComparison, cs.ReturnType);
                     boundFallback = true;
                 }
@@ -2287,6 +2287,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     if (tex.ShadowDepthMirror == 0 || tex.ShadowDepthMirrorDirty)
                     {
                         uint oldMirror = tex.ShadowDepthMirror;
+                        SetActiveTextureUnit(unit);
                         try
                         {
                             finalTexture = _textureUploader.EnsureShadowDepthMirror(tex);
@@ -2337,21 +2338,26 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             }
             else
             {
-                if (generated)
-                    throw new InvalidDataException($"Missing {stage} texture {cs.TextureSlot} for {cs.GlslUniformName}.");
                 finalTarget = expectedTarget;
+                SetActiveTextureUnit(unit);
                 finalTexture = EnsureZeroFallbackTexture(expectedTarget, cs.IsShadowComparison, cs.ReturnType);
                 boundFallback = true;
             }
 
             BindTextureOnUnit(unit, finalTarget, finalTexture);
-            uint finalSampler = 0;
+            uint finalSampler;
             if (!boundFallback && cs.SamplerSlot >= 0 && _boundSamplers.TryGetValue((stage, cs.SamplerSlot), out var samplerHandle) && samplerHandle.IsValid)
             {
                 finalSampler = _resources.GetSampler(samplerHandle).GlSampler;
             }
-            else if (generated && cs.SamplerSlot >= 0)
-                throw new InvalidDataException($"Missing {stage} sampler {cs.SamplerSlot} for {cs.GlslUniformName}.");
+            else if (!boundFallback && cs.SamplerSlot >= 0)
+            {
+                finalSampler = EnsureDefaultFallbackSampler(cs.IsShadowComparison);
+            }
+            else
+            {
+                finalSampler = 0;
+            }
             BindSamplerOnUnit(unit, finalSampler);
         }
     }
@@ -2407,11 +2413,12 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 ResolveStructuredGlIds(src, out uint glBuf, out uint tboTex);
                 if (sb.UsesTextureBuffer)
                 {
+                    uint unit = (uint)sb.TextureUnit;
                     if (tboTex == 0)
                     {
+                        SetActiveTextureUnit(unit);
                         tboTex = EnsureTboForSource(src);
                     }
-                    uint unit = (uint)sb.TextureUnit;
                     BindTextureOnUnit(unit, GlDispatchTable.GL_TEXTURE_BUFFER, tboTex);
                     BindSamplerOnUnit(unit, 0);
                 }
@@ -2420,11 +2427,10 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     BindStorageBufferBase((uint)sb.BindingPoint, glBuf);
                 }
             }
-            else if (generated)
-                throw new InvalidDataException($"Missing {stage} storage buffer {sb.DxbcSlot} for {sb.GlslName}.");
             else if (sb.UsesTextureBuffer)
             {
                 uint unit = (uint)sb.TextureUnit;
+                SetActiveTextureUnit(unit);
                 uint tbo = EnsureZeroFallbackTbo();
                 BindTextureOnUnit(unit, GlDispatchTable.GL_TEXTURE_BUFFER, tbo);
                 BindSamplerOnUnit(unit, 0);
@@ -2485,6 +2491,37 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 throw;
             }
         });
+    }
+
+    private uint EnsureDefaultFallbackSampler(bool isShadowComparison)
+    {
+        ref uint slot = ref isShadowComparison ? ref _defaultFallbackShadowSampler : ref _defaultFallbackSampler;
+        if (slot != 0)
+        {
+            return slot;
+        }
+        uint sampler = _gl.GenSampler();
+        try
+        {
+            _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)GlDispatchTable.GL_LINEAR);
+            _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_LINEAR);
+            _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+            _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+            _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_R, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+            if (isShadowComparison)
+            {
+                _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_COMPARE_MODE, (int)GlDispatchTable.GL_COMPARE_REF_TO_TEXTURE);
+                _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_COMPARE_FUNC, (int)GlDispatchTable.GL_LEQUAL);
+            }
+            _gl.CheckError("EnsureDefaultFallbackSampler");
+            slot = sampler;
+            return sampler;
+        }
+        catch
+        {
+            if (sampler != 0) _gl.DeleteSampler(sampler);
+            throw;
+        }
     }
 
     private uint EnsureZeroFallbackTbo()
@@ -3442,6 +3479,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 try { _pipelines?.DisposePrograms(); }
                 catch (Exception ex) { AssetStudio.Logger.Warning($"OpenGlPipelineCompiler program dispose failed: {ex.Message}"); }
                 if (_zeroFallbackTbo != 0) try { _gl.DeleteTexture(_zeroFallbackTbo); } catch { }
+                if (_defaultFallbackSampler != 0) try { _gl.DeleteSampler(_defaultFallbackSampler); } catch { }
+                if (_defaultFallbackShadowSampler != 0) try { _gl.DeleteSampler(_defaultFallbackShadowSampler); } catch { }
                 foreach (var fallbackTex in _zeroFallbackTextures.Values)
                 {
                     if (fallbackTex.Texture != 0) try { _gl.DeleteTexture(fallbackTex.Texture); } catch { }
@@ -3488,6 +3527,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _boundComputeOutputTextureMips.Clear();
             _boundTextureMips.Clear();
             _zeroFallbackTbo = 0;
+            _defaultFallbackSampler = 0;
+            _defaultFallbackShadowSampler = 0;
             _zeroFallbackTextures.Clear();
             _zeroFallbackTextureBytes = 0L;
             _zeroFallbackBuffer = 0;
