@@ -237,6 +237,44 @@ internal sealed class EphemeralObjectMaterializer
         }
     }
 
+    public static LightProbes? TryMaterializeLightProbesReadOnly(
+        SerializedFile sf,
+        long pathId,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (sf.TryGetObject(pathId, out var existing))
+        {
+            return existing as LightProbes;
+        }
+
+        var reader = sf.reader;
+        if (reader == null || sf.ObjectInfoDic == null || !sf.ObjectInfoDic.TryGetValue(pathId, out var info) || info == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var localReader = reader.Clone();
+            var objectReader = new ObjectReader(localReader, sf, info);
+            if (objectReader.type != ClassIDType.LightProbes)
+            {
+                return null;
+            }
+
+            return new LightProbes(objectReader, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or IOException or InvalidDataException)
+        {
+            return null;
+        }
+    }
+
     public bool TryResolveShaderInMainReadOnly(Material material, out Shader? shader)
     {
         shader = null;

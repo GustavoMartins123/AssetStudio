@@ -112,7 +112,7 @@ internal sealed class Scene3DEnvironmentAssetLoader
         return _bundleStore.ExecuteUnderReadLock<LightProbes?>(() =>
         {
             var file = ResolveProbeFile(probesRef, ClassIDType.LightProbes, cancellationToken);
-            return file == null ? null : EphemeralObjectMaterializer.TryMaterializeFromSerializedFileReadOnly<LightProbes>(file, probesRef.PathId);
+            return file == null ? null : EphemeralObjectMaterializer.TryMaterializeLightProbesReadOnly(file, probesRef.PathId, cancellationToken);
         }, disposedValue: null);
     }
 

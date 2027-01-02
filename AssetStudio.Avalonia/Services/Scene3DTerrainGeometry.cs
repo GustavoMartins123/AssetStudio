@@ -245,64 +245,96 @@ internal sealed class Scene3DTerrainGeometry
     {
         if (!data.HasValidHeightmap || data.IsTruncated)
             throw new InvalidDataException($"TerrainData '{data.m_Name}' ({tile.Data.FileName}#{tile.Data.PathId}) has an unreadable heightmap.");
+        int initialMeshCount = meshes.Count;
+        int initialItemCount = items.Count;
+        var initialSceneMin = sceneMin;
+        var initialSceneMax = sceneMax;
+        bool initialHasBounds = hasBounds;
         bool usePreparedWithNeighborsOrLod = neighbors != null || lodSpec.EnableLod;
-        (int Start, int End) range;
-        if (usePreparedWithNeighborsOrLod)
+        bool addedNewPatches = false;
+        try
         {
-            int start = meshes.Count;
-            AddPatches(meshes, data, retainSource, token, neighbors, lodSpec);
-            range = (start, meshes.Count);
-        }
-        else if (!_patches.TryGetValue(tile.Data, out range))
-        {
-            int start = meshes.Count;
-            AddPatches(meshes, data, retainSource, token, neighbors: null, lodSpec: default);
-            range = (start, meshes.Count);
-            _patches.Add(tile.Data, range);
-        }
-        if (range.Start == range.End) return 0;
-        var first = meshes[range.Start];
-        var splats = data.m_SplatDatabase;
-        bool painted = splats.m_TerrainLayers.Any(layer => !layer.IsNull)
-            || (splats.m_TerrainLayers.Count == 0 && splats.m_Splats.Any(splat => splat?.texture is { IsNull: false }));
-        int albedo = -1, normal = -1, mask = -1, emission = -1;
-        if (painted)
-        {
-            albedo = internTexture(first.TerrainDataId, false, null, false);
-            textures[albedo] = textures[albedo] with { TerrainMeshIndex = range.Start };
-        }
-        else if (surface != null)
-        {
-            albedo = internTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture, false);
-            normal = internTexture(surface.NormalTextureAssetId, true, surface.DirectNormalTexture, true);
-            mask = internTexture(surface.MaskTextureAssetId, true, surface.DirectMaskTexture, false);
-            emission = internTexture(surface.EmissionTextureAssetId, false, surface.DirectEmissionTexture, false);
-        }
-        for (int i = range.Start; i < range.End; i++)
-        {
-            var mesh = meshes[i];
-            Scene3DSceneBuilder.TransformAabb(mesh.LocalMin, mesh.LocalMax, tile.World, out var min, out var max);
-            items.Add(new Scene3DRenderItem
+            (int Start, int End) range;
+            if (usePreparedWithNeighborsOrLod)
             {
-                Index = items.Count, MeshIndex = i, MeshSourceFileName = mesh.MeshSourceFileName, MeshPathId = mesh.MeshPathId,
-                TerrainDataId = mesh.TerrainDataId, Name = tile.Name, HierarchyPath = tile.Path, SourceFileName = tile.SourceFile,
-                GameObjectPathId = tile.GameObjectId, Layer = tile.Layer, LayerName = Scene3DSceneBuilder.GetUnityLayerName(tile.Layer),
-                IsActive = tile.Active, WorldMatrix = tile.World, WorldMin = min, WorldMax = max, CastShadows = tile.Shadows,
-                ReflectionProbeUsage = tile.ProbeUsage, LightmapIndex = tile.Lightmap, LightmapScaleOffset = tile.LightmapST,
-                DynamicLightmapIndex = tile.DynamicLightmap, DynamicLightmapScaleOffset = tile.DynamicLightmapST,
-                MaterialPathId = tile.Material.PathId, MaterialSourceFileName = tile.Material.FileName ?? string.Empty,
-                MaterialAssetId = surface?.MaterialAssetId ?? string.Empty, MaterialName = surface?.MaterialName ?? string.Empty,
-                ShaderName = surface?.ShaderName ?? string.Empty, TextureIndex = albedo, NormalTextureIndex = normal,
-                MaskTextureIndex = mask, EmissionTextureIndex = emission, MaskPackingKind = surface?.MaskPackingKind ?? 0,
-                NormalScale = surface?.NormalScale ?? 1, Metallic = surface?.Metallic ?? 0, Roughness = surface?.Roughness ?? 1,
-                EmissionColor = surface?.EmissionColor ?? Vec3.Zero, IsUnlit = surface?.IsUnlit == true, IsToon = surface?.IsToon == true,
-                ShadingMode = surface?.ShadingMode ?? Scene3DShadingMode.PbrApproximation,
-                Tint = painted ? Vec4.One : surface?.BaseColor ?? Vec4.One,
-                UvScaleOffset = painted ? new(1, 1, 0, 0) : surface?.UvScaleOffset ?? new(1, 1, 0, 0)
-            });
-            Scene3DSceneBuilder.ExpandSceneBounds(min, max, ref sceneMin, ref sceneMax, ref hasBounds);
+                int start = meshes.Count;
+                AddPatches(meshes, data, retainSource, token, neighbors, lodSpec);
+                range = (start, meshes.Count);
+                addedNewPatches = range.End > range.Start;
+            }
+            else if (!_patches.TryGetValue(tile.Data, out range))
+            {
+                int start = meshes.Count;
+                AddPatches(meshes, data, retainSource, token, neighbors: null, lodSpec: default);
+                range = (start, meshes.Count);
+                addedNewPatches = range.End > range.Start;
+            }
+            if (range.Start == range.End) return 0;
+            var first = meshes[range.Start];
+            var splats = data.m_SplatDatabase;
+            bool painted = splats.m_TerrainLayers.Any(layer => !layer.IsNull)
+                || (splats.m_TerrainLayers.Count == 0 && splats.m_Splats.Any(splat => splat?.texture is { IsNull: false }));
+            int albedo = -1, normal = -1, mask = -1, emission = -1;
+            if (painted)
+            {
+                albedo = internTexture(first.TerrainDataId, false, null, false);
+            }
+            else if (surface != null)
+            {
+                albedo = internTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture, false);
+                normal = internTexture(surface.NormalTextureAssetId, true, surface.DirectNormalTexture, true);
+                mask = internTexture(surface.MaskTextureAssetId, true, surface.DirectMaskTexture, false);
+                emission = internTexture(surface.EmissionTextureAssetId, false, surface.DirectEmissionTexture, false);
+            }
+            for (int i = range.Start; i < range.End; i++)
+            {
+                var mesh = meshes[i];
+                Scene3DSceneBuilder.TransformAabb(mesh.LocalMin, mesh.LocalMax, tile.World, out var min, out var max);
+                items.Add(new Scene3DRenderItem
+                {
+                    Index = items.Count, MeshIndex = i, MeshSourceFileName = mesh.MeshSourceFileName, MeshPathId = mesh.MeshPathId,
+                    TerrainDataId = mesh.TerrainDataId, Name = tile.Name, HierarchyPath = tile.Path, SourceFileName = tile.SourceFile,
+                    GameObjectPathId = tile.GameObjectId, Layer = tile.Layer, LayerName = Scene3DSceneBuilder.GetUnityLayerName(tile.Layer),
+                    IsActive = tile.Active, WorldMatrix = tile.World, WorldMin = min, WorldMax = max, CastShadows = tile.Shadows,
+                    ReflectionProbeUsage = tile.ProbeUsage, LightmapIndex = tile.Lightmap, LightmapScaleOffset = tile.LightmapST,
+                    DynamicLightmapIndex = tile.DynamicLightmap, DynamicLightmapScaleOffset = tile.DynamicLightmapST,
+                    MaterialPathId = tile.Material.PathId, MaterialSourceFileName = tile.Material.FileName ?? string.Empty,
+                    MaterialAssetId = surface?.MaterialAssetId ?? string.Empty, MaterialName = surface?.MaterialName ?? string.Empty,
+                    ShaderName = surface?.ShaderName ?? string.Empty, TextureIndex = albedo, NormalTextureIndex = normal,
+                    MaskTextureIndex = mask, EmissionTextureIndex = emission, MaskPackingKind = surface?.MaskPackingKind ?? 0,
+                    NormalScale = surface?.NormalScale ?? 1, Metallic = surface?.Metallic ?? 0, Roughness = surface?.Roughness ?? 1,
+                    EmissionColor = surface?.EmissionColor ?? Vec3.Zero, IsUnlit = surface?.IsUnlit == true, IsToon = surface?.IsToon == true,
+                    ShadingMode = surface?.ShadingMode ?? Scene3DShadingMode.PbrApproximation,
+                    Tint = painted ? Vec4.One : surface?.BaseColor ?? Vec4.One,
+                    UvScaleOffset = painted ? new(1, 1, 0, 0) : surface?.UvScaleOffset ?? new(1, 1, 0, 0)
+                });
+                Scene3DSceneBuilder.ExpandSceneBounds(min, max, ref sceneMin, ref sceneMax, ref hasBounds);
+            }
+            if (painted && albedo >= 0)
+            {
+                textures[albedo] = textures[albedo] with { TerrainMeshIndex = range.Start };
+            }
+            if (!usePreparedWithNeighborsOrLod && addedNewPatches)
+            {
+                _patches.Add(tile.Data, range);
+            }
+            return range.End - range.Start;
         }
-        return range.End - range.Start;
+        catch
+        {
+            if (items.Count > initialItemCount)
+            {
+                items.RemoveRange(initialItemCount, items.Count - initialItemCount);
+            }
+            if (meshes.Count > initialMeshCount)
+            {
+                meshes.RemoveRange(initialMeshCount, meshes.Count - initialMeshCount);
+            }
+            sceneMin = initialSceneMin;
+            sceneMax = initialSceneMax;
+            hasBounds = initialHasBounds;
+            throw;
+        }
     }
 
     private static void AddPatches(

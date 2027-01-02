@@ -4861,11 +4861,27 @@ public static class Scene3DSceneBuilder
             string sourceFile = stringPool.Intern(go.assetsFile?.fileName);
             if (terrain != null && !terrain.m_TerrainData.IsNull)
             {
-                if (!terrain.m_TerrainData.TryGet(out var data))
-                    throw new InvalidDataException($"Could not resolve TerrainData for '{path}'.");
-                var placement = Scene3DTerrainPlacement.Read(terrain, go, path, effectiveActive, world, terrain.assetsFile.assetsManager);
-                var surface = terrain.m_MaterialTemplate.TryGet(out var material) ? BuildResolvedSurfaceFromMaterial(material) : null;
-                pendingTerrains.Add((placement, data, surface, terrain));
+                try
+                {
+                    if (!terrain.m_TerrainData.TryGet(out var data))
+                    {
+                        Logger.Warning($"Skipped terrain '{path}' (PathID {terrain.m_TerrainData.m_PathID}): could not resolve TerrainData.");
+                    }
+                    else
+                    {
+                        var placement = Scene3DTerrainPlacement.Read(terrain, go, path, effectiveActive, world, terrain.assetsFile.assetsManager);
+                        var surface = terrain.m_MaterialTemplate.TryGet(out var material) ? BuildResolvedSurfaceFromMaterial(material) : null;
+                        pendingTerrains.Add((placement, data, surface, terrain));
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Skipped terrain '{path}' (PathID {terrain.m_TerrainData.m_PathID}): {ex.Message}");
+                }
             }
 
             if (terrainColliderObjects != null)
@@ -5521,47 +5537,85 @@ public static class Scene3DSceneBuilder
             var foliageMeshCache = new Dictionary<(SerializedFile? File, long PathId, int SubMesh), int>();
             for (int ti = 0; ti < pendingTerrains.Count; ti++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var entry = pendingTerrains[ti];
                 var neighborLinks = neighborGraph.GetNeighborHeightmaps(ti, alignBoundaryHeights: true);
-                int added = terrainGeometry.Append(
-                    entry.Placement,
-                    entry.Data,
-                    entry.Surface,
-                    true,
-                    uniqueMeshes,
-                    items,
-                    uniqueTextures,
-                    (id, alpha, direct, isNormal) => InternTexture(id, alpha, direct, isNormal),
-                    ref sceneMin,
-                    ref sceneMax,
-                    ref hasBounds,
-                    cancellationToken,
-                    neighbors: neighborLinks,
-                    lodSpec: default);
-                layerCounts[entry.Placement.Layer] += added;
-                rendererCount += added;
-
-                if (entry.Tile.m_DrawTreesAndFoliage && entry.Data.m_DetailDatabase != null)
+                try
                 {
-                    int foliageAdded = Scene3DTerrainFoliageAppendHelper.AppendTerrainFoliage(
+                    int added = terrainGeometry.Append(
                         entry.Placement,
                         entry.Data,
-                        entry.Tile.m_DrawTreesAndFoliage,
-                        entry.Tile.m_DetailObjectDensity,
-                        entry.Tile.m_DetailObjectDistance,
-                        entry.Tile.m_TreeDistance,
+                        entry.Surface,
+                        true,
                         uniqueMeshes,
                         items,
                         uniqueTextures,
-                        (id, alpha, normal) => InternTexture(id, alpha, null, normal),
-                        foliageMeshCache,
+                        (id, alpha, direct, isNormal) => InternTexture(id, alpha, direct, isNormal),
                         ref sceneMin,
                         ref sceneMax,
                         ref hasBounds,
                         cancellationToken,
-                        internDirectTexture: (id, alpha, direct, normal) => InternTexture(id, alpha, direct, normal));
-                    layerCounts[entry.Placement.Layer] += foliageAdded;
-                    rendererCount += foliageAdded;
+                        neighbors: neighborLinks,
+                        lodSpec: default);
+                    layerCounts[entry.Placement.Layer] += added;
+                    rendererCount += added;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Skipped terrain geometry '{entry.Placement.Path}' ({entry.Data.m_Name}#{entry.Data.m_PathID}): {ex.Message}");
+                    continue;
+                }
+
+                if (entry.Tile.m_DrawTreesAndFoliage && entry.Data.m_DetailDatabase != null)
+                {
+                    int foliageItemStart = items.Count;
+                    var foliageMinStart = sceneMin;
+                    var foliageMaxStart = sceneMax;
+                    bool foliageHasBoundsStart = hasBounds;
+                    try
+                    {
+                        int foliageAdded = Scene3DTerrainFoliageAppendHelper.AppendTerrainFoliage(
+                            entry.Placement,
+                            entry.Data,
+                            entry.Tile.m_DrawTreesAndFoliage,
+                            entry.Tile.m_DetailObjectDensity,
+                            entry.Tile.m_DetailObjectDistance,
+                            entry.Tile.m_TreeDistance,
+                            uniqueMeshes,
+                            items,
+                            uniqueTextures,
+                            (id, alpha, normal) => InternTexture(id, alpha, null, normal),
+                            foliageMeshCache,
+                            ref sceneMin,
+                            ref sceneMax,
+                            ref hasBounds,
+                            cancellationToken,
+                            internDirectTexture: (id, alpha, direct, normal) => InternTexture(id, alpha, direct, normal));
+                        layerCounts[entry.Placement.Layer] += foliageAdded;
+                        rendererCount += foliageAdded;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (items.Count > foliageItemStart)
+                            items.RemoveRange(foliageItemStart, items.Count - foliageItemStart);
+                        sceneMin = foliageMinStart;
+                        sceneMax = foliageMaxStart;
+                        hasBounds = foliageHasBoundsStart;
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (items.Count > foliageItemStart)
+                            items.RemoveRange(foliageItemStart, items.Count - foliageItemStart);
+                        sceneMin = foliageMinStart;
+                        sceneMax = foliageMaxStart;
+                        hasBounds = foliageHasBoundsStart;
+                        Logger.Warning($"Skipped terrain foliage '{entry.Placement.Path}' ({entry.Data.m_Name}#{entry.Data.m_PathID}): {ex.Message}");
+                    }
                 }
             }
         }

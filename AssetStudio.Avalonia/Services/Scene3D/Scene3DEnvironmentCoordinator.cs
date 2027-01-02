@@ -331,24 +331,6 @@ internal sealed class Scene3DEnvironmentCoordinator
             hasSkybox |= hdrpHasSky;
             anyEnvUploaded |= hdrpUploaded;
 
-            if (hasAnyCookies || env?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
-            {
-                anyEnvUploaded |= await LoadLightCookiesAsync(
-                    worker, session, snapshot, cache, prepToken, err => fatalError = err).ConfigureAwait(false);
-            }
-
-            anyEnvUploaded |= await LoadLightProbesAndLppvAsync(
-                worker, session, env, prepToken, err => fatalError = err).ConfigureAwait(false);
-
-            anyEnvUploaded |= await LoadAdaptiveProbeVolumeAsync(
-                worker, session, env, prepToken, err => fatalError = err).ConfigureAwait(false);
-
-            anyEnvUploaded |= await LoadAdvancedPostFxAndPlanarProbesAsync(
-                worker, env, prepToken, err => fatalError = err).ConfigureAwait(false);
-
-            anyEnvUploaded |= await LoadPostFxTexturesAsync(
-                worker, session, env, cache, prepToken, err => fatalError = err).ConfigureAwait(false);
-
             anyEnvUploaded |= await LoadEnvironmentReflectionCubemapAsync(
                 worker, session, env, cache, effectiveLinearColorSpace, prepToken, err => fatalError = err).ConfigureAwait(false);
 
@@ -366,6 +348,24 @@ internal sealed class Scene3DEnvironmentCoordinator
                     prepToken,
                     err => fatalError = err).ConfigureAwait(false);
             }
+
+            if (hasAnyCookies || env?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
+            {
+                anyEnvUploaded |= await LoadLightCookiesAsync(
+                    worker, session, snapshot, cache, prepToken, err => fatalError = err).ConfigureAwait(false);
+            }
+
+            anyEnvUploaded |= await LoadPostFxTexturesAsync(
+                worker, session, env, cache, prepToken, err => fatalError = err).ConfigureAwait(false);
+
+            anyEnvUploaded |= await LoadAdvancedPostFxAndPlanarProbesAsync(
+                worker, env, prepToken, err => fatalError = err).ConfigureAwait(false);
+
+            anyEnvUploaded |= await LoadLightProbesAndLppvAsync(
+                worker, session, env, prepToken, err => fatalError = err).ConfigureAwait(false);
+
+            anyEnvUploaded |= await LoadAdaptiveProbeVolumeAsync(
+                worker, session, env, prepToken, err => fatalError = err).ConfigureAwait(false);
 
             anyEnvUploaded |= await LoadReflectionProbesAsync(
                 worker, session, snapshot.ReflectionProbes, cache, effectiveLinearColorSpace, probeBoundsList, prepToken, err => fatalError = err).ConfigureAwait(false);
@@ -726,13 +726,22 @@ internal sealed class Scene3DEnvironmentCoordinator
             {
                 var probes = session.TryLoadLightProbes(env.LightProbesAsset, prepToken)
                     ?? throw new InvalidDataException($"Unable to read light probes '{env.LightProbesAsset.EffectiveUniqueId}'.");
-                var field = LightProbeField.FromLightProbes(probes);
-                if (field.ProbeCount == 0)
+                if (!probes.IsTruncated
+                    && probes.m_Positions.Length == 0
+                    && probes.m_BakedCoefficients.Length == 0)
                 {
-                    throw new InvalidDataException($"Light probes '{env.LightProbesAsset.EffectiveUniqueId}' contain no coefficients.");
+                    Logger.Debug($"Skipping empty light probes asset '{env.LightProbesAsset.EffectiveUniqueId}'.");
                 }
-                await worker.EnqueueUploadAsync(r => r.SetLightProbeField(field), prepToken).ConfigureAwait(false);
-                uploaded = true;
+                else
+                {
+                    var field = LightProbeField.FromLightProbes(probes);
+                    if (field.ProbeCount == 0)
+                    {
+                        throw new InvalidDataException($"Light probes '{env.LightProbesAsset.EffectiveUniqueId}' contain no coefficients.");
+                    }
+                    await worker.EnqueueUploadAsync(r => r.SetLightProbeField(field), prepToken).ConfigureAwait(false);
+                    uploaded = true;
+                }
             }
             catch (OperationCanceledException)
             {

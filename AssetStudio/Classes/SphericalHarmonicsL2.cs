@@ -111,6 +111,29 @@ namespace AssetStudio
                 ShC:  new System.Numerics.Vector4(r8, g8, b8, 1f));
         }
 
+        private SphericalHarmonicsL2(float[] ownedCoefficients)
+        {
+            _coefficients = ownedCoefficients;
+        }
+
+        internal static SphericalHarmonicsL2 FromOwnedCoefficients(float[] coefficients)
+        {
+            if (coefficients == null || coefficients.Length != CoefficientCount)
+            {
+                throw new ArgumentException($"SphericalHarmonicsL2 requires exactly {CoefficientCount} floats.", nameof(coefficients));
+            }
+
+            for (int i = 0; i < CoefficientCount; i++)
+            {
+                if (!float.IsFinite(coefficients[i]))
+                {
+                    coefficients[i] = 0f;
+                }
+            }
+
+            return new SphericalHarmonicsL2(coefficients);
+        }
+
         public static SphericalHarmonicsL2 ReadBinary(ObjectReader reader)
         {
             long remainingInObject = (long)reader.byteSize - (reader.Position - reader.byteStart);

@@ -1585,6 +1585,7 @@ namespace AssetStudio
                         layerIndices = ReadByteVectorStreaming(nodes, nextSibling, reader, ref j);
                         break;
                     case "numberOfObjects":
+                    case "coverage":
                         numberOfObjects = ReadByteVectorStreaming(nodes, nextSibling, reader, ref j);
                         break;
                     default:
@@ -1658,6 +1659,7 @@ namespace AssetStudio
                         if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float nSpread, depth: 4)) proto.noiseSpread = nSpread;
                         break;
                     case "holeEdgePadding":
+                    case "holeTestRadius":
                         if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float holePad, depth: 4)) proto.holeEdgePadding = holePad;
                         break;
                     case "bendFactor":
@@ -1876,11 +1878,9 @@ namespace AssetStudio
         {
             if (!TypeTreeHelper.IsClassNode(nodes, index))
             {
-                if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref index, out int raw, depth + 1))
-                {
-                    return unchecked((uint)raw);
-                }
-                return 0xFFFFFFFFu;
+                return TryReadColor32RgbaNode(nodes, nextSibling, reader, ref index, out uint directRgba, depth + 1)
+                    ? directRgba
+                    : 0xFFFFFFFFu;
             }
 
             bool align = (nodes[index].m_MetaFlag & 0x4000) != 0;
@@ -1893,9 +1893,9 @@ namespace AssetStudio
             {
                 if (nodes[j].m_Name == "rgba")
                 {
-                    if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out int rawVal, depth + 1))
+                    if (TryReadColor32RgbaNode(nodes, nextSibling, reader, ref j, out uint parsedRgba, depth + 1))
                     {
-                        rgba = unchecked((uint)rawVal);
+                        rgba = parsedRgba;
                     }
                 }
                 else
@@ -1906,6 +1906,24 @@ namespace AssetStudio
 
             if (align) reader.AlignStream();
             return rgba;
+        }
+
+        private static bool TryReadColor32RgbaNode(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index, out uint rgba, int depth)
+        {
+            string nodeType = nodes[index].m_Type;
+            if (nodeType is "UInt32" or "unsigned int" or "UInt16" or "unsigned short" or "UInt8" or "UInt64" or "unsigned long long" or "FileSize" or "Type*")
+            {
+                return TypeTreeHelper.TryReadUInt32(nodes, nextSibling, reader, ref index, out rgba, depth);
+            }
+
+            if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref index, out int rawVal, depth))
+            {
+                rgba = unchecked((uint)rawVal);
+                return true;
+            }
+
+            rgba = 0xFFFFFFFFu;
+            return false;
         }
 
         private void ReadHeightmapStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
