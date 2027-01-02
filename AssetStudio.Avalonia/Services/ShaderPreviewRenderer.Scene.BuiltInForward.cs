@@ -694,7 +694,8 @@ internal sealed partial class ShaderPreviewRenderer
             bool UseSpotProjection,
             bool UsePointCookie,
             SceneMaterial Material,
-            CompiledPass Pass);
+            CompiledPass Pass,
+            int IndirectCount = 0);
 
         private readonly List<DeferredForwardAddEntry> _deferredForwardAddScratch = new();
 
@@ -1039,6 +1040,82 @@ internal sealed partial class ShaderPreviewRenderer
             return true;
         }
 
+        private int PrepareDeferredForwardAddMdi(
+            ReadOnlySpan<Scene3DShaderDraw> span,
+            SceneFrameContext frameCtx,
+            CancellationToken token)
+        {
+            uint limit = _device.Capabilities.MaxMultiDrawIndirectCount;
+            if (limit < 2) return 0;
+
+            var entries = CollectionsMarshal.AsSpan(_deferredForwardAddScratch);
+            int commands = 0;
+            for (int start = 0; start + 1 < entries.Length; start++)
+            {
+                token.ThrowIfCancellationRequested();
+                ref var head = ref entries[start];
+                // Only the point-light path in TryQueueBuiltInForwardAddBatch can enqueue
+                // instanced entries. It checks light masks and range for the entire batch.
+                var pass = head.Pass;
+                if (!head.IsInstancedBatch || head.Material.Transparent || head.UsePointCookie
+                    || head.Material.TypedAdditionalForwardAddPasses is { Length: > 0 }
+                    || pass.Operation.Pass.State.ZWrite || pass.UsesDynamicPerDrawTextures
+                    || !CanUseMdiForInstancedRealPass(pass, includeFragment: true))
+                {
+                    continue;
+                }
+
+                ref readonly var first = ref span[head.SpanStart];
+                ref readonly var mesh = ref GetMeshByKey(head.MeshKey);
+                var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, pass.Gpu.CanUseSplitDepth20);
+                int instances = head.BatchCount;
+                int end = start + 1;
+                while (end < entries.Length && (uint)(end - start) < limit)
+                {
+                    ref readonly var next = ref entries[end];
+                    if (!next.IsInstancedBatch || next.LightIndex != head.LightIndex
+                        || next.PipelineId != head.PipelineId || next.StencilRef != head.StencilRef
+                        || next.IsMirrored != head.IsMirrored || !ReferenceEquals(next.Pass, pass)
+                        || !ReferenceEquals(next.Material, head.Material)
+                        || next.MeshKey == entries[end - 1].MeshKey
+                        || next.SpanStart != head.SpanStart + instances
+                        || next.BatchCount > pass.MaxBatchInstances - instances)
+                    {
+                        break;
+                    }
+
+                    ref readonly var candidate = ref GetMeshByKey(next.MeshKey);
+                    var nextLayout = ResolveMeshVertexLayout(in candidate, depthOrShadowPass: false, pass.Gpu.CanUseSplitDepth20);
+                    if (!SameSharedGeometryBuffers(in mesh, in candidate, layout, nextLayout)) break;
+
+                    // ForwardAdd may bind per-object data that ForwardBase did not consume.
+                    int check = end == start + 1 ? head.SpanStart + 1 : next.SpanStart;
+                    int stop = next.SpanStart + next.BatchCount;
+                    while (check < stop && CanBatchRealColorItems(in first, in span[check], head.IsMirrored, pass, frameCtx, requireSameMesh: false))
+                        check++;
+                    if (check < stop) break;
+                    instances += next.BatchCount;
+                    end++;
+                }
+
+                int count = end - start;
+                if (count < 2) continue;
+                int words = checked((commands + count) * 5);
+                EnsureArrayCapacity(ref _cpuMdiCommands, words, words);
+                int firstInstance = 0;
+                for (int j = start; j < end; j++)
+                {
+                    ref readonly var entry = ref entries[j];
+                    ref readonly var subMesh = ref GetMeshByKey(entry.MeshKey);
+                    WriteInstancedMdiCommand(commands++, subMesh.Count, entry.BatchCount, subMesh.StartIndex, firstInstance);
+                    firstInstance += entry.BatchCount;
+                }
+                head = head with { BatchCount = instances, IndirectCount = count };
+                start = end - 1;
+            }
+            return commands == 0 ? 0 : UploadVulkanMdiCommandsArena(commands);
+        }
+
         private void FlushDeferredBuiltInForwardAdd(
             GpuTextureHandle colorTarget,
             ReadOnlySpan<Scene3DShaderDraw> span,
@@ -1046,7 +1123,8 @@ internal sealed partial class ShaderPreviewRenderer
             IReadOnlyList<Scene3DLightInfo>? additionalLights,
             ref PassBindState bindState,
             bool rebindPerDrawCbSlot,
-            CancellationToken token)
+            CancellationToken token,
+            bool allowMdi = false)
         {
             if (_deferredForwardAddScratch.Count == 0)
             {
@@ -1062,6 +1140,9 @@ internal sealed partial class ShaderPreviewRenderer
                 {
                     CollectionsMarshal.AsSpan(_deferredForwardAddScratch).Sort(DeferredForwardAddComparison);
                 }
+                int indirectOffset = allowMdi && _deferredForwardAddScratch.Count > 1
+                    ? PrepareDeferredForwardAddMdi(span, frameCtx, token)
+                    : 0;
                 if (bindState.IsFallbackBound)
                 {
                     bindState.IsFallbackBound = false;
@@ -1105,7 +1186,10 @@ internal sealed partial class ShaderPreviewRenderer
                             bindState.LastPipeline = addPipe;
                             bindState.LastStencilRef = entry.StencilRef;
                         }
-                        BindMeshGeometry(in mesh, addLayout, PreviewPrimitiveTopology.TriangleList, ref bindState);
+                        if (entry.IndirectCount > 0)
+                            BindMeshGeometryZeroIndexOffset(in mesh, addLayout, PreviewPrimitiveTopology.TriangleList, ref bindState);
+                        else
+                            BindMeshGeometry(in mesh, addLayout, PreviewPrimitiveTopology.TriangleList, ref bindState);
 
                         if (!ReferenceEquals(bindState.LastMaterialPass, instAddPass))
                         {
@@ -1149,7 +1233,17 @@ internal sealed partial class ShaderPreviewRenderer
                                 frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, entry.Material.IsLinear, ref bindState, trackBindState: true, addSeq);
                         }
 
-                        _device.DrawIndexedInstanced(mesh.Count, entry.BatchCount, ResolveDrawStartIndex(in mesh), 0, 0);
+                        if (entry.IndirectCount > 0)
+                        {
+                            _device.MultiDrawIndexedIndirect(_vkMdiIndirectBuffer, checked(indirectOffset * 20), entry.IndirectCount);
+                            RecordVulkanMdiTelemetry(entry.BatchCount, bindlessActive: false, indirectCountActive: false, commandCount: entry.IndirectCount);
+                            indirectOffset += entry.IndirectCount;
+                            idx += entry.IndirectCount - 1;
+                        }
+                        else
+                        {
+                            _device.DrawIndexedInstanced(mesh.Count, entry.BatchCount, ResolveDrawStartIndex(in mesh), 0, 0);
+                        }
                         LastFrameDrawCallCount++;
                         LastFrameInstancedDrawCallCount++;
                         LastFrameInstancedInstanceCount += entry.BatchCount;

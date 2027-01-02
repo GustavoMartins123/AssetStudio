@@ -782,8 +782,9 @@ internal sealed partial class ShaderPreviewRenderer
                             }
                             isInstancedBatch = batchCount >= 2;
 
-                            bool disableMdiForForwardAdd = realMat.Scene.PipelineKind == RenderPipelineKind.BuiltIn && realMat.HasAnyForwardAddPass && hasBuiltInAddLights;
-                            if (useRealMdi && !disableMdiForForwardAdd && cursor + batchCount < totalCount && batchCount < maxBatch)
+                            // Keep the per-mesh batches until light eligibility is known for every instance.
+                            bool preservePerMeshLightSelection = realMat.Scene.PipelineKind == RenderPipelineKind.BuiltIn && realMat.HasAnyForwardAddPass && hasBuiltInAddLights;
+                            if (useRealMdi && !preservePerMeshLightSelection && cursor + batchCount < totalCount && batchCount < maxBatch)
                             {
                                 ref readonly var nextAfterSame = ref span[cursor + batchCount];
                                 if (!nextAfterSame.IsFallbackPbr
@@ -1544,7 +1545,9 @@ internal sealed partial class ShaderPreviewRenderer
 
             if (!unifiedTransparentPass && _deferredForwardAddScratch.Count > 0)
             {
-                FlushDeferredBuiltInForwardAdd(colorTarget, span, frameCtx, addLightsForPass, ref bindState, rebindPerDrawCbSlot, token);
+                // Earlier flushes can still have pending draws referencing this chunk's indirect arena.
+                FlushDeferredBuiltInForwardAdd(colorTarget, span, frameCtx, addLightsForPass, ref bindState, rebindPerDrawCbSlot, token,
+                    allowMdi: useRealMdi && _device.BackendKind == ShaderPreviewBackendKind.Vulkan);
             }
             }
             finally
