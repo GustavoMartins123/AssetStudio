@@ -21,8 +21,15 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
 
-    private static bool IsLiveD3D11Available() =>
-        OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost();
+    private static bool IsLiveD3D11Available()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+        return true;
+    }
 
     [Fact]
     public void ReversedDepthHelpers_ColorBlendingClassification_AndAcesTonemap_AreExact()
@@ -230,7 +237,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
 
         var (quadVerts, quadIndices) = CreateFrontQuadMesh(1f);
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         renderer.AddMaterial(1, redScene);
         renderer.AddMaterial(2, greenScene);
         renderer.AddMaterial(3, waterScene);
@@ -326,7 +333,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             values: new Dictionary<string, NVector4>(StringComparer.Ordinal) { ["_BaseColor"] = new(0.8f, 0.25f, 0.15f, 1.0f) },
             cameraTextures: new HashSet<string>(StringComparer.Ordinal) { "_CameraDepthTexture" });
 
-        using (var opaqueOnlyRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()))
+        using (var opaqueOnlyRenderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11)))
         {
             opaqueOnlyRenderer.AddMaterial(1, opaqueWallScene);
             opaqueOnlyRenderer.AddMesh(1, quadVerts, quadIndices);
@@ -367,7 +374,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             renderQueue: 3001,
             values: new Dictionary<string, NVector4>(StringComparer.Ordinal) { ["_BaseColor"] = new(0.85f, 0.45f, 0.10f, 0.0f) });
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         renderer.AddMaterial(1, opaqueWallScene);
         renderer.AddMaterial(2, unblendedWaterScene);
         renderer.AddMaterial(3, additiveGlowScene);
@@ -435,7 +442,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             new ShaderPreviewStage(ps, [], []));
         var scene = CreateUrpScene(pass, renderQueue: 2000);
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         renderer.AddMaterial(1, scene);
         renderer.AddMesh(1, quadVerts, quadIndices);
 
@@ -514,7 +521,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             renderQueue: 2000,
             values: new Dictionary<string, NVector4>(StringComparer.Ordinal) { ["_BaseColor"] = new(0.1f, 0.9f, 0.95f, 1.0f) });
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         renderer.AddMaterial(1, writerScene); // MaterialKey 1 sorts before MaterialKey 2 in opaque pass.
         renderer.AddMaterial(2, readerScene);
         renderer.AddMesh(1, quadVerts, quadIndices);
@@ -557,7 +564,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
                 new ShaderPreviewStage(litPs, EngineTestDxbc.DynamicLightPixelBuffers(), [])),
             renderQueue: 2000);
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         renderer.AddMaterial(1, litScene);
         renderer.AddMesh(1, sphereVerts, sphereIndices);
 
@@ -655,7 +662,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             renderQueue: 2000,
             values: new Dictionary<string, NVector4>(StringComparer.Ordinal) { ["_BaseColor"] = new(0.5f, 0.5f, 0.5f, 1.0f) });
 
-        using var mixedRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var mixedRenderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         mixedRenderer.AddMaterial(1, builtInScene);
         mixedRenderer.AddMaterial(2, urpHalfScene);
         mixedRenderer.AddMesh(1, quadVerts, quadIndices);
@@ -725,7 +732,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             new ShaderPreviewState { Cull = ShaderPreviewCull.Off },
             new ShaderPreviewStage(EngineTestDxbc.BuildTransformVs(), EngineTestDxbc.StandardVertexBuffers(), []),
             new ShaderPreviewStage(EngineTestDxbc.BuildSolidColorPs(), EngineTestDxbc.SolidColorPixelBuffers(), []));
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         renderer.AddMaterial(1, CreateUrpScene(pass, 2000, new() { ["_BaseColor"] = new(0.125f, 0.5f, 2f, 1f) }));
         renderer.AddMesh(1, vertices, indices);
 

@@ -42,17 +42,14 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
         var backends = new List<ShaderPreviewBackendKind>();
         if (OperatingSystem.IsWindows())
         {
-            Assert.True(
-                Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11),
-                "Direct3D11 backend must be available on Windows.");
+            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
             backends.Add(ShaderPreviewBackendKind.Direct3D11);
         }
-        if (Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan))
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
+        backends.Add(ShaderPreviewBackendKind.Vulkan);
+        if (includeOpenGl)
         {
-            backends.Add(ShaderPreviewBackendKind.Vulkan);
-        }
-        if (includeOpenGl && Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.OpenGL))
-        {
+            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
             backends.Add(ShaderPreviewBackendKind.OpenGL);
         }
         Assert.NotEmpty(backends);
@@ -932,7 +929,7 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
 
         foreach (var backend in GetAvailableBackends(includeOpenGl: false))
         {
-            using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+            using var device = GraphicsTestProfile.CreateDevice(backend);
             using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.AddMaterial(1, deferredGreen);
@@ -1035,7 +1032,7 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
 
         foreach (var backend in GetAvailableBackends(includeOpenGl: false))
         {
-            using (var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend))
+            using (var device = GraphicsTestProfile.CreateDevice(backend))
             using (var renderer = new ShaderPreviewRenderer.SceneRenderer(device))
             {
                 AddUnitQuadMesh(renderer, 1);
@@ -1048,7 +1045,7 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
                 _output.WriteLine($"[{backend}] GBuffer5 shadowmask OK: dark={smLeft}, lit={smRight}");
             }
 
-            using (var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend))
+            using (var device = GraphicsTestProfile.CreateDevice(backend))
             using (var renderer = new ShaderPreviewRenderer.SceneRenderer(device))
             {
                 AddUnitQuadMesh(renderer, 1);
@@ -1107,7 +1104,7 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
 
         foreach (var backend in GetAvailableBackends(includeOpenGl: true))
         {
-            using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+            using var device = GraphicsTestProfile.CreateDevice(backend);
             using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.AddMaterial(1, greenBase);
@@ -1441,6 +1438,7 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
                 bundlePath,
                 new VisualCaptureRequest(
                     backend,
+                    ForceSoftware: GraphicsTestProfile.Software,
                     Width: 320,
                     Height: 180,
                     EnableShadows: true,
@@ -1704,7 +1702,7 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
 
         foreach (var backend in GetAvailableBackends(includeOpenGl: false))
         {
-            using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+            using var device = GraphicsTestProfile.CreateDevice(backend);
             using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.AddMaterial(1, grayMat);

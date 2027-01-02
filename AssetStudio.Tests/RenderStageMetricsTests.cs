@@ -14,26 +14,27 @@ namespace AssetStudio.Tests;
 
 public sealed class RenderStageMetricsTests
 {
+    private static ShaderPreviewBackendKind ParseBackend(string backend) => backend switch
+    {
+        "DX11" => ShaderPreviewBackendKind.Direct3D11,
+        "DX12" => ShaderPreviewBackendKind.Direct3D12,
+        "Vulkan" => ShaderPreviewBackendKind.Vulkan,
+        "OpenGL" => ShaderPreviewBackendKind.OpenGL,
+        _ => throw new ArgumentOutOfRangeException(nameof(backend))
+    };
+
     [Theory]
     [InlineData("DX11")]
     [InlineData("Vulkan")]
     [InlineData("OpenGL")]
     public void GpuMetrics_TrackOnlyTheRequestedFrameAndPreservePixels(string backend)
     {
-        if (backend == "DX11" && (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost()))
-            return;
-        if (backend == "Vulkan" && !VulkanPreviewDevice.IsAvailable(out _, forceSoftware: false))
-            return;
-        if (backend == "OpenGL" && OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
+        if (backend == "DX11" && !OperatingSystem.IsWindows())
             return;
 
-        IShaderPreviewDevice device = backend switch
-        {
-            "DX11" => new D3D11PreviewDevice(),
-            "Vulkan" => new VulkanPreviewDevice(forceSoftware: false),
-            "OpenGL" => new OpenGlPreviewDevice(forceSoftware: null),
-            _ => throw new ArgumentOutOfRangeException(nameof(backend))
-        };
+        var kind = ParseBackend(backend);
+        GraphicsTestProfile.AssertBackendAvailable(kind);
+        IShaderPreviewDevice device = GraphicsTestProfile.CreateDevice(kind);
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var eye = new NumericsVector3(0, 0, 3);
         var view = NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY);
@@ -84,12 +85,14 @@ public sealed class RenderStageMetricsTests
     [Fact]
     public void D3D11SceneRenderer_ReportsFiniteTimesForEveryStage()
     {
-        if (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost())
+        if (!OperatingSystem.IsWindows())
         {
             return;
         }
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(
+            GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         var eye = new NumericsVector3(0f, 0f, 3f);
         var view = NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY);
         var projection = NumericsMatrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 4f, 1f, 0.1f, 100f);
@@ -118,12 +121,10 @@ public sealed class RenderStageMetricsTests
     [Fact]
     public void VulkanSceneRenderer_ReportsFiniteTimesForEveryStage()
     {
-        if (!VulkanPreviewDevice.IsAvailable(out _, forceSoftware: false))
-        {
-            return;
-        }
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice(forceSoftware: false));
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(
+            GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan));
         var eye = new NumericsVector3(0f, 0f, 3f);
         var view = NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY);
         var projection = NumericsMatrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 4f, 1f, 0.1f, 100f);
@@ -155,29 +156,18 @@ public sealed class RenderStageMetricsTests
     [InlineData("Vulkan")]
     public void UnifiedSceneRenderer_DirectAdditiveTimingBreakdown_TracksRecordAndReadbackWithoutResidualSubtraction(string backend)
     {
-        if (backend == "DX11")
+        var kind = ParseBackend(backend);
+        if (kind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Direct3D12)
         {
             if (!OperatingSystem.IsWindows()) return;
-            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+            if (kind == ShaderPreviewBackendKind.Direct3D12)
+            {
+                Assert.True(Environment.Is64BitProcess, "Direct3D 12 requires a 64-bit Windows process.");
+            }
         }
-        else if (backend == "DX12")
-        {
-            if (!OperatingSystem.IsWindows()) return;
-            Assert.True(Environment.Is64BitProcess, "Direct3D 12 requires a 64-bit Windows process.");
-            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D12);
-        }
-        else if (backend == "Vulkan")
-        {
-            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
-        }
+        GraphicsTestProfile.AssertBackendAvailable(kind);
 
-        IShaderPreviewDevice device = backend switch
-        {
-            "DX11" => new D3D11PreviewDevice(),
-            "DX12" => new D3D12PreviewDevice(forceSoftware: false),
-            "Vulkan" => new VulkanPreviewDevice(forceSoftware: false),
-            _ => throw new ArgumentOutOfRangeException(nameof(backend))
-        };
+        IShaderPreviewDevice device = GraphicsTestProfile.CreateDevice(kind);
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
         var eye = new NumericsVector3(0f, 0f, 3f);
         var view = NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY);
@@ -240,29 +230,18 @@ public sealed class RenderStageMetricsTests
     [InlineData("Vulkan")]
     public void MapDynamicBuffer_RecordsExactWrittenBytesOnce_AcrossBackends(string backend)
     {
-        if (backend == "DX11")
+        var kind = ParseBackend(backend);
+        if (kind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Direct3D12)
         {
             if (!OperatingSystem.IsWindows()) return;
-            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+            if (kind == ShaderPreviewBackendKind.Direct3D12)
+            {
+                Assert.True(Environment.Is64BitProcess, "Direct3D 12 requires a 64-bit Windows process.");
+            }
         }
-        else if (backend == "DX12")
-        {
-            if (!OperatingSystem.IsWindows()) return;
-            Assert.True(Environment.Is64BitProcess, "Direct3D 12 requires a 64-bit Windows process.");
-            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D12);
-        }
-        else if (backend == "Vulkan")
-        {
-            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
-        }
+        GraphicsTestProfile.AssertBackendAvailable(kind);
 
-        using IShaderPreviewDevice device = backend switch
-        {
-            "DX11" => new D3D11PreviewDevice(),
-            "DX12" => new D3D12PreviewDevice(forceSoftware: false),
-            "Vulkan" => new VulkanPreviewDevice(forceSoftware: false),
-            _ => throw new ArgumentOutOfRangeException(nameof(backend))
-        };
+        using IShaderPreviewDevice device = GraphicsTestProfile.CreateDevice(kind);
 
         using var scope = device.EnterContextScope();
         byte[] zeros = new byte[4096];
@@ -321,7 +300,8 @@ public sealed class RenderStageMetricsTests
             return;
         GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(
+            GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         ShaderPreviewRenderer.Vertex[] verts =
         [
             new(new(-1f, -1f, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), System.Numerics.Vector4.One, default, BlendWeights: System.Numerics.Vector4.UnitX),

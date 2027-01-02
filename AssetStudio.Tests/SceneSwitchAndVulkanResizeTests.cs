@@ -33,11 +33,21 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
     private static readonly byte[] SimpleColorPsDxbc = Convert.FromBase64String(
         "RFhCQ55UwuiJyiwaoYPpdh52I54BAAAACAIAAAUAAAA0AAAAoAAAAPQAAAAoAQAAbAEAAFJERUZkAAAAAAAAAAAAAAAAAAAAPAAAAAAF//8AgQAAPAAAAFJEMTE8AAAAGAAAACAAAAAoAAAAJAAAAAwAAAAAAAAATWljcm9zb2Z0IChSKSBITFNMIFNoYWRlciBDb21waWxlciAxMC4xAElTR05MAAAAAgAAAAgAAAA4AAAAAAAAAAEAAAADAAAAAAAAAA8AAABEAAAAAAAAAAAAAAADAAAAAQAAAA8PAABTVl9QT1NJVElPTgBDT0xPUgCrq09TR04sAAAAAQAAAAgAAAAgAAAAAAAAAAAAAAADAAAAAAAAAA8AAABTVl9UQVJHRVQAq6tTSEVYPAAAAFAAAAAPAAAAaggAAWIQAAPyEBAAAQAAAGUAAAPyIBAAAAAAADYAAAXyIBAAAAAAAEYeEAABAAAAPgAAAVNUQVSUAAAAAgAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==");
 
-    private static bool IsD3D11Available() =>
-        OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost();
+    private static bool IsD3D11Available()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+        return true;
+    }
 
-    private static bool IsVulkanAvailable() =>
-        VulkanPreviewDevice.IsAvailable(out _, forceSoftware: false);
+    private static bool IsVulkanAvailable()
+    {
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
+        return true;
+    }
 
     private static (ShaderPreviewRenderer.Vertex[] Verts, uint[] Indices) BuildUnitCube()
     {
@@ -165,8 +175,8 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
         if (backend == "Vulkan" && !IsVulkanAvailable()) return;
 
         using IShaderPreviewDevice device = backend == "Vulkan"
-            ? new VulkanPreviewDevice(forceSoftware: false)
-            : new D3D11PreviewDevice();
+            ? GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan)
+            : GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
         using var scope = device.EnterContextScope();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
@@ -273,8 +283,11 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
         if (backend == "Vulkan" && !IsVulkanAvailable()) return;
 
         using var worker = backend == "Vulkan"
-            ? Scene3DShaderViewWorker.CreateForVulkan(enableZeroCopyPresent: false)
-            : new Scene3DShaderViewWorker();
+            ? Scene3DShaderViewWorker.CreateForVulkan(
+                new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software),
+                enableZeroCopyPresent: false)
+            : new Scene3DShaderViewWorker(static () => new ShaderPreviewRenderer.SceneRenderer(
+                GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11)));
 
         var (verts, indices) = BuildUnitCube();
         var (view, proj, eye) = CreateCamera(new NVector3(0f, 0f, 3.0f), NVector3.Zero);
@@ -338,7 +351,9 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
     {
         if (!IsD3D11Available()) return;
 
-        using var worker = new Scene3DShaderViewWorker(preferredAdapterLuid: null, enableSharedPresent: true);
+        using var worker = new Scene3DShaderViewWorker(static () => new ShaderPreviewRenderer.SceneRenderer(
+            GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11),
+            enableSharedPresent: true));
         var (verts, indices) = BuildUnitCube();
         var (view, proj, eye) = CreateCamera(new NVector3(0f, 0f, 3.0f), NVector3.Zero);
 
@@ -436,16 +451,15 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
     {
         if (!IsVulkanAvailable()) return;
 
-        using var probe = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
-        if (!probe.Capabilities.SupportsZeroCopyPresentation)
+        bool supportsZeroCopy;
+        using (var probe = Assert.IsType<VulkanPreviewDevice>(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan)))
         {
-            return;
+            supportsZeroCopy = probe.Capabilities.SupportsZeroCopyPresentation;
+            if (!supportsZeroCopy)
+            {
+                Assert.False(string.IsNullOrWhiteSpace(probe.ZeroCopyCapabilities.UnavailableReason));
+            }
         }
-        probe.Dispose();
-
-        using var worker = Scene3DShaderViewWorker.CreateForVulkan(
-            new VulkanContextOptions(ForceSoftware: false),
-            enableZeroCopyPresent: true);
 
         var (verts, indices) = BuildUnitCube();
         var (view, proj, eye) = CreateCamera(new NVector3(0f, 0f, 3.0f), NVector3.Zero);
@@ -465,6 +479,75 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
         };
 
         var avatarPayload = BuildFrontWalkAvatarPayload(new NVector4(0.05f, 0.25f, 1.0f, 1f), geometryVersion: 77);
+
+        if (!supportsZeroCopy)
+        {
+            using (var rejectedWorker = Scene3DShaderViewWorker.CreateForVulkan(
+                new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software),
+                enableZeroCopyPresent: true))
+            {
+                await Assert.ThrowsAsync<PlatformNotSupportedException>(() =>
+                    rejectedWorker.ScheduleInteractiveAsync(static _ => true).WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+
+            using var fallbackWorker = Scene3DShaderViewWorker.CreateForVulkan(
+                new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software),
+                enableZeroCopyPresent: false);
+
+            await fallbackWorker.ScheduleInteractiveAsync(renderer =>
+            {
+                renderer.AddMesh(1, verts, indices);
+                renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
+                    BaseColorLinear: new NVector4(0.95f, 0.05f, 0.05f, 1f),
+                    EmissionColorLinear: new NVector4(0.9f, 0.02f, 0.02f, 1f),
+                    UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+                    Metallic: 0f,
+                    Smoothness: 0.2f));
+                renderer.SetWalkAvatar(avatarPayload);
+                return true;
+            });
+
+            var sceneAPixels = await fallbackWorker.ScheduleRender((renderer, token) =>
+                renderer.Render(
+                    [new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NMatrix.Identity, ViewDepth: 3f, IsFallbackPbr: true)],
+                    view, proj, eye, 128, 128, 0f, token, readbackVerifyOpts).RgbaPixels)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            var centerAFallback = SampleCenter(sceneAPixels, 128, 128);
+            Assert.True(centerAFallback.B > centerAFallback.R + 40 && centerAFallback.B > centerAFallback.G + 20,
+                $"Expected Scene A center pixel dominated by blue Walk Avatar on software Vulkan fallback, got RGBA={centerAFallback}.");
+
+            fallbackWorker.ClearPendingWork();
+            fallbackWorker.ClearPendingWork();
+            await fallbackWorker.ResetSceneAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(await fallbackWorker.ScheduleInteractiveAsync(renderer => renderer.HasActiveWalkAvatar));
+
+            await fallbackWorker.ScheduleInteractiveAsync(renderer =>
+            {
+                renderer.SetWalkAvatar(null);
+                renderer.AddMesh(2, verts, indices);
+                renderer.SetFallbackMaterial(2, new FallbackPbrMaterialData(
+                    BaseColorLinear: new NVector4(0.05f, 0.95f, 0.05f, 1f),
+                    EmissionColorLinear: new NVector4(0.02f, 0.9f, 0.02f, 1f),
+                    UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+                    Metallic: 0f,
+                    Smoothness: 0.2f));
+                return true;
+            });
+
+            var sceneBPixels = await fallbackWorker.ScheduleRender((renderer, token) =>
+                renderer.Render(
+                    [new Scene3DShaderDraw(0, MaterialKey: 2, MeshKey: 2, WorldUnity: NMatrix.Identity, ViewDepth: 3f, IsFallbackPbr: true)],
+                    view, proj, eye, 128, 128, 0.25f, token, readbackVerifyOpts).RgbaPixels)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            var centerBFallback = SampleCenter(sceneBPixels, 128, 128);
+            Assert.True(centerBFallback.G > centerBFallback.R + 40 && centerBFallback.G > centerBFallback.B + 40,
+                $"Expected Scene B green pixel on recycled software Vulkan worker with Walk Avatar gone, got RGBA={centerBFallback}.");
+            return;
+        }
+
+        using var worker = Scene3DShaderViewWorker.CreateForVulkan(
+            new VulkanContextOptions(ForceSoftware: GraphicsTestProfile.Software),
+            enableZeroCopyPresent: true);
 
         // Scene A: red cube + bright blue Walk Avatar active.
         await worker.ScheduleInteractiveAsync(renderer =>
@@ -642,7 +725,7 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
 
         // 1. Direct slab-trimming verification: Free() retains the last empty 64 MiB slab warm,
         // and TrimEmptyMemorySlabs() returns that empty slab to the OS immediately.
-        using (var ctx = VulkanContext.Create(forceSoftware: false))
+        using (var ctx = VulkanContext.Create(forceSoftware: GraphicsTestProfile.Software))
         {
             Assert.Equal(0, ctx.MemoryAllocator.SlabCount);
             uint memType = ctx.FindMemoryType(uint.MaxValue, VulkanApi.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -664,7 +747,7 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
         }
 
         // 2. Device-level TrimUnusedMemory() reclaims overflow slabs and keeps rendering healthy.
-        using var device = new VulkanPreviewDevice(forceSoftware: false);
+        using var device = Assert.IsType<VulkanPreviewDevice>(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan));
         using var scope = device.EnterContextScope();
 
         int slabsBefore = device.MemoryAllocator.SlabCount;
@@ -712,7 +795,7 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
         string cachePath = Path.Combine(tempDir, "pipeline-cache.bin");
         try
         {
-            using (var device = new VulkanPreviewDevice(forceSoftware: false))
+            using (var device = Assert.IsType<VulkanPreviewDevice>(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan)))
             {
                 using var scope = device.EnterContextScope();
                 Assert.False(device.IsPipelineCacheDirty);
@@ -762,7 +845,7 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
         if (!IsVulkanAvailable()) return;
 
         var handlesBefore = VulkanZeroCopyHandleTracker.CaptureSnapshot();
-        using (var device = new VulkanPreviewDevice(forceSoftware: false))
+        using (var device = Assert.IsType<VulkanPreviewDevice>(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan)))
         {
             if (!device.Capabilities.SupportsZeroCopyPresentation)
             {
@@ -884,8 +967,8 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
         if (backend == "Vulkan" && !IsVulkanAvailable()) return;
 
         using IShaderPreviewDevice device = backend == "Vulkan"
-            ? new VulkanPreviewDevice(forceSoftware: false)
-            : new D3D11PreviewDevice();
+            ? GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan)
+            : GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
         using var scope = device.EnterContextScope();
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 

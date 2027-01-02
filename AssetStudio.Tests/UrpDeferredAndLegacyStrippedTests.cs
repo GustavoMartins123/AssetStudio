@@ -28,14 +28,21 @@ public sealed class UrpDeferredAndLegacyStrippedTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
 
-    private static readonly Lazy<bool> D3D11Supported = new(static () =>
-        OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
-
-    private static readonly Lazy<(bool Available, string? Reason)> VulkanAvailability = new(static () =>
+    private static bool IsD3D11Available()
     {
-        bool available = VulkanPreviewDevice.IsAvailable(out string? reason, forceSoftware: false);
-        return (available, reason);
-    });
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+        return true;
+    }
+
+    private static bool IsVulkanAvailable()
+    {
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
+        return true;
+    }
 
     private static readonly ShaderPreviewStage MinimalDxbcStage = new([0x44, 0x58, 0x42, 0x43], [], []);
 
@@ -245,13 +252,9 @@ public sealed class UrpDeferredAndLegacyStrippedTests(ITestOutputHelper output)
     [Fact]
     public void UrpDeferredScene_DeferredOnlyMetallicSpecularEmissionAndOctNormals_MatchBetweenD3D11AndVulkan()
     {
-        bool hasD3D11 = D3D11Supported.Value;
-        bool hasVulkan = VulkanAvailability.Value.Available;
-        if (!hasD3D11 && !hasVulkan)
-        {
-            _output.WriteLine($"Skipping live GPU test: D3D11={hasD3D11}, Vulkan={hasVulkan} ({VulkanAvailability.Value.Reason}).");
-            return;
-        }
+        bool hasD3D11 = IsD3D11Available();
+        bool hasVulkan = IsVulkanAvailable();
+        Assert.True(hasD3D11 || hasVulkan, "At least one live GPU backend (D3D11 or Vulkan) must be available.");
 
         const int size = 160;
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4.5f);
@@ -340,8 +343,8 @@ public sealed class UrpDeferredAndLegacyStrippedTests(ITestOutputHelper output)
             return frame.RgbaPixels.ToArray();
         }
 
-        byte[]? d3dPixels = hasD3D11 ? RenderWith(new D3D11PreviewDevice()) : null;
-        byte[]? vkPixels = hasVulkan ? RenderWith(new VulkanPreviewDevice(forceSoftware: false)) : null;
+        byte[]? d3dPixels = hasD3D11 ? RenderWith(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11)) : null;
+        byte[]? vkPixels = hasVulkan ? RenderWith(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan)) : null;
 
         byte[] primary = d3dPixels ?? vkPixels!;
         var (mx, my) = ProjectWorldToPixel(new(-1.5f, 0f, 0f), view, projection, size, size);
@@ -375,13 +378,9 @@ public sealed class UrpDeferredAndLegacyStrippedTests(ITestOutputHelper output)
     [Fact]
     public void UrpDeferredScene_ShadowsReceiveShadowsOffAdditionalLightsFogAndTransparentComposite_WorkAcrossBackends()
     {
-        bool hasD3D11 = D3D11Supported.Value;
-        bool hasVulkan = VulkanAvailability.Value.Available;
-        if (!hasD3D11 && !hasVulkan)
-        {
-            _output.WriteLine($"Skipping live GPU test: D3D11={hasD3D11}, Vulkan={hasVulkan} ({VulkanAvailability.Value.Reason}).");
-            return;
-        }
+        bool hasD3D11 = IsD3D11Available();
+        bool hasVulkan = IsVulkanAvailable();
+        Assert.True(hasD3D11 || hasVulkan, "At least one live GPU backend (D3D11 or Vulkan) must be available.");
 
         const int size = 128;
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 5f);
@@ -497,20 +496,16 @@ public sealed class UrpDeferredAndLegacyStrippedTests(ITestOutputHelper output)
             Assert.True(trLeft.B > trLeft.R + 40, $"[{label}] Expected transparent forward quad composited over deferred surface: {trLeft}");
         }
 
-        if (hasD3D11) VerifyBackend("D3D11", static () => new D3D11PreviewDevice());
-        if (hasVulkan) VerifyBackend("Vulkan", static () => new VulkanPreviewDevice(forceSoftware: false));
+        if (hasD3D11) VerifyBackend("D3D11", static () => GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
+        if (hasVulkan) VerifyBackend("Vulkan", static () => GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan));
     }
 
     [Fact]
     public void UrpDeferredScene_NonUnifiedMode_InitializesInvViewProjHemisphereAmbientAndResetsStaleState()
     {
-        bool hasD3D11 = D3D11Supported.Value;
-        bool hasVulkan = VulkanAvailability.Value.Available;
-        if (!hasD3D11 && !hasVulkan)
-        {
-            _output.WriteLine("Skipping live non-unified URP deferred test: neither D3D11 nor Vulkan is available.");
-            return;
-        }
+        bool hasD3D11 = IsD3D11Available();
+        bool hasVulkan = IsVulkanAvailable();
+        Assert.True(hasD3D11 || hasVulkan, "At least one live GPU backend (D3D11 or Vulkan) must be available.");
 
         const int size = 128;
         var (view, projection, eye, near, far) = CreateFrontCamera(distance: 4.5f);
@@ -629,8 +624,8 @@ public sealed class UrpDeferredAndLegacyStrippedTests(ITestOutputHelper output)
             Assert.True(Math.Abs(skyAfter.B - skyAfter.R) <= 15, $"[{label}] Stale cyan fog leaked into non-unified frame: {skyAfter}");
         }
 
-        if (hasD3D11) VerifyBackend("D3D11", static () => new D3D11PreviewDevice(), out d3dFresh);
-        if (hasVulkan) VerifyBackend("Vulkan", static () => new VulkanPreviewDevice(forceSoftware: false), out vkFresh);
+        if (hasD3D11) VerifyBackend("D3D11", static () => GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11), out d3dFresh);
+        if (hasVulkan) VerifyBackend("Vulkan", static () => GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan), out vkFresh);
         if (d3dFresh != null && vkFresh != null)
         {
             // Both backends independently verify InvViewProj specular peak, hemisphere ambient, and zero post-unified stale leakage (MAD=0.000).
@@ -645,13 +640,9 @@ public sealed class UrpDeferredAndLegacyStrippedTests(ITestOutputHelper output)
     [Fact]
     public void UrpDeferredStandalonePreview_DeferredOnlyShader_RendersLitSphereViaPostProcessMrtResolve()
     {
-        bool hasD3D11 = D3D11Supported.Value;
-        bool hasVulkan = VulkanAvailability.Value.Available;
-        if (!hasD3D11 && !hasVulkan)
-        {
-            _output.WriteLine("Skipping standalone URP deferred preview test: no GPU device available.");
-            return;
-        }
+        bool hasD3D11 = IsD3D11Available();
+        bool hasVulkan = IsVulkanAvailable();
+        Assert.True(hasD3D11 || hasVulkan, "At least one live GPU backend (D3D11 or Vulkan) must be available.");
 
         var vs = DeferredDxbc.BuildWorldTransformVsStage();
         var ps = DeferredDxbc.BuildGBufferPsStage(
@@ -701,8 +692,8 @@ public sealed class UrpDeferredAndLegacyStrippedTests(ITestOutputHelper output)
             Assert.True(sample.R > 45 && sample.R > sample.B + 12, $"[{label}] Expected warm lit orange sphere sample, got {sample}");
         }
 
-        if (hasD3D11) VerifyStandalone("D3D11", new D3D11PreviewDevice());
-        if (hasVulkan) VerifyStandalone("Vulkan", new VulkanPreviewDevice(forceSoftware: false));
+        if (hasD3D11) VerifyStandalone("D3D11", GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
+        if (hasVulkan) VerifyStandalone("Vulkan", GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan));
     }
 
     // =========================================================================

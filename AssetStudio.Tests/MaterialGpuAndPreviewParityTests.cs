@@ -445,21 +445,11 @@ public sealed class MaterialGpuAndPreviewParityTests(ITestOutputHelper output)
 
     private static void AssertBackendAvailable(ShaderPreviewBackendKind backend)
     {
-        switch (backend)
+        if (backend == ShaderPreviewBackendKind.Direct3D11)
         {
-            case ShaderPreviewBackendKind.Direct3D11:
-                Assert.True(OperatingSystem.IsWindows(), "Direct3D 11 requires Windows.");
-                Assert.True(D3D11PreviewDevice.IsSupportedOnCurrentHost(), "Direct3D 11 device is unavailable.");
-                break;
-            case ShaderPreviewBackendKind.Vulkan:
-                Assert.True(VulkanPreviewDevice.IsAvailable(out string? vkDiag, forceSoftware: false), $"Vulkan device unavailable: {vkDiag}");
-                break;
-            case ShaderPreviewBackendKind.OpenGL:
-                Assert.True(OpenGlOffscreenContext.IsAvailable(out string? glDiag), $"OpenGL context unavailable: {glDiag}");
-                break;
-            default:
-                throw new ArgumentOutOfRangeException(nameof(backend), backend, null);
+            Assert.True(OperatingSystem.IsWindows(), "Direct3D 11 requires Windows.");
         }
+        GraphicsTestProfile.AssertBackendAvailable(backend);
     }
 
     private static IShaderPreviewDevice CreateDevice(ShaderPreviewBackendKind backend) =>

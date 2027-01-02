@@ -696,8 +696,8 @@ public sealed class CrossBackendRenderingParityTests(ITestOutputHelper output)
         var digestFlip = VulkanShaderArtifactCache.ComputeVulkanCapabilityDigest(flippedProfile);
         Assert.NotEqual(digestNoFlip, digestFlip);
 
-        bool forceSw = !Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.OpenGL, forceSoftware: false);
-        using var glDevice = new OpenGlPreviewDevice(forceSoftware: forceSw);
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
+        using var glDevice = Assert.IsType<OpenGlPreviewDevice>(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.OpenGL));
         Assert.True(glDevice.ContextCapabilities.MajorVersion >= 3);
         Assert.True(glDevice.ContextCapabilities.SupportsTextureArrays);
 

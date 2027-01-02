@@ -32,11 +32,21 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
     private static readonly byte[] SimpleColorPsDxbc = Convert.FromBase64String(
         "RFhCQ55UwuiJyiwaoYPpdh52I54BAAAACAIAAAUAAAA0AAAAoAAAAPQAAAAoAQAAbAEAAFJERUZkAAAAAAAAAAAAAAAAAAAAPAAAAAAF//8AgQAAPAAAAFJEMTE8AAAAGAAAACAAAAAoAAAAJAAAAAwAAAAAAAAATWljcm9zb2Z0IChSKSBITFNMIFNoYWRlciBDb21waWxlciAxMC4xAElTR05MAAAAAgAAAAgAAAA4AAAAAAAAAAEAAAADAAAAAAAAAA8AAABEAAAAAAAAAAAAAAADAAAAAQAAAA8PAABTVl9QT1NJVElPTgBDT0xPUgCrq09TR04sAAAAAQAAAAgAAAAgAAAAAAAAAAAAAAADAAAAAAAAAA8AAABTVl9UQVJHRVQAq6tTSEVYPAAAAFAAAAAPAAAAaggAAWIQAAPyEBAAAQAAAGUAAAPyIBAAAAAAADYAAAXyIBAAAAAAAEYeEAABAAAAPgAAAVNUQVSUAAAAAgAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==");
 
-    private static bool IsD3D11Available() =>
-        OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost();
+    private static bool IsD3D11Available()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+        return true;
+    }
 
-    private static bool IsVulkanAvailable() =>
-        VulkanPreviewDevice.IsAvailable(out _, forceSoftware: false);
+    private static bool IsVulkanAvailable()
+    {
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
+        return true;
+    }
 
     private static ShaderPreviewScene BuildPrecompiledUrpMaterial(string name, NVector4 baseColor, ShaderPreviewStencil? stencil = null)
     {
@@ -153,7 +163,7 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
     {
         if (!IsD3D11Available()) return;
 
-        using var device = new D3D11PreviewDevice();
+        using var device = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device, enableSharedPresent: true);
 
         var (verts, indices) = BuildUnitCube();
@@ -202,7 +212,7 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
     {
         if (!IsD3D11Available()) return;
 
-        using var device = new D3D11PreviewDevice();
+        using var device = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         var (verts, indices) = BuildUnitCube();
@@ -309,9 +319,9 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
         };
         var noCullOpts = cullOpts with { EnableGpuOcclusionCulling = false };
 
-        using var d3d = new D3D11PreviewDevice();
+        using var d3d = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
         using var srD3d = new ShaderPreviewRenderer.SceneRenderer(d3d);
-        using var d3dNoCull = new D3D11PreviewDevice();
+        using var d3dNoCull = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
         using var srD3dNoCull = new ShaderPreviewRenderer.SceneRenderer(d3dNoCull);
 
         foreach (var sr in new[] { srD3d, srD3dNoCull })
@@ -393,11 +403,11 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
         };
         var noCullOpts = cullOpts with { EnableGpuOcclusionCulling = false };
 
-        using var d3d = new D3D11PreviewDevice();
+        using var d3d = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
         using var srD3d = new ShaderPreviewRenderer.SceneRenderer(d3d);
-        using var vkCull = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
+        using var vkCull = Assert.IsType<VulkanPreviewDevice>(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan));
         using var srVkCull = new ShaderPreviewRenderer.SceneRenderer(vkCull);
-        using var vkNoCull = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
+        using var vkNoCull = Assert.IsType<VulkanPreviewDevice>(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan));
         using var srVkNoCull = new ShaderPreviewRenderer.SceneRenderer(vkNoCull);
 
         foreach (var sr in new[] { srD3d, srVkCull, srVkNoCull })
@@ -442,7 +452,7 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
     {
         if (!IsVulkanAvailable()) return;
 
-        using var vk = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
+        using var vk = Assert.IsType<VulkanPreviewDevice>(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan));
         using var sr = new ShaderPreviewRenderer.SceneRenderer(vk);
 
         var (verts, indices) = BuildUnitCube();
@@ -500,7 +510,7 @@ public sealed class SceneRendererPerformanceOptimizationTests(ITestOutputHelper 
     {
         if (!IsVulkanAvailable()) return;
 
-        using var vk = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
+        using var vk = Assert.IsType<VulkanPreviewDevice>(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan));
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(vk);
 
         var (verts, indices) = BuildUnitCube();

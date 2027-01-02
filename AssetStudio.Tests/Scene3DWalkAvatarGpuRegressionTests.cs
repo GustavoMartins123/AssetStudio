@@ -33,14 +33,7 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
 
     private readonly ITestOutputHelper _output = output;
 
-    private static readonly Lazy<(bool Available, string? Reason)> VulkanAvailability = new(static () =>
-    {
-        bool available = VulkanPreviewDevice.IsAvailable(out string? reason, forceSoftware: false);
-        return (available, reason);
-    });
-
-    private static bool IsD3D11Available() =>
-        OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost();
+    private static bool IsD3D11Available() => OperatingSystem.IsWindows();
 
     private bool TryCreateBackend(
         TestGpuBackend backend,
@@ -60,26 +53,20 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
 
         if (backend == TestGpuBackend.Direct3D11)
         {
-            if (!IsD3D11Available())
+            if (!OperatingSystem.IsWindows())
             {
-                _output.WriteLine("Skipping live Direct3D11 GPU test: backend unavailable on current host.");
                 return false;
             }
 
-            var d3d = new D3D11PreviewDevice();
+            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+            var d3d = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
             device = d3d;
             renderer = new ShaderPreviewRenderer.SceneRenderer(d3d);
             return true;
         }
 
-        var (available, reason) = VulkanAvailability.Value;
-        if (!available)
-        {
-            _output.WriteLine($"Skipping live Vulkan GPU test: {reason}");
-            return false;
-        }
-
-        var vk = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
+        var vk = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan);
         device = vk;
         renderer = new ShaderPreviewRenderer.SceneRenderer(vk);
         opts = opts with
@@ -1188,8 +1175,10 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
 
         if (IsD3D11Available())
         {
+            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
             using var okWorker = new Scene3DShaderViewWorker(
-                static () => new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()));
+                static () => new ShaderPreviewRenderer.SceneRenderer(
+                    GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11)));
             for (int i = 0; i < 10; i++)
             {
                 bool busyOnSuccessContinuation = true;

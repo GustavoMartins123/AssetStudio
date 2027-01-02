@@ -44,19 +44,13 @@ public sealed class BuiltInRenderPipelineFidelityTests(ITestOutputHelper output)
         var backends = new List<ShaderPreviewBackendKind>();
         if (OperatingSystem.IsWindows())
         {
-            Assert.True(
-                Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11),
-                "Direct3D11 backend must be available on Windows.");
+            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
             backends.Add(ShaderPreviewBackendKind.Direct3D11);
         }
-        if (Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan))
-        {
-            backends.Add(ShaderPreviewBackendKind.Vulkan);
-        }
-        if (Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.OpenGL))
-        {
-            backends.Add(ShaderPreviewBackendKind.OpenGL);
-        }
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
+        backends.Add(ShaderPreviewBackendKind.Vulkan);
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
+        backends.Add(ShaderPreviewBackendKind.OpenGL);
         Assert.NotEmpty(backends);
         return backends.ToArray();
     }

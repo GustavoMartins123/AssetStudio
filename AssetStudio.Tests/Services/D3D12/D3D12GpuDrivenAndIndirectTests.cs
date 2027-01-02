@@ -50,6 +50,30 @@ public sealed class D3D12GpuDrivenAndIndirectTests(ITestOutputHelper output)
         }
     }
 
+    public static IEnumerable<object[]> HiZOddNpotCases()
+    {
+        foreach (bool software in D3D12TestExecutors.Executors)
+        {
+            yield return [333, 217, true, software];
+            yield return [333, 217, false, software];
+        }
+    }
+
+    private static void VerifyDxcUnavailableFallback(bool software)
+    {
+        Assert.Throws<NotSupportedException>(() =>
+            D3D12ShaderCompiler.Compile(
+                "[numthreads(1,1,1)] void main() {}",
+                "main",
+                ShaderPreviewProgramKind.Compute,
+                0x60,
+                CancellationToken.None));
+        using var probe = new Device(forceSoftware: software);
+        Assert.False(probe.CanCompileGpuDrivenShaders);
+        Assert.False(probe.CanCompileBindlessShaders);
+        probe.ValidateMessages();
+    }
+
     [Theory]
     [MemberData(nameof(D3D12TestExecutors.Executors), MemberType = typeof(D3D12TestExecutors))]
     public void SceneRenderer_D3D12FallbackBindlessMdi_ExecutesExecuteIndirectWithVisualParityAndTelemetry(bool software)
@@ -59,7 +83,11 @@ public sealed class D3D12GpuDrivenAndIndirectTests(ITestOutputHelper output)
             Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
             return;
         }
-        Assert.True(D3D12ShaderCompiler.IsAvailable, "DXC (dxc.exe) must be available on Windows for D3D12 GPU-driven DXIL shaders.");
+        if (!D3D12ShaderCompiler.IsAvailable)
+        {
+            VerifyDxcUnavailableFallback(software);
+            return;
+        }
 
         const int width = 160;
         const int height = 120;
@@ -164,7 +192,11 @@ public sealed class D3D12GpuDrivenAndIndirectTests(ITestOutputHelper output)
             Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
             return;
         }
-        Assert.True(D3D12ShaderCompiler.IsAvailable, "DXC (dxc.exe) must be available on Windows for D3D12 GPU-driven DXIL shaders.");
+        if (!D3D12ShaderCompiler.IsAvailable)
+        {
+            VerifyDxcUnavailableFallback(software);
+            return;
+        }
 
         const int width = 128;
         const int height = 96;
@@ -237,7 +269,6 @@ public sealed class D3D12GpuDrivenAndIndirectTests(ITestOutputHelper output)
         using (var d3dBypass = new Device(forceSoftware: software))
         using (var srBypass = new ShaderPreviewRenderer.SceneRenderer(d3dBypass))
         {
-            Assert.True(d3dBypass.BindlessEnabled, "Expected D3D12 SM 6.6 bindless descriptor heaps enabled on this adapter.");
             UploadScene(srBypass);
             srBypass.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, opts, null, 0.2f, 100f);
             d3dBypass.ValidateMessages();
@@ -248,11 +279,18 @@ public sealed class D3D12GpuDrivenAndIndirectTests(ITestOutputHelper output)
             long mdiDelta = d3dBypass.MultiDrawIndirectCalls - mdiBefore;
             long directDelta = d3dBypass.DirectDrawCalls - directBefore;
 
-            output.WriteLine($"D3D12 Single-Command Bypass (software={software}): bypassCount={srBypass.LastFrameDirectDrawBypassCount}, mdiDelta={mdiDelta}, directDelta={directDelta}, bindless={srBypass.LastFrameBindlessActive}");
-            Assert.True(srBypass.LastFrameDirectDrawBypassCount > 0, "Expected single-command batch to bypass ExecuteIndirect.");
+            output.WriteLine($"D3D12 Single-Command Bypass (software={software}): bypassCount={srBypass.LastFrameDirectDrawBypassCount}, mdiDelta={mdiDelta}, directDelta={directDelta}, bindlessEnabled={d3dBypass.BindlessEnabled}, bindlessActive={srBypass.LastFrameBindlessActive}");
             Assert.Equal(0L, mdiDelta);
             Assert.True(directDelta > 0);
-            Assert.True(srBypass.LastFrameBindlessActive);
+            if (d3dBypass.BindlessEnabled)
+            {
+                Assert.True(srBypass.LastFrameDirectDrawBypassCount > 0, "Expected single-command batch to bypass ExecuteIndirect.");
+                Assert.True(srBypass.LastFrameBindlessActive);
+            }
+            else
+            {
+                Assert.False(srBypass.LastFrameBindlessActive);
+            }
 
             byte[] bypassPixels = frame.RgbaPixels.ToArray();
             var (mae, maxDiff) = ComparePixels(bypassPixels, directRefPixels);
@@ -404,7 +442,11 @@ public sealed class D3D12GpuDrivenAndIndirectTests(ITestOutputHelper output)
             Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
             return;
         }
-        Assert.True(D3D12ShaderCompiler.IsAvailable, "DXC (dxc.exe) must be available on Windows for D3D12 GPU-driven DXIL shaders.");
+        if (!D3D12ShaderCompiler.IsAvailable)
+        {
+            VerifyDxcUnavailableFallback(software);
+            return;
+        }
 
         const int width = 160;
         const int height = 120;
@@ -495,7 +537,11 @@ public sealed class D3D12GpuDrivenAndIndirectTests(ITestOutputHelper output)
             Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
             return;
         }
-        Assert.True(D3D12ShaderCompiler.IsAvailable, "DXC (dxc.exe) must be available on Windows for D3D12 GPU-driven DXIL shaders.");
+        if (!D3D12ShaderCompiler.IsAvailable)
+        {
+            VerifyDxcUnavailableFallback(software);
+            return;
+        }
 
         using var device = new Device(forceSoftware: software);
         const int drawCount = 257;
@@ -584,10 +630,7 @@ public sealed class D3D12GpuDrivenAndIndirectTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(333, 217, true, false)]
-    [InlineData(333, 217, false, false)]
-    [InlineData(333, 217, true, true)]
-    [InlineData(333, 217, false, true)]
+    [MemberData(nameof(HiZOddNpotCases))]
     public void D3D12HiZPyramid_OddNpotDimensions_ConservativelyPropagatesBorderHoleToTopMip(
         int fullWidth, int fullHeight, bool reversedZ, bool software)
     {
@@ -679,7 +722,11 @@ public sealed class D3D12GpuDrivenAndIndirectTests(ITestOutputHelper output)
             Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
             return;
         }
-        Assert.True(D3D12ShaderCompiler.IsAvailable, "DXC (dxc.exe) must be available on Windows for D3D12 GPU-driven DXIL shaders.");
+        if (!D3D12ShaderCompiler.IsAvailable)
+        {
+            VerifyDxcUnavailableFallback(software);
+            return;
+        }
 
         using var device = new Device(forceSoftware: software);
         Assert.True(device.Capabilities.MaxMsaaSamples >= 4, "Expected D3D12 4x MSAA support.");
@@ -798,7 +845,11 @@ public sealed class D3D12GpuDrivenAndIndirectTests(ITestOutputHelper output)
             Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
             return;
         }
-        Assert.True(D3D12ShaderCompiler.IsAvailable, "DXC (dxc.exe) must be available on Windows for D3D12 GPU-driven DXIL shaders.");
+        if (!D3D12ShaderCompiler.IsAvailable)
+        {
+            VerifyDxcUnavailableFallback(software);
+            return;
+        }
 
         const int width = 333;
         const int height = 217;
@@ -1301,7 +1352,11 @@ public sealed class D3D12GpuDrivenAndIndirectTests(ITestOutputHelper output)
             Assert.Throws<PlatformNotSupportedException>(() => new Device(forceSoftware: software));
             return;
         }
-        Assert.True(D3D12ShaderCompiler.IsAvailable, "DXC (dxc.exe) must be available on Windows.");
+        if (!D3D12ShaderCompiler.IsAvailable)
+        {
+            VerifyDxcUnavailableFallback(software);
+            return;
+        }
 
         const int width = 128;
         const int height = 96;

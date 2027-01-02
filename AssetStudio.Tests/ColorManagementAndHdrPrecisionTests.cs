@@ -1292,7 +1292,7 @@ public sealed class ColorManagementAndHdrPrecisionTests(ITestOutputHelper output
         var secondaryBackend = OperatingSystem.IsWindows()
             ? ShaderPreviewBackendKind.Vulkan
             : ShaderPreviewBackendKind.OpenGL;
-        Assert.True(Scene3DVisualCaptureService.IsBackendAvailable(secondaryBackend), $"{secondaryBackend} is required for HDR parity.");
+        GraphicsTestProfile.AssertBackendAvailable(secondaryBackend);
         var secondaryDual = service.CaptureSyntheticScene(syntheticScene, syntheticDualReq with { Backend = secondaryBackend });
         Assert.Equal(primaryBackend, syntheticDual.Conditions.BackendKind);
         Assert.Equal(secondaryBackend, secondaryDual.Conditions.BackendKind);

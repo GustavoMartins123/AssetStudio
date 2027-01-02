@@ -32,46 +32,25 @@ public sealed class WalkModeAvatarIntegrationParityTests(ITestOutputHelper outpu
 
     private static BackendChoice[] GetRequiredBackends()
     {
+        bool software = GraphicsTestProfile.Software;
         var choices = new List<BackendChoice>(3);
         if (OperatingSystem.IsWindows())
         {
-            Assert.True(
-                Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11),
-                "Direct3D11 backend must be available on Windows.");
-            choices.Add(new(ShaderPreviewBackendKind.Direct3D11, false));
+            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+            choices.Add(new(ShaderPreviewBackendKind.Direct3D11, software));
         }
 
-        if (Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan, forceSoftware: false))
-        {
-            choices.Add(new(ShaderPreviewBackendKind.Vulkan, false));
-        }
-        else if (Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan, forceSoftware: true))
-        {
-            choices.Add(new(ShaderPreviewBackendKind.Vulkan, true));
-        }
-        else
-        {
-            Assert.Fail("Vulkan backend must be available (hardware or software).");
-        }
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
+        choices.Add(new(ShaderPreviewBackendKind.Vulkan, software));
 
-        if (Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.OpenGL, forceSoftware: false))
-        {
-            choices.Add(new(ShaderPreviewBackendKind.OpenGL, false));
-        }
-        else if (Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.OpenGL, forceSoftware: true))
-        {
-            choices.Add(new(ShaderPreviewBackendKind.OpenGL, true));
-        }
-        else
-        {
-            Assert.Fail("OpenGL backend must be available (hardware or software).");
-        }
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
+        choices.Add(new(ShaderPreviewBackendKind.OpenGL, software));
 
         return choices.ToArray();
     }
 
     private static IShaderPreviewDevice CreateDevice(BackendChoice backend) =>
-        Scene3DVisualCaptureService.CreateHeadlessDevice(backend.Kind, backend.ForceSoftware);
+        GraphicsTestProfile.CreateDevice(backend.Kind);
 
     private static WalkAvatarVertex[] CreateFrontQuad(float minX, float maxX, float minY, float maxY, float z, uint joint0 = 0u, float weight0 = 1f)
     {

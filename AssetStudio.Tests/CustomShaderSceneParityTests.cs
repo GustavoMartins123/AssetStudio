@@ -28,36 +28,22 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
 
-    private static readonly Lazy<bool> D3D11Supported = new(static () =>
-        OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost());
-
-    private static readonly Lazy<(bool Available, string? Reason)> VulkanAvailability = new(static () =>
-    {
-        bool available = VulkanPreviewDevice.IsAvailable(out string? reason, forceSoftware: false);
-        return (available, reason);
-    });
-
     private static readonly Scene3DCameraGrading AllLayersGrading = new(uint.MaxValue, null);
 
-    private bool IsD3D11Available()
+    private static bool IsD3D11Available()
     {
-        if (D3D11Supported.Value)
+        if (!OperatingSystem.IsWindows())
         {
-            return true;
+            return false;
         }
-        _output.WriteLine("Skipping live Direct3D 11 GPU test: hardware D3D11 device is unavailable.");
-        return false;
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+        return true;
     }
 
-    private bool IsVulkanAvailable()
+    private static bool IsVulkanAvailable()
     {
-        var (available, reason) = VulkanAvailability.Value;
-        if (available)
-        {
-            return true;
-        }
-        _output.WriteLine($"Skipping live Vulkan GPU test: {reason}");
-        return false;
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
+        return true;
     }
 
     // -------------------------------------------------------------------------
@@ -157,7 +143,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
         ];
 
         byte[] d3dPixels;
-        using (var d3dRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()))
+        using (var d3dRenderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11)))
         {
             d3dRenderer.AddMaterial(1, scene);
             AddUnitQuadMesh(d3dRenderer, meshKey: 1);
@@ -172,7 +158,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
         if (IsVulkanAvailable())
         {
             byte[] vkPixels;
-            using (var vkRenderer = new ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice()))
+            using (var vkRenderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan)))
             {
                 vkRenderer.AddMaterial(1, scene);
                 AddUnitQuadMesh(vkRenderer, meshKey: 1);
@@ -806,7 +792,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
         Scene3DShaderDraw[] draws = [new(0, 1, 1, NumericsMatrix4x4.CreateScale(4f, 4f, 1f), 3f)];
 
         byte[] d3dPixels;
-        using (var d3dRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice()))
+        using (var d3dRenderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11)))
         {
             d3dRenderer.AddMaterial(1, scene);
             AddUnitQuadMesh(d3dRenderer, 1);
@@ -822,7 +808,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
         if (IsVulkanAvailable())
         {
             byte[] vkPixels;
-            using (var vkRenderer = new ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice()))
+            using (var vkRenderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan)))
             {
                 vkRenderer.AddMaterial(1, scene);
                 AddUnitQuadMesh(vkRenderer, 1);
@@ -1039,7 +1025,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
             return r.Render(draws, view, projection, eye, size, size, 0f, CancellationToken.None, options, lighting, near, far);
         }
 
-        using var d3dRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var d3dRenderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         d3dRenderer.AddMaterial(1, darkBgMat);
         d3dRenderer.AddMaterial(2, superBrightMat);
         AddUnitQuadMesh(d3dRenderer, 1);
@@ -1062,7 +1048,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
 
         if (IsVulkanAvailable())
         {
-            using var vkRenderer = new ShaderPreviewRenderer.SceneRenderer(new VulkanPreviewDevice());
+            using var vkRenderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan));
             vkRenderer.AddMaterial(1, darkBgMat);
             vkRenderer.AddMaterial(2, superBrightMat);
             AddUnitQuadMesh(vkRenderer, 1);

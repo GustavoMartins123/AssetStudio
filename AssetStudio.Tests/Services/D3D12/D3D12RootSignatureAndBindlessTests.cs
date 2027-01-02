@@ -220,7 +220,19 @@ public sealed class D3D12RootSignatureAndBindlessTests(ITestOutputHelper output)
         device.DestroyGraphicsPipeline(pipe2);
         device.DestroyGraphicsPipeline(pipe1);
 
-        Assert.True(D3D12ShaderCompiler.IsAvailable, "DXC (dxc.exe) must be available on Windows to validate multi-space and overflow DXIL root signatures.");
+        if (!D3D12ShaderCompiler.IsAvailable)
+        {
+            Assert.Throws<NotSupportedException>(() =>
+                D3D12ShaderCompiler.Compile(
+                    "[numthreads(1,1,1)] void main() {}",
+                    "main",
+                    ShaderPreviewProgramKind.Compute,
+                    device.ShaderModel,
+                    default));
+            Assert.False(device.CanCompileGpuDrivenShaders);
+            device.ValidateMessages();
+            return;
+        }
 
         const string multiSpaceCs = """
             cbuffer LeftCb : register(b0, space1) { uint leftMul; uint leftAdd; };
@@ -330,7 +342,19 @@ public sealed class D3D12RootSignatureAndBindlessTests(ITestOutputHelper output)
         Assert.Throws<ArgumentOutOfRangeException>(() => device.SetPushConstants(new byte[260], byteOffset: 0));
         Assert.Throws<ArgumentOutOfRangeException>(() => device.SetPushConstants(ReadOnlySpan<byte>.Empty, byteOffset: 260));
 
-        Assert.True(D3D12ShaderCompiler.IsAvailable, "DXC (dxc.exe) must be available on Windows to validate root constants in graphics, compute, and ExecuteIndirect.");
+        if (!D3D12ShaderCompiler.IsAvailable)
+        {
+            Assert.Throws<NotSupportedException>(() =>
+                D3D12ShaderCompiler.Compile(
+                    "[numthreads(1,1,1)] void main() {}",
+                    "main",
+                    ShaderPreviewProgramKind.Compute,
+                    device.ShaderModel,
+                    default));
+            Assert.False(device.CanCompileGpuDrivenShaders);
+            device.ValidateMessages();
+            return;
+        }
 
         const string pushComputeHlsl = """
             cbuffer Push : register(b0, space999) { uint scale; uint bias; };

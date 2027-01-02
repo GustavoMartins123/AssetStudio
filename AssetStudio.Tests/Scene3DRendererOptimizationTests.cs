@@ -998,8 +998,8 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
         {
             return;
         }
-        Assert.True(D3D11PreviewDevice.IsSupportedOnCurrentHost(), "D3D11 backend must be available on Windows.");
-        using var device = new D3D11PreviewDevice();
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+        using var device = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
         AssertStaticFrameDrawListPixelParity(device);
     }
 
@@ -1013,8 +1013,8 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
     [Fact]
     public void StaticFrameDrawListCache_ProducesBitExactPixelParity_OnOpenGl()
     {
-        Assert.True(OpenGlOffscreenContext.IsAvailable(out var reason), $"OpenGL backend unavailable: {reason}");
-        using var device = new OpenGlPreviewDevice();
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
+        using var device = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.OpenGL);
         AssertStaticFrameDrawListPixelParity(device);
     }
 
@@ -1025,8 +1025,8 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
         {
             return;
         }
-        Assert.True(D3D11PreviewDevice.IsSupportedOnCurrentHost(), "D3D11 backend must be available on Windows.");
-        using var device = new D3D11PreviewDevice();
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+        using var device = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
         AssertPackedPickingAccuracy(device);
     }
 
@@ -1040,8 +1040,8 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
     [Fact]
     public void PackedPickingResolve_SelectsNearestFrontSurfaceAndReconstructsDepth_OnOpenGl()
     {
-        Assert.True(OpenGlOffscreenContext.IsAvailable(out var reason), $"OpenGL backend unavailable: {reason}");
-        using var device = new OpenGlPreviewDevice();
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
+        using var device = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.OpenGL);
         AssertPackedPickingAccuracy(device);
     }
 
@@ -1052,8 +1052,8 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
         {
             return;
         }
-        Assert.True(D3D11PreviewDevice.IsSupportedOnCurrentHost(), "D3D11 backend must be available on Windows.");
-        using var device = new D3D11PreviewDevice();
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+        using var device = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11);
         AssertFrameProfilerMultiFrameStability(device);
     }
 
@@ -1067,16 +1067,16 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
     [Fact]
     public void FrameProfiler_PollsMultiFrameRingNonBlockinglyAndDisposesCleanly_OnOpenGl()
     {
-        Assert.True(OpenGlOffscreenContext.IsAvailable(out var reason), $"OpenGL backend unavailable: {reason}");
-        using var device = new OpenGlPreviewDevice();
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
+        using var device = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.OpenGL);
         AssertFrameProfilerMultiFrameStability(device);
     }
 
     [Fact]
     public void OpenGlPreviewDevice_FboCachePreservesSrgbEncodingAfterClearComputeOutput_AndTrimReadbackReclaimsPbo()
     {
-        Assert.True(OpenGlOffscreenContext.IsAvailable(out var reason), $"OpenGL backend unavailable: {reason}");
-        using var device = new OpenGlPreviewDevice();
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
+        using var device = Assert.IsType<OpenGlPreviewDevice>(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.OpenGL));
         using var scope = device.EnterContextScope();
 
         const int size = 16;
@@ -1304,12 +1304,8 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
 
     private static VulkanPreviewDevice CreateLiveVulkanDevice()
     {
-        if (VulkanPreviewDevice.IsAvailable(out _, forceSoftware: false))
-        {
-            return new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
-        }
-        Assert.True(VulkanPreviewDevice.IsAvailable(out var swReason, forceSoftware: true), $"Vulkan backend unavailable: {swReason}");
-        return new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: true));
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
+        return Assert.IsType<VulkanPreviewDevice>(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Vulkan));
     }
 
     private static int CountDistinctRgbColors(byte[] rgba)
@@ -1829,7 +1825,8 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
             new(4, 4, 1, NMatrix.Identity, 0f, HeightFog: camFog)
         ];
 
-        using var incRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var incRenderer = new ShaderPreviewRenderer.SceneRenderer(
+            GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         PopulateRenderer(incRenderer);
         _ = incRenderer.Render(frame1Draws, view1, proj1, eye1, size, size, 0f, CancellationToken.None, opts, lighting1, 0.2f, 50f);
         Assert.Equal(UnifiedDrawListCacheMode.FullRebuild, incRenderer.LastFrameUnifiedDrawListCacheMode);
@@ -1855,7 +1852,8 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
         Assert.Equal(UnifiedDrawListCacheMode.IncrementalUpdate, incRenderer.LastFrameUnifiedDrawListCacheMode);
         Assert.Equal(1L, incRenderer.UnifiedIncrementalUpdateHits);
 
-        using var freshControl = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var freshControl = new ShaderPreviewRenderer.SceneRenderer(
+            GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         PopulateRenderer(freshControl);
         var freshFrame2 = freshControl.Render(frame2Draws, view2, proj2, eye2, size, size, 0.1f, CancellationToken.None, opts, lighting2, 0.2f, 60f);
         Assert.Equal(freshFrame2.RgbaPixels, incFrame2.RgbaPixels);
@@ -1868,7 +1866,8 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
         Assert.Equal(UnifiedDrawListCacheMode.FullRebuild, incRenderer.LastFrameUnifiedDrawListCacheMode);
         Assert.Equal(1L, incRenderer.UnifiedIncrementalRejectionsHandednessFlip);
 
-        using var freshControl3 = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var freshControl3 = new ShaderPreviewRenderer.SceneRenderer(
+            GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         PopulateRenderer(freshControl3);
         var freshFrame3 = freshControl3.Render(frame3Draws, view2, proj2, eye2, size, size, 0.2f, CancellationToken.None, opts, lighting2, 0.2f, 60f);
         Assert.Equal(freshFrame3.RgbaPixels, incFrame3.RgbaPixels);

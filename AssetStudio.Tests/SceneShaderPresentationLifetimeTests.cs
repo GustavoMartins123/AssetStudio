@@ -39,10 +39,9 @@ public sealed class SceneShaderPresentationLifetimeTests
     [Fact]
     public void SceneClearSurvivesReplacementBeforeTheNextPaint()
     {
-        if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
-            return;
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
 
-        using var context = OpenGlOffscreenContext.Create();
+        using var context = OpenGlOffscreenContext.Create(forceSoftware: GraphicsTestProfile.Software);
         using var current = context.EnterScope();
         GL.LoadBindings(new Bindings(context));
         var control = new MeshPreviewControl();
@@ -71,10 +70,9 @@ public sealed class SceneShaderPresentationLifetimeTests
     [Fact]
     public void SharedPresentationReleasesUploadsAndReusesTheSurfaceAcrossSlots()
     {
-        if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
-            return;
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
 
-        using var context = OpenGlOffscreenContext.Create();
+        using var context = OpenGlOffscreenContext.Create(forceSoftware: GraphicsTestProfile.Software);
         using var current = context.EnterScope();
         GL.LoadBindings(new Bindings(context));
         var control = new MeshPreviewControl();
@@ -106,10 +104,9 @@ public sealed class SceneShaderPresentationLifetimeTests
     [Fact]
     public void ResizeReleasesBothUploadBuffersEvenIfOnlyOneNewFrameArrives()
     {
-        if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
-            return;
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
 
-        using var context = OpenGlOffscreenContext.Create();
+        using var context = OpenGlOffscreenContext.Create(forceSoftware: GraphicsTestProfile.Software);
         using var current = context.EnterScope();
         GL.LoadBindings(new Bindings(context));
         var control = new MeshPreviewControl();

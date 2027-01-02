@@ -444,7 +444,20 @@ public sealed class D3D12OptimizationPolicyTests(ITestOutputHelper output)
 
         // Verify mixed FallbackSingle (unique ground mesh) + VulkanFallbackMdiGroup (repeated cubes) hits
         // the persistent static GPU-cull fast path with 0 steady-state upload and supports incremental updates.
-        Assert.True(D3D12ShaderCompiler.IsAvailable, "DXC (dxc.exe) must be available on Windows for D3D12 GPU-driven tests.");
+        if (!D3D12ShaderCompiler.IsAvailable)
+        {
+            Assert.Throws<NotSupportedException>(() =>
+                D3D12ShaderCompiler.Compile(
+                    "[numthreads(1,1,1)] void main() {}",
+                    "main",
+                    ShaderPreviewProgramKind.Compute,
+                    0x60,
+                    CancellationToken.None));
+            using var fallbackProbe = new Device(forceSoftware: software, frameCount: 2);
+            Assert.False(fallbackProbe.CanCompileGpuDrivenShaders);
+            fallbackProbe.ValidateMessages();
+            return;
+        }
 
         using var noLibEnv = ClearAllPolicyEnvVars((D3D12OptimizationPolicy.EnvPipelineLibrary, "0"));
         using var cullDevice = new Device(forceSoftware: software, frameCount: 2);

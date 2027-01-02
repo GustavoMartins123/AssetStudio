@@ -1541,17 +1541,28 @@ public sealed class VisualDiagnosticsAndBuffersTests(ITestOutputHelper output)
 
     private static BackendSelection ResolvePreferredBackend()
     {
-        BackendSelection[] candidates =
-        [
-            new(ShaderPreviewBackendKind.Direct3D11, false),
-            new(ShaderPreviewBackendKind.Vulkan, false),
-            new(ShaderPreviewBackendKind.OpenGL, false),
-            new(ShaderPreviewBackendKind.Vulkan, true),
-            new(ShaderPreviewBackendKind.OpenGL, true)
-        ];
+        bool software = GraphicsTestProfile.Software;
+        BackendSelection[] candidates = software
+            ? [
+                new(ShaderPreviewBackendKind.Direct3D11, true),
+                new(ShaderPreviewBackendKind.Vulkan, true),
+                new(ShaderPreviewBackendKind.OpenGL, true)
+            ]
+            : [
+                new(ShaderPreviewBackendKind.Direct3D11, false),
+                new(ShaderPreviewBackendKind.Vulkan, false),
+                new(ShaderPreviewBackendKind.OpenGL, false),
+                new(ShaderPreviewBackendKind.Direct3D11, true),
+                new(ShaderPreviewBackendKind.Vulkan, true),
+                new(ShaderPreviewBackendKind.OpenGL, true)
+            ];
 
         foreach (var candidate in candidates)
         {
+            if (candidate.Backend == ShaderPreviewBackendKind.Direct3D11 && !OperatingSystem.IsWindows())
+            {
+                continue;
+            }
             if (Scene3DVisualCaptureService.IsBackendAvailable(candidate.Backend, candidate.ForceSoftware))
             {
                 return candidate;
@@ -1563,6 +1574,7 @@ public sealed class VisualDiagnosticsAndBuffersTests(ITestOutputHelper output)
 
     private static List<BackendSelection> EnumerateAllAvailableBackends()
     {
+        bool software = GraphicsTestProfile.Software;
         var selected = new List<BackendSelection>();
         ShaderPreviewBackendKind[] order =
         [
@@ -1573,12 +1585,15 @@ public sealed class VisualDiagnosticsAndBuffersTests(ITestOutputHelper output)
 
         foreach (var kind in order)
         {
-            if (Scene3DVisualCaptureService.IsBackendAvailable(kind, forceSoftware: false))
+            if (kind == ShaderPreviewBackendKind.Direct3D11 && !OperatingSystem.IsWindows())
             {
-                selected.Add(new BackendSelection(kind, false));
+                continue;
             }
-            else if (kind != ShaderPreviewBackendKind.Direct3D11
-                && Scene3DVisualCaptureService.IsBackendAvailable(kind, forceSoftware: true))
+            if (Scene3DVisualCaptureService.IsBackendAvailable(kind, forceSoftware: software))
+            {
+                selected.Add(new BackendSelection(kind, software));
+            }
+            else if (!software && Scene3DVisualCaptureService.IsBackendAvailable(kind, forceSoftware: true))
             {
                 selected.Add(new BackendSelection(kind, true));
             }

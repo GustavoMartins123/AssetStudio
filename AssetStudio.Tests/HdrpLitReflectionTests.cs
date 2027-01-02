@@ -18,10 +18,11 @@ public sealed class HdrpLitReflectionTests
     [Fact]
     public void LitReflectionsUseTheReceiverMaterialOnTheFirstFrameAndAfterResize()
     {
-        if (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost())
+        if (!OperatingSystem.IsWindows())
             return;
 
-        using var renderer = new ScenePreview.SceneRenderer(new D3D11PreviewDevice());
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+        using var renderer = new ScenePreview.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         static ShaderPreviewRenderer.Vertex Vertex(Vec3 position, Vec3 normal) =>
             new(new Vec4(position, 1), new Vec4(normal, 0), new Vec4(1, 0, 0, 1), Vec4.One, Vec4.Zero, BlendWeights: Vec4.UnitX);
         renderer.AddMesh(1, [

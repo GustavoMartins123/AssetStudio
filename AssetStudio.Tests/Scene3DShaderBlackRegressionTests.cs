@@ -22,8 +22,15 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
 
-    private static bool IsLiveD3D11Available() =>
-        OperatingSystem.IsWindows() && D3D11PreviewDevice.IsSupportedOnCurrentHost();
+    private static bool IsLiveD3D11Available()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
+        return true;
+    }
 
     [Fact]
     public void RealUnity6Fixtures_RenderNonBlackLitRgbInSceneRenderer()
@@ -83,7 +90,7 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
                     $"{rel}/{material.m_Name}: expected SupportsSceneRendering=true, got: {reason}");
                 Assert.False(scene.IsAnimated, $"{rel}/{material.m_Name}: static fixture material must not be marked animated.");
 
-                using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+                using var renderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
                 renderer.AddMaterial(1, scene);
                 renderer.AddMesh(1, sphereVerts, sphereIndices);
 
@@ -179,7 +186,7 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
         var (sphereVerts, sphereIndices) = CreateLitSphereMesh();
         var (view, proj, eye) = CreateFrontCamera();
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         renderer.AddMaterial(1, singleSliceScene);
         renderer.AddMesh(1, sphereVerts, sphereIndices);
 
@@ -372,7 +379,7 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
         var (quadVerts, quadIndices) = CreateFrontQuadMesh(halfExtent: 1.2f);
         var (view, proj, eye) = CreateFrontCamera();
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         renderer.AddMaterial(1, opaqueScene);
         renderer.AddMaterial(2, waterScene);
         renderer.AddMesh(1, sphereVerts, sphereIndices);
@@ -508,7 +515,7 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
             return;
         }
 
-        using var liveRenderer = new ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        using var liveRenderer = new ShaderPreviewRenderer.SceneRenderer(GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.Direct3D11));
         for (int m = 0; m < materialCount; m++)
         {
             liveRenderer.AddMaterial(m + 1, CreateSyntheticUrpScene(vs, ps, materialIndex: m));

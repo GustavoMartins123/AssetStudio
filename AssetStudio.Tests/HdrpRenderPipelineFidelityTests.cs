@@ -40,17 +40,14 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         var backends = new List<ShaderPreviewBackendKind>();
         if (OperatingSystem.IsWindows())
         {
-            Assert.True(
-                Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Direct3D11),
-                "Direct3D11 backend must be available on Windows.");
+            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Direct3D11);
             backends.Add(ShaderPreviewBackendKind.Direct3D11);
         }
-        if (Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.Vulkan))
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
+        backends.Add(ShaderPreviewBackendKind.Vulkan);
+        if (includeOpenGl)
         {
-            backends.Add(ShaderPreviewBackendKind.Vulkan);
-        }
-        if (includeOpenGl && Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.OpenGL))
-        {
+            GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
             backends.Add(ShaderPreviewBackendKind.OpenGL);
         }
         Assert.NotEmpty(backends);
@@ -1116,7 +1113,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
 
         foreach (var backend in GetAvailableBackends(includeOpenGl: true))
         {
-            using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+            using var device = GraphicsTestProfile.CreateDevice(backend);
             using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.SetFallbackMaterial(1, metalMat);
@@ -1198,7 +1195,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
 
         foreach (var backend in GetAvailableBackends(includeOpenGl: true))
         {
-            using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+            using var device = GraphicsTestProfile.CreateDevice(backend);
             using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.SetFallbackMaterial(1, emissiveWeight0);
@@ -1316,7 +1313,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
 
         foreach (var backend in GetAvailableBackends(includeOpenGl: false))
         {
-            using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+            using var device = GraphicsTestProfile.CreateDevice(backend);
             using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.AddMaterial(1, layeredRedMat);
@@ -1406,7 +1403,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
 
         foreach (var backend in GetAvailableBackends(includeOpenGl: false))
         {
-            using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+            using var device = GraphicsTestProfile.CreateDevice(backend);
             using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.AddMaterial(1, opaqueBackdropMat);
@@ -1500,7 +1497,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
 
         foreach (var backend in GetAvailableBackends(includeOpenGl: true))
         {
-            using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+            using var device = GraphicsTestProfile.CreateDevice(backend);
             using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
             AddUnitQuadMesh(renderer, 1);
             renderer.SetFallbackMaterial(1, whiteMat);
@@ -1859,7 +1856,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         {
             double RenderConvergedLuma(float curveEv, float compensation)
             {
-                using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+                using var device = GraphicsTestProfile.CreateDevice(backend);
                 using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
                 AddUnitQuadMesh(renderer, 1);
                 renderer.SetFallbackMaterial(1, mat);
@@ -1906,7 +1903,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         byte[]? referencePixels = null;
         foreach (var backend in backends)
         {
-            using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+            using var device = GraphicsTestProfile.CreateDevice(backend);
             using var contextScope = device.EnterContextScope();
             var colorTex = device.CreateTexture(new PreviewTextureDesc(
                 size, size, PreviewTextureFormat.Rgba8Unorm,
@@ -2034,11 +2031,9 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
     public void LiveGpu_OpenGlDBufferArrayTargets_NonLayeredDepthAndExplicitMultiLayerFboCompleteness()
     {
         const int size = 64;
-        Assert.True(
-            Scene3DVisualCaptureService.IsBackendAvailable(ShaderPreviewBackendKind.OpenGL),
-            "OpenGL backend must be available for DBuffer array FBO completeness verification.");
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.OpenGL);
 
-        using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(ShaderPreviewBackendKind.OpenGL);
+        using var device = GraphicsTestProfile.CreateDevice(ShaderPreviewBackendKind.OpenGL);
         using var contextScope = device.EnterContextScope();
         Assert.Equal(ShaderPreviewBackendKind.OpenGL, device.BackendKind);
 
@@ -2288,9 +2283,9 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         int[] tailRemainders = [0, 256, 2048];
         foreach (var backend in backends)
         {
-            using var devRef = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+            using var devRef = GraphicsTestProfile.CreateDevice(backend);
             using var renRef = new ShaderPreviewRenderer.SceneRenderer(devRef);
-            using var devCull = Scene3DVisualCaptureService.CreateHeadlessDevice(backend);
+            using var devCull = GraphicsTestProfile.CreateDevice(backend);
             using var renCull = new ShaderPreviewRenderer.SceneRenderer(devCull);
 
             foreach (var r in new[] { renRef, renCull })
