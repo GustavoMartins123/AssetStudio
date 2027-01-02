@@ -1225,11 +1225,12 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
         internal static bool IsDeviceLostException(Exception ex) =>
             DiagnosticExceptionClassifier.IsDeviceLostException(ex);
 
-        private sealed class LeasedShaderPreviewDeviceProxy : IShaderPreviewDevice
+        private sealed class LeasedShaderPreviewDeviceProxy : IShaderPreviewDevice, IPreviewBufferRangeWriter, IPreviewSurfaceRecorder
         {
             private readonly object _trackLock = new();
             private readonly SharedPreviewDeviceLease _lease;
             private readonly IShaderPreviewDevice _inner;
+            private readonly IPreviewBufferRangeWriter? _rangeWriter;
             private readonly HashSet<GpuBufferHandle> _buffers = new();
             private readonly HashSet<GpuComputeBufferHandle> _computeBuffers = new();
             private readonly HashSet<GpuAppendBufferHandle> _appendBuffers = new();
@@ -1243,11 +1244,14 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             {
                 _lease = lease;
                 _inner = inner;
+                _rangeWriter = inner.BackendKind == ShaderPreviewBackendKind.Vulkan && inner.Capabilities.SupportsBufferRangeUpdate
+                    ? inner.BufferRangeWriter : null;
             }
 
             public string BackendName => _inner.BackendName;
             public ShaderPreviewBackendKind BackendKind => _inner.BackendKind;
             public PreviewDeviceCapabilities Capabilities => _inner.Capabilities;
+            public IPreviewBufferRangeWriter? BufferRangeWriter => _rangeWriter is null ? null : this;
             public bool TranslatesSpirvGraphics => _inner.TranslatesSpirvGraphics;
             public bool TranslatesSpirvCompute => _inner.TranslatesSpirvCompute;
 
@@ -1292,6 +1296,27 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 }
             }
 
+            public GpuBufferHandle CreateDeviceLocalStructuredBuffer(ReadOnlySpan<byte> initialData, int structureStride)
+            {
+                ThrowIfLeaseDisposed();
+                if (!_inner.Capabilities.SupportsBufferRangeUpdate)
+                    throw new NotSupportedException($"{BackendName} does not support device-local range updates.");
+                try
+                {
+                    var handle = _inner.CreateDeviceLocalStructuredBuffer(initialData, structureStride);
+                    if (handle.IsValid)
+                    {
+                        lock (_trackLock) _buffers.Add(handle);
+                    }
+                    return handle;
+                }
+                catch (Exception ex)
+                {
+                    ObserveException(ex);
+                    throw;
+                }
+            }
+
             public GpuBufferHandle CreateGpuWritableConstantBuffer(int byteSize)
             {
                 ThrowIfLeaseDisposed();
@@ -1321,6 +1346,68 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 try
                 {
                     _inner.UpdateBuffer(buffer, data);
+                }
+                catch (Exception ex)
+                {
+                    ObserveException(ex);
+                    throw;
+                }
+            }
+
+            public void UpdateBufferRange(GpuBufferHandle buffer, int byteOffset, ReadOnlySpan<byte> data)
+            {
+                ThrowIfLeaseDisposed();
+                if (!_inner.Capabilities.SupportsBufferRangeUpdate)
+                    throw new NotSupportedException($"{BackendName} does not support partial buffer updates.");
+                try
+                {
+                    _inner.UpdateBufferRange(buffer, byteOffset, data);
+                }
+                catch (Exception ex)
+                {
+                    ObserveException(ex);
+                    throw;
+                }
+            }
+
+            public (int Bytes, int Ranges) UpdateStructuredElements(GpuBufferHandle buffer, ReadOnlySpan<byte> source,
+                int stride, ReadOnlySpan<int> slots)
+            {
+                ThrowIfLeaseDisposed();
+                var writer = _rangeWriter ?? throw new NotSupportedException($"{BackendName} does not support sparse buffer updates.");
+                try
+                {
+                    return writer.UpdateStructuredElements(buffer, source, stride, slots);
+                }
+                catch (Exception ex)
+                {
+                    ObserveException(ex);
+                    throw;
+                }
+            }
+
+            public bool CanRewindConstantBuffer(GpuBufferHandle buffer)
+            {
+                ThrowIfLeaseDisposed();
+                var writer = _rangeWriter ?? throw new NotSupportedException($"{BackendName} does not track mapped writes.");
+                try
+                {
+                    return writer.CanRewindConstantBuffer(buffer);
+                }
+                catch (Exception ex)
+                {
+                    ObserveException(ex);
+                    throw;
+                }
+            }
+
+            public void RecordMappedWrite(GpuBufferHandle buffer, int offset, int length)
+            {
+                ThrowIfLeaseDisposed();
+                var writer = _rangeWriter ?? throw new NotSupportedException($"{BackendName} does not track mapped writes.");
+                try
+                {
+                    writer.RecordMappedWrite(buffer, offset, length);
                 }
                 catch (Exception ex)
                 {
@@ -1375,6 +1462,20 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 try
                 {
                     _inner.UnmapDynamicBuffer(buffer);
+                }
+                catch (Exception ex)
+                {
+                    ObserveException(ex);
+                    throw;
+                }
+            }
+
+            public void UnmapDynamicBuffer(GpuBufferHandle buffer, int writtenBytes)
+            {
+                ThrowIfLeaseDisposed();
+                try
+                {
+                    _inner.UnmapDynamicBuffer(buffer, writtenBytes);
                 }
                 catch (Exception ex)
                 {
@@ -1517,6 +1618,26 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     throw;
                 }
             }
+
+            public void UpdateIndirectArgumentsBufferRange(GpuIndirectBufferHandle argsBuffer, int commandOffset,
+                ReadOnlySpan<uint> data, bool noOverwrite)
+            {
+                ThrowIfLeaseDisposed();
+                if (!_inner.Capabilities.SupportsIndirectDrawing)
+                    throw new NotSupportedException($"{BackendName} does not support indirect drawing.");
+                try
+                {
+                    _inner.UpdateIndirectArgumentsBufferRange(argsBuffer, commandOffset, data, noOverwrite);
+                }
+                catch (Exception ex)
+                {
+                    ObserveException(ex);
+                    throw;
+                }
+            }
+
+            public void MarkIndirectArgumentsWritten(GpuIndirectBufferHandle argsBuffer, int commandCount) =>
+                Forward((argsBuffer, commandCount), static (d, a) => d.MarkIndirectArgumentsWritten(a.argsBuffer, a.commandCount));
 
             public void DestroyIndirectArgumentsBuffer(GpuIndirectBufferHandle handle)
             {
@@ -1771,26 +1892,28 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 }
             }
 
-            public void ClearBindings() => Forward(() => _inner.ClearBindings());
+            public void ClearBindings() => Forward(static d => d.ClearBindings());
             public void ClearFrame(GpuTextureHandle colorTarget, GpuTextureHandle depthTarget, int size, bool showBackgroundPattern, float background = 0.18f, float depthValue = 1f) =>
-                Forward(() => _inner.ClearFrame(colorTarget, depthTarget, size, showBackgroundPattern, background, depthValue));
+                Forward((colorTarget, depthTarget, size, showBackgroundPattern, background, depthValue),
+                    static (d, a) => d.ClearFrame(a.colorTarget, a.depthTarget, a.size, a.showBackgroundPattern, a.background, a.depthValue));
             public void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color) =>
-                Forward(() => _inner.ClearColor(colorTarget, color));
+                Forward((colorTarget, color), static (d, a) => d.ClearColor(a.colorTarget, a.color));
             public void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color, int arraySlice, int mipLevel = 0) =>
-                Forward(() => _inner.ClearColor(colorTarget, color, arraySlice, mipLevel));
+                Forward((colorTarget, color, arraySlice, mipLevel),
+                    static (d, a) => d.ClearColor(a.colorTarget, a.color, a.arraySlice, a.mipLevel));
             public void ClearDepth(GpuTextureHandle depthTarget, float value, bool clearStencil = false) =>
-                Forward(() => _inner.ClearDepth(depthTarget, value, clearStencil));
+                Forward((depthTarget, value, clearStencil), static (d, a) => d.ClearDepth(a.depthTarget, a.value, a.clearStencil));
             public void ClearComputeOutput(GpuComputeBufferHandle buffer) =>
-                Forward(() => _inner.ClearComputeOutput(buffer));
+                Forward(buffer, static (d, value) => d.ClearComputeOutput(value));
             public void ClearComputeOutput(GpuTextureHandle texture) =>
-                Forward(() => _inner.ClearComputeOutput(texture));
+                Forward(texture, static (d, value) => d.ClearComputeOutput(value));
 
             public nint GetTextureSharedHandle(GpuTextureHandle handle) =>
-                Forward(() => _inner.GetTextureSharedHandle(handle));
+                ForwardResult(handle, static (d, h) => d.GetTextureSharedHandle(h));
             public bool AcquireSharedTexture(GpuTextureHandle handle, uint timeoutMs = 100) =>
-                Forward(() => _inner.AcquireSharedTexture(handle, timeoutMs));
+                ForwardResult((handle, timeoutMs), static (d, a) => d.AcquireSharedTexture(a.handle, a.timeoutMs));
             public void ReleaseSharedTexture(GpuTextureHandle handle) =>
-                Forward(() => _inner.ReleaseSharedTexture(handle));
+                Forward(handle, static (d, value) => d.ReleaseSharedTexture(value));
             public bool TryExportTextureZeroCopy(GpuTextureHandle handle, out PreviewZeroCopyExportInfo exportInfo)
             {
                 ThrowIfLeaseDisposed();
@@ -1805,21 +1928,23 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 }
             }
             public void PrepareSharedTextureForPresent(GpuTextureHandle handle) =>
-                Forward(() => _inner.PrepareSharedTextureForPresent(handle));
+                Forward(handle, static (d, value) => d.PrepareSharedTextureForPresent(value));
             public void CompleteSharedTexturePresent(GpuTextureHandle handle) =>
-                Forward(() => _inner.CompleteSharedTexturePresent(handle));
+                Forward(handle, static (d, value) => d.CompleteSharedTexturePresent(value));
             public void CompleteSharedTexturePresent(GpuTextureHandle handle, bool consumerSignaledExternalSemaphore) =>
-                Forward(() => _inner.CompleteSharedTexturePresent(handle, consumerSignaledExternalSemaphore));
+                Forward((handle, consumerSignaledExternalSemaphore), static (d, a) => d.CompleteSharedTexturePresent(a.handle, a.consumerSignaledExternalSemaphore));
             public void FlushSharedTextureForFenceConsumer(GpuTextureHandle handle) =>
-                Forward(() => _inner.FlushSharedTextureForFenceConsumer(handle));
-            public void Flush() => Forward(() => _inner.Flush());
+                Forward(handle, static (d, value) => d.FlushSharedTextureForFenceConsumer(value));
+            public void Flush() => Forward(static d => d.Flush());
 
             public void SetRenderPass(PreviewRenderPassDesc pass) =>
-                Forward(() => _inner.SetRenderPass(pass));
+                Forward(pass, static (d, value) => d.SetRenderPass(value));
             public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology) =>
-                Forward(() => _inner.SetGeometry(vertexBuffer, indexBuffer, vertexStride, topology));
+                Forward((vertexBuffer, indexBuffer, vertexStride, topology),
+                    static (d, a) => d.SetGeometry(a.vertexBuffer, a.indexBuffer, a.vertexStride, a.topology));
             public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology, int indexByteOffset) =>
-                Forward(() => _inner.SetGeometry(vertexBuffer, indexBuffer, vertexStride, topology, indexByteOffset));
+                Forward((vertexBuffer, indexBuffer, vertexStride, topology, indexByteOffset),
+                    static (d, a) => d.SetGeometry(a.vertexBuffer, a.indexBuffer, a.vertexStride, a.topology, a.indexByteOffset));
             public void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer)
             {
                 ThrowIfLeaseDisposed();
@@ -1847,18 +1972,20 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 }
             }
             public void SetTopology(PreviewPrimitiveTopology topology) =>
-                Forward(() => _inner.SetTopology(topology));
+                Forward(topology, static (d, value) => d.SetTopology(value));
             public void BindComputePipeline(GpuComputePipelineHandle pipeline) =>
-                Forward(() => _inner.BindComputePipeline(pipeline));
+                Forward(pipeline, static (d, value) => d.BindComputePipeline(value));
 
             public void SetConstantBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer) =>
-                Forward(() => _inner.SetConstantBuffer(stage, slot, buffer));
+                Forward((stage, slot, buffer), static (d, a) => d.SetConstantBuffer(a.stage, a.slot, a.buffer));
             public void SetConstantBufferRange(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer, int byteOffset, int byteSize) =>
-                Forward(() => _inner.SetConstantBufferRange(stage, slot, buffer, byteOffset, byteSize));
+                Forward((stage, slot, buffer, byteOffset, byteSize),
+                    static (d, a) => d.SetConstantBufferRange(a.stage, a.slot, a.buffer, a.byteOffset, a.byteSize));
             public void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture) =>
-                Forward(() => _inner.SetTexture(stage, slot, texture));
+                Forward((stage, slot, texture), static (d, a) => d.SetTexture(a.stage, a.slot, a.texture));
             public void SetTextureMip(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture, int mipLevel) =>
-                Forward(() => _inner.SetTextureMip(stage, slot, texture, mipLevel));
+                Forward((stage, slot, texture, mipLevel),
+                    static (d, a) => d.SetTextureMip(a.stage, a.slot, a.texture, a.mipLevel));
             public void SetTextures(ShaderPreviewProgramKind stage, int startSlot, ReadOnlySpan<GpuTextureHandle> textures)
             {
                 ThrowIfLeaseDisposed();
@@ -1873,7 +2000,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 }
             }
             public void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler) =>
-                Forward(() => _inner.SetSampler(stage, slot, sampler));
+                Forward((stage, slot, sampler), static (d, a) => d.SetSampler(a.stage, a.slot, a.sampler));
             public void SetSamplers(ShaderPreviewProgramKind stage, int startSlot, ReadOnlySpan<GpuSamplerHandle> samplers)
             {
                 ThrowIfLeaseDisposed();
@@ -1888,54 +2015,63 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 }
             }
             public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer) =>
-                Forward(() => _inner.SetStructuredBuffer(stage, slot, buffer));
+                Forward((stage, slot, buffer), static (d, a) => d.SetStructuredBuffer(a.stage, a.slot, a.buffer));
             public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer) =>
-                Forward(() => _inner.SetStructuredBuffer(stage, slot, buffer));
+                Forward((stage, slot, buffer), static (d, a) => d.SetStructuredBuffer(a.stage, a.slot, a.buffer));
             public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer) =>
-                Forward(() => _inner.SetStructuredBuffer(stage, slot, buffer));
+                Forward((stage, slot, buffer), static (d, a) => d.SetStructuredBuffer(a.stage, a.slot, a.buffer));
             public void SetIndirectArgumentsBuffer(ShaderPreviewProgramKind stage, int slot, GpuIndirectBufferHandle argsBuffer) =>
-                Forward(() => _inner.SetIndirectArgumentsBuffer(stage, slot, argsBuffer));
+                Forward((stage, slot, argsBuffer), static (d, a) => d.SetIndirectArgumentsBuffer(a.stage, a.slot, a.argsBuffer));
             public void SetComputeOutput(int slot, GpuComputeBufferHandle buffer) =>
-                Forward(() => _inner.SetComputeOutput(slot, buffer));
+                Forward((slot, buffer), static (d, a) => d.SetComputeOutput(a.slot, a.buffer));
             public void SetComputeOutput(int slot, GpuTextureHandle texture) =>
-                Forward(() => _inner.SetComputeOutput(slot, texture));
+                Forward((slot, texture), static (d, a) => d.SetComputeOutput(a.slot, a.texture));
             public void SetComputeOutputMip(int slot, GpuTextureHandle texture, int mipLevel) =>
-                Forward(() => _inner.SetComputeOutputMip(slot, texture, mipLevel));
+                Forward((slot, texture, mipLevel), static (d, a) => d.SetComputeOutputMip(a.slot, a.texture, a.mipLevel));
             public void SetComputeOutputIndirect(int slot, GpuIndirectBufferHandle argsBuffer) =>
-                Forward(() => _inner.SetComputeOutputIndirect(slot, argsBuffer));
+                Forward((slot, argsBuffer), static (d, a) => d.SetComputeOutputIndirect(a.slot, a.argsBuffer));
             public void SetComputeOutputWithCounter(int slot, GpuComputeBufferHandle buffer, int initialCounterValue = -1) =>
-                Forward(() => _inner.SetComputeOutputWithCounter(slot, buffer, initialCounterValue));
+                Forward((slot, buffer, initialCounterValue), static (d, a) => d.SetComputeOutputWithCounter(a.slot, a.buffer, a.initialCounterValue));
             public void SetComputeOutputAppend(int slot, GpuAppendBufferHandle buffer, int initialCounterValue = -1) =>
-                Forward(() => _inner.SetComputeOutputAppend(slot, buffer, initialCounterValue));
+                Forward((slot, buffer, initialCounterValue), static (d, a) => d.SetComputeOutputAppend(a.slot, a.buffer, a.initialCounterValue));
+
+            public void BeginSurfaceRecording(int workers) =>
+                Forward(workers, static (d, count) => ((IPreviewSurfaceRecorder)d).BeginSurfaceRecording(count));
+
+            public void EndSurfaceRecording() =>
+                Forward(static d => ((IPreviewSurfaceRecorder)d).EndSurfaceRecording());
 
             public void DrawIndexed(int indexCount, int startIndex = 0) =>
-                Forward(() => _inner.DrawIndexed(indexCount, startIndex));
+                Forward((indexCount, startIndex), static (d, a) => d.DrawIndexed(a.indexCount, a.startIndex));
             public void DrawIndexedInstanced(int indexCount, int instanceCount, int startIndex = 0, int baseVertex = 0, int startInstance = 0) =>
-                Forward(() => _inner.DrawIndexedInstanced(indexCount, instanceCount, startIndex, baseVertex, startInstance));
+                Forward((indexCount, instanceCount, startIndex, baseVertex, startInstance),
+                    static (d, a) => d.DrawIndexedInstanced(a.indexCount, a.instanceCount, a.startIndex, a.baseVertex, a.startInstance));
             public void MultiDrawIndexedIndirect(GpuIndirectBufferHandle argsBuffer, int byteOffset, int drawCount) =>
-                Forward(() => _inner.MultiDrawIndexedIndirect(argsBuffer, byteOffset, drawCount));
+                Forward((argsBuffer, byteOffset, drawCount), static (d, a) => d.MultiDrawIndexedIndirect(a.argsBuffer, a.byteOffset, a.drawCount));
             public void DrawIndexedInstancedIndirect(GpuIndirectBufferHandle argsBuffer, int byteOffset) =>
-                Forward(() => _inner.DrawIndexedInstancedIndirect(argsBuffer, byteOffset));
+                Forward((argsBuffer, byteOffset), static (d, a) => d.DrawIndexedInstancedIndirect(a.argsBuffer, a.byteOffset));
             public void DrawVertices(int vertexCount) =>
-                Forward(() => _inner.DrawVertices(vertexCount));
+                Forward(vertexCount, static (d, value) => d.DrawVertices(value));
             public void DrawAppendPoints(GpuAppendBufferHandle appendBuffer) =>
-                Forward(() => _inner.DrawAppendPoints(appendBuffer));
+                Forward(appendBuffer, static (d, value) => d.DrawAppendPoints(value));
             public void MultiDrawIndexedIndirectCount(GpuIndirectBufferHandle argsBuffer, int byteOffset, GpuComputeBufferHandle counter, int counterOffset, int maxDrawCount) =>
-                Forward(() => _inner.MultiDrawIndexedIndirectCount(argsBuffer, byteOffset, counter, counterOffset, maxDrawCount));
+                Forward((argsBuffer, byteOffset, counter, counterOffset, maxDrawCount),
+                    static (d, a) => d.MultiDrawIndexedIndirectCount(a.argsBuffer, a.byteOffset, a.counter, a.counterOffset, a.maxDrawCount));
             public void DrawIndexedIndirectParallel(GpuIndirectBufferHandle argsBuffer, int byteOffset, int drawCount, int workers) =>
-                Forward(() => _inner.DrawIndexedIndirectParallel(argsBuffer, byteOffset, drawCount, workers));
+                Forward((argsBuffer, byteOffset, drawCount, workers),
+                    static (d, a) => d.DrawIndexedIndirectParallel(a.argsBuffer, a.byteOffset, a.drawCount, a.workers));
             public void DispatchAsync(uint groupsX, uint groupsY, uint groupsZ) =>
-                Forward(() => _inner.DispatchAsync(groupsX, groupsY, groupsZ));
+                Forward((groupsX, groupsY, groupsZ), static (d, a) => d.DispatchAsync(a.groupsX, a.groupsY, a.groupsZ));
             public void WaitForCompute() =>
-                Forward(() => _inner.WaitForCompute());
+                Forward(static d => d.WaitForCompute());
             public void Dispatch(uint groupsX, uint groupsY, uint groupsZ) =>
-                Forward(() => _inner.Dispatch(groupsX, groupsY, groupsZ));
+                Forward((groupsX, groupsY, groupsZ), static (d, a) => d.Dispatch(a.groupsX, a.groupsY, a.groupsZ));
             public void DispatchIndirect(GpuIndirectBufferHandle argsBuffer, int byteOffset = 0) =>
-                Forward(() => _inner.DispatchIndirect(argsBuffer, byteOffset));
+                Forward((argsBuffer, byteOffset), static (d, a) => d.DispatchIndirect(a.argsBuffer, a.byteOffset));
             public void CopyStructureCount(GpuAppendBufferHandle source, GpuIndirectBufferHandle destination, int destinationByteOffset = 0) =>
-                Forward(() => _inner.CopyStructureCount(source, destination, destinationByteOffset));
+                Forward((source, destination, destinationByteOffset), static (d, a) => d.CopyStructureCount(a.source, a.destination, a.destinationByteOffset));
             public void CopyStructureCount(GpuComputeBufferHandle source, GpuIndirectBufferHandle destination, int destinationByteOffset = 0) =>
-                Forward(() => _inner.CopyStructureCount(source, destination, destinationByteOffset));
+                Forward((source, destination, destinationByteOffset), static (d, a) => d.CopyStructureCount(a.source, a.destination, a.destinationByteOffset));
             public void SubmitPipelineBarriers(ReadOnlySpan<GpuBarrierTransition> transitions)
             {
                 ThrowIfLeaseDisposed();
@@ -1951,23 +2087,27 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             }
 
             public void CopyColor(GpuTextureHandle source, GpuTextureHandle destination, bool resolveMultisample) =>
-                Forward(() => _inner.CopyColor(source, destination, resolveMultisample));
+                Forward((source, destination, resolveMultisample), static (d, a) => d.CopyColor(a.source, a.destination, a.resolveMultisample));
             public void CopySubresource(GpuTextureHandle source, int sourceMip, int sourceSlice, GpuTextureHandle destination, int destinationMip, int destinationSlice) =>
-                Forward(() => _inner.CopySubresource(source, sourceMip, sourceSlice, destination, destinationMip, destinationSlice));
+                Forward((source, sourceMip, sourceSlice, destination, destinationMip, destinationSlice),
+                    static (d, a) => d.CopySubresource(a.source, a.sourceMip, a.sourceSlice, a.destination, a.destinationMip, a.destinationSlice));
             public void CopyBufferRegion(GpuComputeBufferHandle srcBuffer, int srcByteOffset, GpuBufferHandle dstBuffer, int dstByteOffset, int byteCount) =>
-                Forward(() => _inner.CopyBufferRegion(srcBuffer, srcByteOffset, dstBuffer, dstByteOffset, byteCount));
+                Forward((srcBuffer, srcByteOffset, dstBuffer, dstByteOffset, byteCount),
+                    static (d, a) => d.CopyBufferRegion(a.srcBuffer, a.srcByteOffset, a.dstBuffer, a.dstByteOffset, a.byteCount));
 
             public void RequireMultisampling(PreviewTextureFormat format, int sampleCount) =>
-                Forward(() => _inner.RequireMultisampling(format, sampleCount));
+                Forward((format, sampleCount), static (d, a) => d.RequireMultisampling(a.format, a.sampleCount));
             public void RequireVertexRenderTargetArrayIndex() =>
-                Forward(() => _inner.RequireVertexRenderTargetArrayIndex());
+                Forward(static d => d.RequireVertexRenderTargetArrayIndex());
 
-            private void Forward(Action action)
+            // Capturing a stage, handle or byte range in a delegate allocates on every draw.
+            // Pass arguments by value and cache the capture-free call site instead.
+            private void Forward<TArgs>(TArgs args, Action<IShaderPreviewDevice, TArgs> invoke)
             {
                 ThrowIfLeaseDisposed();
                 try
                 {
-                    action();
+                    invoke(_inner, args);
                 }
                 catch (Exception ex)
                 {
@@ -1976,12 +2116,15 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 }
             }
 
-            private T Forward<T>(Func<T> action)
+            private void Forward(Action<IShaderPreviewDevice> invoke) =>
+                Forward(invoke, static (device, action) => action(device));
+
+            private TResult ForwardResult<TArgs, TResult>(TArgs args, Func<IShaderPreviewDevice, TArgs, TResult> invoke)
             {
                 ThrowIfLeaseDisposed();
                 try
                 {
-                    return action();
+                    return invoke(_inner, args);
                 }
                 catch (Exception ex)
                 {
@@ -2019,23 +2162,23 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             }
 
             public GpuMemoryBudgetInfo QueryMemoryBudget() =>
-                Forward(() => _inner.QueryMemoryBudget());
+                ForwardResult(default(ValueTuple), static (d, _) => d.QueryMemoryBudget());
             public GpuMemoryCategoryBreakdown CaptureDetailedMemoryMetrics() =>
-                Forward(() => _inner.CaptureDetailedMemoryMetrics());
+                ForwardResult(default(ValueTuple), static (d, _) => d.CaptureDetailedMemoryMetrics());
             public PreviewMemoryMetrics CaptureMemoryMetrics() =>
-                Forward(() => _inner.CaptureMemoryMetrics());
+                ForwardResult(default(ValueTuple), static (d, _) => d.CaptureMemoryMetrics());
             public GpuFragmentationMetrics QueryFragmentationMetrics() =>
-                Forward(() => _inner.QueryFragmentationMetrics());
+                ForwardResult(default(ValueTuple), static (d, _) => d.QueryFragmentationMetrics());
             public GpuMemoryTrimResult TrimUnusedMemory(GpuMemoryTrimLevel level = GpuMemoryTrimLevel.Idle) =>
-                Forward(() => _inner.TrimUnusedMemory(level));
+                ForwardResult(level, static (d, value) => d.TrimUnusedMemory(value));
             public void TagBufferCategory(GpuBufferHandle buffer, GpuMemoryCategory category) =>
-                Forward(() => _inner.TagBufferCategory(buffer, category));
+                Forward((buffer, category), static (d, a) => d.TagBufferCategory(a.buffer, a.category));
             public void TagTextureCategory(GpuTextureHandle texture, GpuMemoryCategory category) =>
-                Forward(() => _inner.TagTextureCategory(texture, category));
+                Forward((texture, category), static (d, a) => d.TagTextureCategory(a.texture, a.category));
             public void RegisterOomEvictionCallback(Func<long, long>? callback) =>
-                Forward(() => _inner.RegisterOomEvictionCallback(callback));
+                Forward(callback, static (d, value) => d.RegisterOomEvictionCallback(value));
             public void PollDeferredDestructions() =>
-                Forward(() => _inner.PollDeferredDestructions());
+                Forward(static d => d.PollDeferredDestructions());
 
             public void Dispose()
             {

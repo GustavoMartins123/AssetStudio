@@ -10,7 +10,7 @@ using Xunit.Abstractions;
 
 namespace AssetStudio.Tests;
 
-public sealed class VulkanBufferAndDescriptorRegressionTests(ITestOutputHelper output)
+public sealed partial class VulkanBufferAndDescriptorRegressionTests(ITestOutputHelper output)
 {
     [Fact]
     public void DynamicOffsetsKeepTheEntireRangeAcrossCacheHitsAndRenderPassResets()
@@ -167,7 +167,7 @@ public sealed class VulkanBufferAndDescriptorRegressionTests(ITestOutputHelper o
     }
 
     // SPIR-V 1.0 for a single invocation copying one uint from binding 0 to the SSBO at binding 1.
-    private static byte[] CopyWordShader(bool structured)
+    private static byte[] CopyWordShader(bool structured, uint byteOffset = 0)
     {
         var words = new List<uint> { 0x07230203, 0x00010000, 0, 17, 0 };
         void Op(uint code, params uint[] args)
@@ -181,7 +181,7 @@ public sealed class VulkanBufferAndDescriptorRegressionTests(ITestOutputHelper o
         Op(16, 12, 17, 1, 1, 1);         // LocalSize
         Op(71, 5, structured ? 3u : 2u); // BufferBlock or Block
         Op(71, 6, 3);                    // BufferBlock
-        Op(72, 5, 0, 35, 0);             // Member offsets
+        Op(72, 5, 0, 35, byteOffset);    // Member offsets
         Op(72, 6, 0, 35, 0);
         Op(71, 10, 34, 0); Op(71, 10, 33, 0);
         Op(71, 11, 34, 0); Op(71, 11, 33, 1);
