@@ -22,7 +22,7 @@ using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Tests;
 
-public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper output)
+public sealed partial class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
 

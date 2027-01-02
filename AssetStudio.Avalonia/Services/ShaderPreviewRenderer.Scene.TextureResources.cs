@@ -834,18 +834,9 @@ internal sealed partial class ShaderPreviewRenderer
 
         private void RecordFrameDrawResidency(int meshKey, int materialKey, bool isFallbackPbr, int materialSlot, float distSq)
         {
-            float safeDist = float.IsNaN(distSq) ? float.PositiveInfinity : Math.Max(0f, distSq);
-            if (!_frameActiveMeshMinDistSq.TryGetValue(meshKey, out float prevMeshDist) || safeDist < prevMeshDist)
-            {
-                _frameActiveMeshMinDistSq[meshKey] = safeDist;
-            }
-
+            RecordResidencyDistance(meshKey, isFallbackPbr, materialSlot, distSq);
             if (isFallbackPbr)
             {
-                if (!_frameActiveFallbackMatMinDistSq.TryGetValue(materialSlot, out float prevFbDist) || safeDist < prevFbDist)
-                {
-                    _frameActiveFallbackMatMinDistSq[materialSlot] = safeDist;
-                }
                 if (!_lastFallbackMaterialsByMesh.TryGetValue(meshKey, out var fbMatKeys))
                 {
                     fbMatKeys = new HashSet<int>();
@@ -855,17 +846,25 @@ internal sealed partial class ShaderPreviewRenderer
                 return;
             }
 
-            if (!_frameActiveRealMatMinDistSq.TryGetValue(materialSlot, out float prevMatDist) || safeDist < prevMatDist)
-            {
-                _frameActiveRealMatMinDistSq[materialSlot] = safeDist;
-            }
-
             if (!_lastRealMaterialsByMesh.TryGetValue(meshKey, out var matKeys))
             {
                 matKeys = new HashSet<int>();
                 _lastRealMaterialsByMesh[meshKey] = matKeys;
             }
             matKeys.Add(materialKey);
+        }
+
+        private void RecordResidencyDistance(int meshKey, bool isFallbackPbr, int materialSlot, float distSq)
+        {
+            float safeDist = float.IsNaN(distSq) ? float.PositiveInfinity : Math.Max(0f, distSq);
+            if (!_frameActiveMeshMinDistSq.TryGetValue(meshKey, out float prevMeshDist) || safeDist < prevMeshDist)
+            {
+                _frameActiveMeshMinDistSq[meshKey] = safeDist;
+            }
+
+            var distances = isFallbackPbr ? _frameActiveFallbackMatMinDistSq : _frameActiveRealMatMinDistSq;
+            if (!distances.TryGetValue(materialSlot, out float previous) || safeDist < previous)
+                distances[materialSlot] = safeDist;
         }
 
         private void CommitFrameResidencySignals(bool cacheHit)

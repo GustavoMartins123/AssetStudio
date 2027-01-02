@@ -19,6 +19,8 @@ internal sealed partial class ShaderPreviewRenderer
 
         // --- DistortionVectors ---
         private readonly List<Scene3DShaderDraw> _hdrpDistortionScratch = new();
+        private readonly List<int> _hdrpDistortionOrder = new();
+        private Comparison<int>? _compareDistortionIndices;
         private GpuTextureHandle _hdrpDistortionTexture;
         private int _hdrpDistortionWidth;
         private int _hdrpDistortionHeight;
@@ -104,7 +106,13 @@ internal sealed partial class ShaderPreviewRenderer
 
             if (count > 1)
             {
-                _hdrpDistortionScratch.Sort(_transparentSortComparison);
+                // Incremental updates address the original slots even after a depth reorder.
+                _hdrpDistortionOrder.Clear();
+                _hdrpDistortionOrder.EnsureCapacity(count);
+                for (int i = 0; i < count; i++)
+                    _hdrpDistortionOrder.Add(i);
+                _hdrpDistortionOrder.Sort(_compareDistortionIndices ??= (a, b) =>
+                    _transparentSortComparison(_hdrpDistortionScratch[a], _hdrpDistortionScratch[b]));
             }
 
             EnsureHdrpDistortionResources(frameCtx.Width, frameCtx.Height);
@@ -122,7 +130,7 @@ internal sealed partial class ShaderPreviewRenderer
             for (int i = 0; i < count; i++)
             {
                 token.ThrowIfCancellationRequested();
-                var item = _hdrpDistortionScratch[i];
+                var item = _hdrpDistortionScratch[count > 1 ? _hdrpDistortionOrder[i] : i];
                 var material = GetMaterialByKey(item.MaterialKey);
                 var distortionPass = material.HdrpDistortionPass;
                 if (distortionPass == null)

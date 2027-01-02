@@ -4508,6 +4508,18 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             return;
         }
 
+        CheckHdrpDistortion(ShaderPreviewBackendKind.Direct3D11);
+    }
+
+    [Fact]
+    public void VulkanHdrpDistortionRetainsBothSourceSlotsAfterDepthSortAndIncrementalMovement()
+    {
+        GraphicsTestProfile.AssertBackendAvailable(ShaderPreviewBackendKind.Vulkan);
+        CheckHdrpDistortion(ShaderPreviewBackendKind.Vulkan);
+    }
+
+    private void CheckHdrpDistortion(ShaderPreviewBackendKind backend)
+    {
         const int size = 64;
         float evUnit = -MathF.Log2(HdrpVolumeSettings.ImperfectLensAttenuation);
         var env = new Scene3DEnvironmentInfo
@@ -4568,7 +4580,8 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         Assert.True(distortionScene.IsHdrpDistortionOnly);
         Assert.NotNull(distortionScene.HdrpDistortionDraw);
 
-        using var renderer = new ShaderPreviewRenderer.SceneRenderer(CreateD3D11Device());
+        using var renderer = new ShaderPreviewRenderer.SceneRenderer(
+            GraphicsTestProfile.CreateDevice(backend));
         renderer.AddMaterial(1, MakeSolidForward("Synthetic/BgRed", new(0.9f, 0.05f, 0.05f, 1f)));
         renderer.AddMaterial(2, MakeSolidForward("Synthetic/BgBlue", new(0.05f, 0.10f, 0.95f, 1f)));
         renderer.AddMaterial(3, MakeSolidForward("Synthetic/BgGreen", new(0.05f, 0.95f, 0.05f, 1f)));
@@ -4622,6 +4635,24 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         // Pixels outside distortion mesh stay identical.
         Assert.Equal(outsideLeftBase, outsideLeftDist);
         Assert.True(outsideRightDist.G > 200 && outsideRightDist.B < 90, $"Expected outside right x=58 green untouched, got {outsideRightDist}.");
+
+        var near = NumericsMatrix4x4.CreateScale(0.45f, 1f, 1f) * NumericsMatrix4x4.CreateTranslation(0.3f, 0f, 1.5f);
+        var far = NumericsMatrix4x4.CreateScale(0.7f, 1f, 1f) * NumericsMatrix4x4.CreateTranslation(-0.6f, 0f, 1f);
+        Scene3DShaderDraw[] pair = [.. baseDraws, new(3, 4, 1, near, 3.5f), new(4, 4, 1, far, 4f)];
+        var sorted = renderer.Render(pair, uView, uProj, uEye, size, size, 0f, CancellationToken.None, opts, lighting, 0.5f, 20f);
+        Assert.Contains(3, sorted.RenderedItemIndices);
+        Assert.Contains(4, sorted.RenderedItemIndices);
+        near.M41 += 0.25f;
+        pair[3] = new(3, 4, 1, near, 3.5f);
+        var moved = renderer.Render(pair, uView, uProj, uEye, size, size, 0f, CancellationToken.None, opts, lighting, 0.5f, 20f);
+        Assert.True(renderer.LastFrameUsedIncrementalSceneUpdate);
+        Assert.Contains(3, moved.RenderedItemIndices);
+        Assert.Contains(4, moved.RenderedItemIndices);
+        var expected = moved.RgbaPixels.ToArray();
+        renderer.Render(baseDraws, uView, uProj, uEye, size, size, 0f, CancellationToken.None, opts, lighting, 0.5f, 20f);
+        var rebuilt = renderer.Render(pair, uView, uProj, uEye, size, size, 0f, CancellationToken.None, opts, lighting, 0.5f, 20f);
+        Assert.False(renderer.LastFrameUsedIncrementalSceneUpdate);
+        Assert.Equal(expected, rebuilt.RgbaPixels);
     }
 
     [Fact]

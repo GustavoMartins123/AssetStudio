@@ -47,12 +47,14 @@ internal sealed partial class ShaderPreviewRenderer
         private struct UnifiedSourceSlotMap
         {
             public UnifiedPrimaryBucket PrimaryBucket;
+            public bool UsesCameraRelativePlacement;
             public int PrimarySlot;
             public int ShadowCasterSlot;
             public int HdrpShadowCasterSlot;
             public int VisibleSlot;
             public int UrpPostDeferredAddSlot;
             public int HdrpDistortionSlot;
+            public int ResidencyMaterialSlot;
         }
 
         private bool _unifiedCacheValid;
@@ -70,10 +72,10 @@ internal sealed partial class ShaderPreviewRenderer
         private readonly List<int> _hdrpShadowCastersSrcIdxScratch = new();
         private readonly List<int> _transparentSrcIdxScratch = new();
         private readonly List<int> _hdrpDecalsSrcIdxScratch = new();
-        private readonly List<(Scene3DShaderDraw Draw, int SrcIdx)> _transparentSortPairsScratch = new();
+        private TransparentOrder[] _transparentOrder = [];
         private readonly List<(Scene3DShaderDraw Draw, int SrcIdx)> _hdrpDecalSortPairsScratch = new();
         private readonly List<int> _unifiedCameraRelativeFogSourceIndices = new();
-        private readonly List<int> _unifiedDirtySourceIndicesScratch = new();
+        private readonly List<(int Source, bool TransformChanged)> _unifiedDirtySources = new();
         private HdrpAuxiliaryTextureMask _unifiedCacheHdrpAuxTextures;
         private HdrpShadowBufferVariants _unifiedCacheHdrpShadowVariants;
         internal long UnifiedIncrementalUpdateAttempts { get; private set; }
@@ -99,6 +101,8 @@ internal sealed partial class ShaderPreviewRenderer
         private bool _unifiedCacheUsesBindlessMdi;
         private bool _unifiedCacheUsesInstancing;
         private bool _unifiedCacheHasCameraRelativeFog;
+        private bool _rebuildResidencyDistances;
+        private bool _residencyMinimaChanged;
         private NumericsVector3 _unifiedCacheEye;
         private float _unifiedCacheFar;
         private bool _unifiedCacheAnyOpaqueSamplesCamera;
@@ -454,7 +458,7 @@ internal sealed partial class ShaderPreviewRenderer
             _transparentSrcIdxScratch.Clear();
             _hdrpDecalsSrcIdxScratch.Clear();
             _unifiedCameraRelativeFogSourceIndices.Clear();
-            _unifiedDirtySourceIndicesScratch.Clear();
+            _unifiedDirtySources.Clear();
             _unifiedCacheHdrpAuxTextures = HdrpAuxiliaryTextureMask.None;
             _unifiedCacheHdrpShadowVariants = HdrpShadowBufferVariants.None;
             _unifiedCacheDrawCount = 0;
@@ -519,36 +523,66 @@ internal sealed partial class ShaderPreviewRenderer
             return true;
         }
 
+        internal readonly record struct TransparentOrder(int Previous, int Source, int Queue);
+
+        private readonly struct TransparentComparer(List<Scene3DShaderDraw> draws) : IComparer<TransparentOrder>
+        {
+            public int Compare(TransparentOrder a, TransparentOrder b)
+            {
+                var data = CollectionsMarshal.AsSpan(draws);
+                int order = CompareTransparentDraws(in data[a.Previous], a.Queue, in data[b.Previous], b.Queue);
+                return order != 0 ? order : a.Source.CompareTo(b.Source);
+            }
+        }
+
         private void SortTransparentScratchWithSourceIndices()
         {
             int count = _transparentScratch.Count;
-            if (count <= 1)
-            {
-                return;
-            }
+            if (count <= 1) return;
+            if (_transparentOrder.Length < count)
+                Array.Resize(ref _transparentOrder, Math.Max(count, (int)Math.Min(Array.MaxLength, _transparentOrder.Length * 2L)));
+            var order = _transparentOrder.AsSpan(0, count);
+            var draws = CollectionsMarshal.AsSpan(_transparentScratch);
+            var sources = CollectionsMarshal.AsSpan(_transparentSrcIdxScratch);
+            for (int i = 0; i < count; i++)
+                order[i] = new TransparentOrder(i, sources[i], GetDrawRenderQueue(in draws[i]));
+            SortTransparentOrder(_transparentScratch, sources, order);
+            for (int i = 0; i < count; i++)
+                _unifiedSourceSlots[sources[i]].PrimarySlot = i;
+        }
 
-            _transparentSortPairsScratch.Clear();
-            if (_transparentSortPairsScratch.Capacity < count)
+        internal static void SortTransparentOrder(List<Scene3DShaderDraw> items, Span<int> sources, Span<TransparentOrder> order)
+        {
+            var comparer = new TransparentComparer(items);
+            int first = 1;
+            while (first < order.Length && comparer.Compare(order[first - 1], order[first]) <= 0)
+                first++;
+            if (first >= order.Length) return;
+
+            // Compare small indices against immutable draw data, then move each
+            // affected payload only once along its permutation cycle.
+            order.Sort(comparer);
+            var draws = CollectionsMarshal.AsSpan(items);
+            for (int i = 0; i < order.Length; i++)
             {
-                _transparentSortPairsScratch.Capacity = count;
+                if (order[i].Previous == i) continue;
+                var saved = draws[i];
+                int destination = i;
+                while (true)
+                {
+                    var entry = order[destination];
+                    int from = entry.Previous;
+                    sources[destination] = entry.Source;
+                    order[destination] = entry with { Previous = destination };
+                    if (from == i)
+                    {
+                        draws[destination] = saved;
+                        break;
+                    }
+                    draws[destination] = draws[from];
+                    destination = from;
+                }
             }
-            for (int i = 0; i < count; i++)
-            {
-                _transparentSortPairsScratch.Add((_transparentScratch[i], _transparentSrcIdxScratch[i]));
-            }
-            _transparentSortPairsScratch.Sort((a, b) =>
-            {
-                int cmp = CompareTransparentDraws(in a.Draw, GetDrawRenderQueue(in a.Draw), in b.Draw, GetDrawRenderQueue(in b.Draw));
-                return cmp != 0 ? cmp : a.SrcIdx.CompareTo(b.SrcIdx);
-            });
-            for (int i = 0; i < count; i++)
-            {
-                var pair = _transparentSortPairsScratch[i];
-                _transparentScratch[i] = pair.Draw;
-                _transparentSrcIdxScratch[i] = pair.SrcIdx;
-                _unifiedSourceSlots[pair.SrcIdx].PrimarySlot = i;
-            }
-            _transparentSortPairsScratch.Clear();
         }
 
         private void SortHdrpDecalsWithSourceIndices()
@@ -651,8 +685,9 @@ internal sealed partial class ShaderPreviewRenderer
                         if (transformChanged) anyOpaqueOrShadowTransformChanged = true;
                         break;
                     case UnifiedPrimaryBucket.Transparent:
+                        // All other transparency sort keys were checked when validating the change.
+                        anyTransparentChanged |= !_transparentScratch[primarySlot].ViewDepth.Equals(placedNext.ViewDepth);
                         _transparentScratch[primarySlot] = placedNext;
-                        anyTransparentChanged = true;
                         break;
                     case UnifiedPrimaryBucket.HdrpDecal:
                         _hdrpDecals[primarySlot] = placedNext;
@@ -738,7 +773,9 @@ internal sealed partial class ShaderPreviewRenderer
 
             if (anyTransparentChanged && _transparentScratch.Count > 1)
             {
+                long sortStart = Stopwatch.GetTimestamp();
                 SortTransparentScratchWithSourceIndices();
+                LastFrameSortAndBatchMilliseconds = Stopwatch.GetElapsedTime(sortStart).TotalMilliseconds;
             }
             if (anyOpaqueOrShadowTransformChanged)
             {
@@ -752,71 +789,94 @@ internal sealed partial class ShaderPreviewRenderer
             return true;
         }
 
-        private bool TryApplyIncrementalUnifiedTransformUpdate(
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ref readonly Scene3DShaderDraw ReadUnifiedDraw(
+            IReadOnlyList<Scene3DShaderDraw> draws, ReadOnlySpan<Scene3DShaderDraw> contiguous,
+            int index, ref Scene3DShaderDraw value)
+        {
+            if (!contiguous.IsEmpty) return ref contiguous[index];
+            value = draws[index];
+            return ref value;
+        }
+
+        private bool TryCollectUnifiedDrawChanges(
             IReadOnlyList<Scene3DShaderDraw> draws,
-            long? drawListRevision,
-            bool enableFog,
-            NumericsVector3 eye,
+            ReadOnlySpan<Scene3DShaderDraw> contiguous,
             float far,
             bool camRelFogDirty)
         {
-            UnifiedIncrementalUpdateAttempts++;
-            if (!_unifiedIncrementalKeyMapValid)
-            {
-                UnifiedIncrementalRejectionsMapUnavailable++;
-                return false;
-            }
-            if (camRelFogDirty && MathF.Sign(_unifiedCacheFar - 1f) != MathF.Sign(far - 1f))
-            {
-                UnifiedIncrementalRejectionsHandednessFlip++;
-                return false;
-            }
-
-            _unifiedDirtySourceIndicesScratch.Clear();
+            _unifiedDirtySources.Clear();
             var cached = _unifiedCacheDraws.AsSpan(0, _unifiedCacheDrawCount);
-
-            for (int i = 0; i < _unifiedCacheDrawCount; i++)
+            Scene3DShaderDraw value = default;
+            // Validate the entire list before changing any slot, including when a
+            // material or handedness change follows a long sequence of transforms.
+            for (int i = 0; i < cached.Length; i++)
             {
-                var next = draws[i];
+                ref readonly var next = ref ReadUnifiedDraw(draws, contiguous, i, ref value);
                 ref readonly var prev = ref cached[i];
-                if (next == prev)
+                if (next.Equals(prev)) continue;
+                if (_unifiedDirtySources.Count == 0)
                 {
-                    continue;
+                    UnifiedIncrementalUpdateAttempts++;
+                    if (!_unifiedIncrementalKeyMapValid)
+                    {
+                        UnifiedIncrementalRejectionsMapUnavailable++;
+                        return false;
+                    }
+                    if (camRelFogDirty && MathF.Sign(_unifiedCacheFar - 1f) != MathF.Sign(far - 1f))
+                    {
+                        UnifiedIncrementalRejectionsHandednessFlip++;
+                        return false;
+                    }
                 }
-                if (!IsTransformOrViewDepthOnlyChange(in prev, in next, out _, out bool handednessFlipped))
+                if (!IsTransformOrViewDepthOnlyChange(in prev, in next, out bool transformChanged, out bool handednessFlipped))
                 {
-                    _unifiedDirtySourceIndicesScratch.Clear();
+                    _unifiedDirtySources.Clear();
                     if (handednessFlipped)
                         UnifiedIncrementalRejectionsHandednessFlip++;
                     else
                         UnifiedIncrementalRejectionsNonTransformChange++;
                     return false;
                 }
-                _unifiedDirtySourceIndicesScratch.Add(i);
+                _unifiedDirtySources.Add((i, transformChanged));
             }
+            return true;
+        }
 
+        private void ApplyIncrementalUnifiedTransformUpdate(
+            IReadOnlyList<Scene3DShaderDraw> draws,
+            ReadOnlySpan<Scene3DShaderDraw> contiguous,
+            long? drawListRevision,
+            bool enableFog,
+            NumericsVector3 eye,
+            float far,
+            bool camRelFogDirty)
+        {
             bool anyOpaqueOrShadowTransformChanged = false;
             bool anyTransparentChanged = false;
-
-            for (int k = 0; k < _unifiedDirtySourceIndicesScratch.Count; k++)
+            Scene3DShaderDraw value = default;
+            foreach (var (srcIdx, transformChanged) in CollectionsMarshal.AsSpan(_unifiedDirtySources))
             {
-                int srcIdx = _unifiedDirtySourceIndicesScratch[k];
-                var origNext = draws[srcIdx];
-                ref readonly var prev = ref cached[srcIdx];
-                bool txChanged = prev.WorldUnity != origNext.WorldUnity
-                    || prev.WorldCenterUnity != origNext.WorldCenterUnity
-                    || prev.WorldBoundsExtentUnity != origNext.WorldBoundsExtentUnity
-                    || prev.LightmapScaleOffset != origNext.LightmapScaleOffset
-                    || prev.DynamicLightmapScaleOffset != origNext.DynamicLightmapScaleOffset;
-                var placedNext = (enableFog && origNext.HeightFog?.CameraRelativeBasis is { } fb)
-                    ? PlaceHeightFog(in origNext, fb, eye, far)
-                    : origNext;
-                if (enableFog && origNext.HeightFog?.CameraRelativeBasis != null && camRelFogDirty)
+                ref readonly var origNext = ref ReadUnifiedDraw(draws, contiguous, srcIdx, ref value);
+                if (transformChanged && !_rebuildResidencyDistances)
+                    UpdateResidencyDistance(srcIdx, in _unifiedCacheDraws[srcIdx], in origNext, eye);
+                if (enableFog && _unifiedSourceSlots[srcIdx].UsesCameraRelativePlacement &&
+                    origNext.HeightFog?.CameraRelativeBasis is { } basis)
                 {
-                    txChanged = true;
+                    // When the eye changes, the loop below places every relative fog draw
+                    // once using its updated source transform.
+                    if (!camRelFogDirty)
+                    {
+                        var placed = PlaceHeightFog(in origNext, basis, eye, far);
+                        PatchUnifiedSlotLists(srcIdx, in origNext, in placed, transformChanged,
+                            ref anyOpaqueOrShadowTransformChanged, ref anyTransparentChanged);
+                    }
                 }
-                PatchUnifiedSlotLists(srcIdx, in origNext, in placedNext, txChanged,
-                    ref anyOpaqueOrShadowTransformChanged, ref anyTransparentChanged);
+                else
+                {
+                    PatchUnifiedSlotLists(srcIdx, in origNext, in origNext, transformChanged,
+                        ref anyOpaqueOrShadowTransformChanged, ref anyTransparentChanged);
+                }
                 _unifiedCacheDraws[srcIdx] = origNext;
             }
 
@@ -839,7 +899,9 @@ internal sealed partial class ShaderPreviewRenderer
 
             if (anyTransparentChanged && _transparentScratch.Count > 1)
             {
+                long sortStart = Stopwatch.GetTimestamp();
                 SortTransparentScratchWithSourceIndices();
+                LastFrameSortAndBatchMilliseconds = Stopwatch.GetElapsedTime(sortStart).TotalMilliseconds;
             }
 
             if (anyOpaqueOrShadowTransformChanged)
@@ -857,7 +919,53 @@ internal sealed partial class ShaderPreviewRenderer
             UnifiedIncrementalUpdateHits++;
             LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.IncrementalUpdate;
             LastFrameUsedIncrementalSceneUpdate = true;
-            return true;
+        }
+
+        private static NumericsVector3 ResidencyCenter(in Scene3DShaderDraw d) =>
+            d.WorldCenterUnity != default || d.WorldBoundsExtentUnity != default
+                ? d.WorldCenterUnity
+                : new NumericsVector3(d.WorldUnity.M41, d.WorldUnity.M42, d.WorldUnity.M43);
+
+        private void UpdateResidencyDistance(int source, in Scene3DShaderDraw previous, in Scene3DShaderDraw next, NumericsVector3 eye)
+        {
+            int slot = _unifiedSourceSlots[source].ResidencyMaterialSlot;
+            if (slot < 0) return;
+            var before = ResidencyCenter(in previous);
+            var after = ResidencyCenter(in next);
+            if (before == after) return;
+            float oldDistance = NumericsVector3.DistanceSquared(eye, before);
+            float newDistance = NumericsVector3.DistanceSquared(eye, after);
+            var materials = next.IsFallbackPbr ? _frameActiveFallbackMatMinDistSq : _frameActiveRealMatMinDistSq;
+            if (!float.IsFinite(oldDistance) || !float.IsFinite(newDistance) ||
+                !_frameActiveMeshMinDistSq.TryGetValue(next.MeshKey, out float meshMin) ||
+                !materials.TryGetValue(slot, out float materialMin) ||
+                (newDistance > oldDistance && (oldDistance <= meshMin || oldDistance <= materialMin)))
+            {
+                _rebuildResidencyDistances = true;
+                return;
+            }
+
+            if (newDistance < meshMin || newDistance < materialMin)
+            {
+                RecordResidencyDistance(next.MeshKey, next.IsFallbackPbr, slot, newDistance);
+                _residencyMinimaChanged = true;
+            }
+        }
+
+        private void RefreshDrawResidency(NumericsVector3 eye)
+        {
+            // The nearest instance can move away, so an old minimum cannot be updated in place.
+            _frameActiveMeshMinDistSq.Clear();
+            _frameActiveRealMatMinDistSq.Clear();
+            _frameActiveFallbackMatMinDistSq.Clear();
+            for (int i = 0; i < _unifiedCacheDrawCount; i++)
+            {
+                int slot = _unifiedSourceSlots[i].ResidencyMaterialSlot;
+                if (slot < 0) continue;
+                ref readonly var d = ref _unifiedCacheDraws[i];
+                var center = ResidencyCenter(in d);
+                RecordResidencyDistance(d.MeshKey, d.IsFallbackPbr, slot, NumericsVector3.DistanceSquared(eye, center));
+            }
         }
 
         private bool IsAnimatedOpaqueDraw(in Scene3DShaderDraw draw)
@@ -1101,12 +1209,18 @@ internal sealed partial class ShaderPreviewRenderer
             _urpSplitCacheVersion = _unifiedCacheVersion;
         }
 
+        internal readonly record struct PreparationStages(bool CacheHit, double ProfilerMs,
+            double TargetsAndViewMs, double CacheValidationAndPatchMs, double ListsAndResidencyMs, double ContextMs);
+        internal bool MeasurePreparationStages { get; set; }
+        internal PreparationStages LastPreparationStages { get; private set; }
+
         private bool MatchesUnifiedDrawListCache(
             IReadOnlyList<Scene3DShaderDraw> draws,
             Scene3DShaderRenderOptions options,
             NumericsVector3 eye,
             float far,
-            long? drawListRevision)
+            long? drawListRevision,
+            CancellationToken token)
         {
             if (!_unifiedCacheValid
                 || _unifiedCacheDrawCount != draws.Count
@@ -1129,81 +1243,47 @@ internal sealed partial class ShaderPreviewRenderer
             bool camRelFogDirty = _unifiedCacheHasCameraRelativeFog
                 && (_unifiedCacheEye != eye || _unifiedCacheFar != far);
 
-            if (drawListRevision.HasValue
+            bool sameRevision = drawListRevision.HasValue
                 && _unifiedCacheDrawListRevision.HasValue
                 && drawListRevision.Value == _unifiedCacheDrawListRevision.Value
-                && ReferenceEquals(draws, _unifiedCacheSourceRef))
+                && ReferenceEquals(draws, _unifiedCacheSourceRef);
+            if (!sameRevision)
             {
-                if (!camRelFogDirty)
+                ReadOnlySpan<Scene3DShaderDraw> contiguous = draws switch
                 {
-                    LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.ExactCacheHit;
+                    Scene3DShaderDraw[] array => array,
+                    List<Scene3DShaderDraw> list => CollectionsMarshal.AsSpan(list),
+                    _ => default
+                };
+                bool valid = TryCollectUnifiedDrawChanges(draws, contiguous, far, camRelFogDirty);
+                token.ThrowIfCancellationRequested();
+                if (!valid) return false;
+                if (_unifiedDirtySources.Count != 0)
+                {
+                    ApplyIncrementalUnifiedTransformUpdate(draws, contiguous, drawListRevision, options.EnableFog, eye, far, camRelFogDirty);
                     return true;
-                }
-                UnifiedIncrementalUpdateAttempts++;
-                if (ApplyCameraRelativeFogIncrementalUpdate(eye, far))
-                {
-                    UnifiedIncrementalUpdateHits++;
-                    LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.IncrementalUpdate;
-                    LastFrameUsedIncrementalSceneUpdate = true;
-                    return true;
-                }
-                return false;
-            }
-            var cached = _unifiedCacheDraws.AsSpan(0, _unifiedCacheDrawCount);
-            bool allEqual = true;
-            if (draws is List<Scene3DShaderDraw> drawList)
-            {
-                var span = CollectionsMarshal.AsSpan(drawList);
-                for (int i = 0; i < span.Length; i++)
-                {
-                    if (span[i] != cached[i])
-                    {
-                        allEqual = false;
-                        break;
-                    }
-                }
-            }
-            else if (draws is Scene3DShaderDraw[] drawArray)
-            {
-                for (int i = 0; i < drawArray.Length; i++)
-                {
-                    if (drawArray[i] != cached[i])
-                    {
-                        allEqual = false;
-                        break;
-                    }
-                }
-            }
-            else
-            {
-                for (int i = 0; i < draws.Count; i++)
-                {
-                    if (draws[i] != cached[i])
-                    {
-                        allEqual = false;
-                        break;
-                    }
                 }
             }
 
-            if (allEqual)
+            if (camRelFogDirty)
             {
-                if (!camRelFogDirty)
-                {
-                    LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.ExactCacheHit;
-                    return true;
-                }
+                token.ThrowIfCancellationRequested();
                 UnifiedIncrementalUpdateAttempts++;
-                if (ApplyCameraRelativeFogIncrementalUpdate(eye, far))
-                {
-                    UnifiedIncrementalUpdateHits++;
-                    LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.IncrementalUpdate;
-                    LastFrameUsedIncrementalSceneUpdate = true;
-                    return true;
-                }
-                return false;
+                if (!ApplyCameraRelativeFogIncrementalUpdate(eye, far)) return false;
+                UnifiedIncrementalUpdateHits++;
+                LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.IncrementalUpdate;
+                LastFrameUsedIncrementalSceneUpdate = true;
             }
-            return TryApplyIncrementalUnifiedTransformUpdate(draws, drawListRevision, options.EnableFog, eye, far, camRelFogDirty);
+            else
+            {
+                LastFrameUnifiedDrawListCacheMode = UnifiedDrawListCacheMode.ExactCacheHit;
+            }
+            if (!sameRevision)
+            {
+                _unifiedCacheDrawListRevision = drawListRevision;
+                _unifiedCacheSourceRef = draws;
+            }
+            return true;
         }
 
         private Scene3DShaderFrame RenderUnifiedScene(
@@ -1225,6 +1305,7 @@ internal sealed partial class ShaderPreviewRenderer
             {
                 SwitchTimingPhase(FrameTimingPhase.Preparation);
                 long preparationStart = Stopwatch.GetTimestamp();
+                LastPreparationStages = default;
                 options = options with
                 {
                     EnableFog = options.EnableFog && _postFxIsolationMask.IsEnabled(PostFxEffectFlags.Fog),
@@ -1241,6 +1322,7 @@ internal sealed partial class ShaderPreviewRenderer
                     }
                     profiler = _gpuProfiler.Begin();
                 }
+                long afterProfiler = MeasurePreparationStages ? Stopwatch.GetTimestamp() : 0;
                 using var measurement = new FrameMeasurement(profiler);
                 width = Math.Clamp(width, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
                 height = Math.Clamp(height, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
@@ -1307,8 +1389,13 @@ internal sealed partial class ShaderPreviewRenderer
                 var hdrpShadowVariants = HdrpShadowBufferVariants.None;
 
                 bool hdrpEnvironment = sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
-                if (_unifiedCacheHdrpEnvironment == hdrpEnvironment
-                    && MatchesUnifiedDrawListCache(draws, options, eye, far, drawListRevision))
+                _residencyMinimaChanged = false;
+                _rebuildResidencyDistances = _unifiedCacheEye != eye;
+                long beforeMatch = MeasurePreparationStages ? Stopwatch.GetTimestamp() : 0;
+                bool matches = _unifiedCacheHdrpEnvironment == hdrpEnvironment
+                    && MatchesUnifiedDrawListCache(draws, options, eye, far, drawListRevision, token);
+                long afterMatch = MeasurePreparationStages ? Stopwatch.GetTimestamp() : 0;
+                if (matches)
                 {
                     anyOpaqueSamplesCamera = _unifiedCacheAnyOpaqueSamplesCamera;
                     anyLinearOpaqueSamplesCamera = _unifiedCacheAnyLinearOpaqueSamplesCamera;
@@ -1342,7 +1429,12 @@ internal sealed partial class ShaderPreviewRenderer
                     _hdrpDecalSettings = _unifiedCacheHdrpDecalSettings;
                     _hdrpSinglePassGBufferActive = false;
                     LastFrameSkippedHdrpDepthPrepass = false;
-                    CommitFrameResidencySignals(cacheHit: true);
+                    if (_rebuildResidencyDistances)
+                    {
+                        RefreshDrawResidency(eye);
+                        _unifiedCacheEye = eye;
+                    }
+                    CommitFrameResidencySignals(cacheHit: !_rebuildResidencyDistances && !_residencyMinimaChanged);
                 }
                 else
                 {
@@ -1435,13 +1527,10 @@ internal sealed partial class ShaderPreviewRenderer
                             HdrpShadowCasterSlot = -1,
                             VisibleSlot = -1,
                             UrpPostDeferredAddSlot = -1,
+                            ResidencyMaterialSlot = -1,
                             HdrpDistortionSlot = -1
                         };
                         var d = origDraw;
-                        if (d.HeightFog?.CameraRelativeBasis != null)
-                        {
-                            hasCameraRelativeFog = true;
-                        }
                         if (!TryGetMeshSlot(d.MeshKey, out int meshSlot))
                         {
                             continue;
@@ -1462,10 +1551,9 @@ internal sealed partial class ShaderPreviewRenderer
                                 continue;
                             }
 
-                            var fbCenter = (d.WorldCenterUnity != default || d.WorldBoundsExtentUnity != default)
-                                ? d.WorldCenterUnity
-                                : new NumericsVector3(d.WorldUnity.M41, d.WorldUnity.M42, d.WorldUnity.M43);
+                            var fbCenter = ResidencyCenter(in d);
                             float fbDistSq = NumericsVector3.DistanceSquared(eye, fbCenter);
+                            srcSlot.ResidencyMaterialSlot = fbMat.DenseSlot;
                             RecordFrameDrawResidency(d.MeshKey, d.MaterialKey, isFallbackPbr: true, fbMat.DenseSlot, fbDistSq);
 
                             if (options.EnableShadows && d.CastShadows != 0 && (!fbMat.Transparent || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly))
@@ -1536,10 +1624,9 @@ internal sealed partial class ShaderPreviewRenderer
                                 continue;
                             }
 
-                            var matCenter = (d.WorldCenterUnity != default || d.WorldBoundsExtentUnity != default)
-                                ? d.WorldCenterUnity
-                                : new NumericsVector3(d.WorldUnity.M41, d.WorldUnity.M42, d.WorldUnity.M43);
+                            var matCenter = ResidencyCenter(in d);
                             float matDistSq = NumericsVector3.DistanceSquared(eye, matCenter);
+                            srcSlot.ResidencyMaterialSlot = mat.DenseSlot;
                             RecordFrameDrawResidency(d.MeshKey, d.MaterialKey, isFallbackPbr: false, mat.DenseSlot, matDistSq);
 
                             if (mat.Scene.PipelineKind == RenderPipelineKind.Hdrp)
@@ -1577,7 +1664,9 @@ internal sealed partial class ShaderPreviewRenderer
                                 if (d.HeightFog.CameraRelativeBasis is { } fogBasis)
                                 {
                                     d = PlaceHeightFog(in d, fogBasis, eye, far);
-                                    _unifiedCameraRelativeFogSourceIndices.Add(i);
+                                    srcSlot.UsesCameraRelativePlacement = true;
+                                hasCameraRelativeFog = true;
+                                _unifiedCameraRelativeFogSourceIndices.Add(i);
                                 }
                             }
                             else if (mat.RequiresHeightFogController)
@@ -1840,6 +1929,7 @@ internal sealed partial class ShaderPreviewRenderer
                     CommitFrameResidencySignals(cacheHit: false);
                 }
 
+                long beforeContext = MeasurePreparationStages ? Stopwatch.GetTimestamp() : 0;
                 float deltaTime = ComputeFrameDeltaTime(time);
                 var frameCtx = _frameContext;
                 frameCtx.HasHdrpLitDraws = anyLitDraw && sceneLighting is { UseSceneLights: true };
@@ -1853,7 +1943,15 @@ internal sealed partial class ShaderPreviewRenderer
                     && (string.IsNullOrWhiteSpace(environment?.ActiveRenderPipeline)
                         || (RenderPipelineDetector.TryParseProjectPipelineHint(environment.ActiveRenderPipeline, out var kind)
                             && kind == RenderPipelineKind.BuiltIn));
-                LastFramePreparationMilliseconds = Stopwatch.GetElapsedTime(preparationStart).TotalMilliseconds;
+                long prepared = Stopwatch.GetTimestamp();
+                LastFramePreparationMilliseconds = Stopwatch.GetElapsedTime(preparationStart, prepared).TotalMilliseconds;
+                if (MeasurePreparationStages)
+                    LastPreparationStages = new PreparationStages(matches,
+                        Stopwatch.GetElapsedTime(preparationStart, afterProfiler).TotalMilliseconds,
+                        Stopwatch.GetElapsedTime(afterProfiler, beforeMatch).TotalMilliseconds,
+                        Stopwatch.GetElapsedTime(beforeMatch, afterMatch).TotalMilliseconds,
+                        Stopwatch.GetElapsedTime(afterMatch, beforeContext).TotalMilliseconds,
+                        Stopwatch.GetElapsedTime(beforeContext, prepared).TotalMilliseconds);
 
                 var rendered = _readback.AcquireViewportIndices() ?? AcquireRenderedSet();
                 SwitchTimingPhase(FrameTimingPhase.CommandRecord);
